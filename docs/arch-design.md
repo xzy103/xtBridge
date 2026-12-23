@@ -1,0 +1,148 @@
+# xtBridge 架构设计
+
+## 1. 定位与边界
+
+xtBridge 是面向大 QMT 的轻量级 `xtquant` 兼容适配层，目标是在几乎不改原有 miniQMT 实盘策略的前提下（仅替换导入并调用 `xtbridge.connect()`），将交易执行与行情获取桥接到大 QMT。
+
+- **适用范围**：A 股股票单账号交易（同步/异步查询、报单、撤单、实时回调）与跨平台 `xtdata` 行情获取/下载/订阅。
+- **不在范围**：多账号、两融/信用、期货/期权交易；非 Windows 远程 `xtdata` 不支持本地文件读写、公式系统、L2 逐笔/千档及板块写入类接口。
+
+核心模块划分：
+
+| 模块 | 职责 |
+| --- | --- |
+| `src/xtbridge/_bootstrap.py` / `__main__.py` | 内嵌大 QMT 策略引导壳模板与 `xtbridge bootstrap` / `xtbridge.print_bootstrap()` 输出入口 |
+| `src/xtbridge/kernel/__init__.py` | 内核挂载入口：版本同步与模块重载、多实例注册表、内置交易 API 提取与回调注入 |
+| `src/xtbridge/kernel/server.py` | 纯主线程非阻塞 `HTTP/1.1 + SSE` 引擎：路由鉴权、下单/撤单流转、延迟回包、事件广播与维护 |
+| `src/xtbridge/kernel/registry.py` | 订单注册表：号段分配、`order_id <-> order_sysid` 双向映射、重启恢复、提前撤单队列与幂等缓存 |
+| `src/xtbridge/kernel/mapper.py` | 大 QMT 原始对象与 miniQMT 结构体/枚举的字段映射、哨兵清洗与券商口径适配 |
+| `src/xtbridge/kernel/data_service.py` | 内核侧异步 `xtdata` 服务：专属单工作线程、查询/下载串行执行与订阅回调合批 |
+| `src/xtbridge/kernel/audit.py` | 按日切分的只写审计日志（仅追加写入 `userdata/logs/`） |
+| `src/xtbridge/_config.py` / `_state.py` | 进程级统一连接配置解析，以及跨交易/行情共用同实例的告警状态表 |
+| `src/xtbridge/codec.py` | 零顶层依赖的 `XTB1` 列式二进制帧编解码与 `gzip` 压缩辅助 |
+| `src/xtbridge/client.py` / `sse.py` | 线程级 HTTP Keep-Alive 客户端、下单超时防重重试、交易 SSE 消费与断线对账补发 |
+| `src/xtbridge/xttrader.py` / `xttype.py` / `xtconstant.py` | 兼容 `xtquant.xttrader` 的交易客户端、回调基类、数据结构与常量 |
+| `src/xtbridge/xtdata.py` / `_xtdata_remote.py` | 按操作系统路由的 `xtdata` 入口（Windows 原生直通代理 / 非 Windows 远程客户端） |
+
+## 2. 总体架构与运行模型
+
+```mermaid
+flowchart LR
+    subgraph External["外部策略进程"]
+        Config["xtbridge.connect() 统一连接配置"]
+        Trader["XtQuantTrader (HTTP Keep-Alive + 交易 SSE + 回调执行器)"]
+        WinData["xtbridge.xtdata (Windows 原生直通代理)"]
+        RemoteData["xtbridge.xtdata (非 Windows 远程客户端 + 行情 SSE + XTB1)"]
+        Config -.-> Trader
+        Config -.-> WinData
+        Config -.-> RemoteData
+    end
+
+    subgraph QMT["大 QMT 进程 (Windows，共享主线程)"]
+        subgraph TradeInst["交易实例 (配置 ACCOUNT_ID，如 :18766)"]
+            Loop1["主线程 poll_io (10ms selectors 非阻塞 HTTP/SSE + OrderRegistry/Mapper)"]
+            QmtTrade["大 QMT 内置交易 API (passorder/cancel/get_trade_detail_data + 5 类回调)"]
+        end
+
+        subgraph DataInst["独立行情实例 (ACCOUNT_ID 留空，如 :18767，推荐)"]
+            Loop2["主线程 poll_io (10ms selectors 非阻塞 HTTP/SSE)"]
+            Worker["XtDataService 专属单工作线程 (内置 xtquant.xtdata + XTB1 编码)"]
+        end
+
+        NativePort["大 QMT 原生行情服务 (:58610)"]
+    end
+
+    Trader -->|"HTTP/1.1 + SSE (/v1/*)"| Loop1
+    Loop1 <--> QmtTrade
+    WinData -->|"本地直通 xtquant.xtdata"| NativePort
+    RemoteData -->|"HTTP/1.1 + XTB1 + 行情 SSE (/v1/data/*)"| Loop2
+    Loop2 <-->|"任务 / 结果 / 推送队列"| Worker
+```
+
+### 实例角色与部署形态
+
+内核不设额外模式参数，仅通过是否配置 `ACCOUNT_ID` 自动决定能力集合（`capabilities`）：
+
+- **交易实例（`ACCOUNT_ID` 非空）**：启用交易路由与按需行情路由（`["trader", "xtdata"]`），启动时不导入 `xtquant.xtdata`，避免给纯交易场景引入额外开销。
+- **独立纯行情实例（`ACCOUNT_ID == ""`）**：禁用交易路由（`["xtdata"]`），不调用 `set_account()`，启动后在后台工作线程预热 `xtquant.xtdata`，专职承接非 Windows 远程行情。
+- **共用实例告警**：当客户端 `XtQuantTrader` 与远程 `xtdata` 连接到同一 `boot_id`（或内核检测到同一实例同时存在交易与行情请求）时，客户端与内核日志均输出警告，提示拆分为独立行情实例。
+
+### 统一连接配置
+
+客户端通过 `xtbridge.connect(ip, trade_port, data_port, token)` 声明式配置连接，状态保存在 `sys._xtbridge_config_state`，参数按「显式传参 > 环境变量（`XTBRIDGE_*`）> 默认值」解析：
+
+- `ip` 默认 `127.0.0.1`，`trade_port` 默认 `18766`，`token` 默认 `""`。
+- `data_port` 默认 `None`：Windows 走原生行情端口 `58610`；非 Windows 复用 `trade_port`，双内核部署时显式指定行情实例端口。
+- 每次调用 `xtbridge.connect()` 递增配置版本号 `generation`，交易与行情客户端按需懒连接并在配置变化时自动切换目标地址；原策略遗留的 `XtQuantTrader(path, ...)`、`xtdata.connect(ip, port)` 参数自动忽略。
+
+## 3. 关键机制
+
+### 3.1 大 QMT 单线程非阻塞引擎与多实例隔离
+
+大 QMT 内所有运行中的策略共享同一进程、同一 `sys` 模块与同一主线程，且交易 API 必须在主线程调用。
+
+- **主线程事件循环**：内核不额外开启网络线程，而是通过 `ContextInfo.run_time("poll_io", "10nMilliSecond", ...)` 在主线程高频触发 `KernelServer.poll()`，以 `selectors.select(timeout=0)` 非阻塞驱动所有 HTTP/1.1 Keep-Alive 与 SSE 套接字的读写、超时维护及回调广播。
+- **按端口隔离多实例**：内核实例集中注册于 `sys._xtbridge_runtimes[(host, port)]`，不依赖易在帧切换时丢失的 `ContextInfo` 动态属性。`init()` 与 `stop()` 仅关闭本策略自身或目标端口的旧实例，允许交易实例与独立行情实例在同一大 QMT 进程内并行运行。
+- **引导壳职责收敛**：由 `src/xtbridge/_bootstrap.py` 提供的引导壳仅保留用户配置、缺包时调用内置 `python312/python.exe -m pip install --no-deps` 安装以及一次 `mount(globals(), ...)`。`mount()` 负责版本同步、清理 `sys.modules` 重载代码、从策略全局命名空间提取内置函数（`passorder`/`cancel`/`get_trade_detail_data`），并以普通函数形式写回 `init`/`poll_io`/`handlebar`/`stop` 及 5 个交易回调。
+
+### 3.2 订单号映射、重启恢复与撤单闭环
+
+大 QMT 的 `passorder` 异步下单不返回 miniQMT 风格的数值 `order_id`，且内核无法读写本地状态文件，因此订单标识与生命周期通过以下机制闭环：
+
+- **号段分配与 Remark 编码**：内核下单时由 `OrderRegistry` 分配递增 `order_id`，并在 `passorder` 的 `userOrderId` 参数（落入回报 `m_strRemark`）中编码为 `q{order_id}|{原order_remark}`，回报与查询时再无损还原。每次启动按当日秒数计算起始基址 `(sec_of_day + 1) * 10000`，避免未入柜台的本地废单号在重启后被复用；外部途径下的委托按 `order_sysid` 的 CRC32 映射到 `900_000_000..999_999_998` 独立号段。
+- **无文件重启恢复门控**：内核启动或跨日后处于未就绪状态（`registry.ready = False`），在账户状态达到 `ACCOUNT_STATUS_OK` 后自动拉取柜台当日全量委托，解析 `q{order_id}|...` 重建 `order_id <-> order_sysid` 双向映射，并将 `next_order_id` 推进到 `max(boot_base, max_own_id) + 1`。恢复完成前拒绝新报单（返回 `ACCOUNT_NOT_READY`）。
+- **提前撤单队列（Pending Cancel）**：`order_stock` 即时返回 `order_id` 时可能尚未拿到柜台合同号 `order_sysid`。若策略立刻撤单，内核将其暂存至 `pending_cancels`，待 `order_callback` 回推有效 `order_sysid` 时自动补发 `cancel()`；若订单已先进入终态、被拒单或等待超时（默认 10s），则广播 `cancel_error`。
+- **可选同步等待回包（`sync_wait_ms`）**：下单支持即时返回（默认 `wait_ms=0`）或在服务端挂起 HTTP 响应等待柜台已报/废单回报（上限 `5000ms`），超时后返回 `wait_timeout=True` 由 SSE 续传状态。
+
+### 3.3 下单幂等防重与交易 SSE 断线对账
+
+- **同 `boot_id` 幂等防重**：每次报单携带唯一 `client_req_id`，内核在有界 `OrderedDict`（上限 20000 条）中维护 `waiting / accepted / rejected` 状态机。客户端遇网络断连或超时时，在确认 `boot_id` 未变的前提下携带同一 `client_req_id` 与 `expected_boot_id` 自动重发一次；若内核已重启（`boot_id` 变更），服务端返回 `BOOT_ID_MISMATCH` 拒绝重发，避免重复下单。
+- **交易 SSE 增量回放与 `gap` 对账**：内核为每条交易推送分配 `{boot_id}-{seq}` 事件 ID 并写入环形缓冲（默认 2000 条），每 10s 发送注释心跳，客户端 25s 读超时触发指数退避重连并携带 `Last-Event-ID`。同 `boot_id` 且在缓冲窗口内时直接增量补发；若内核重启、跨日或事件溢出，内核在 `hello` 帧返回 `gap=true`，客户端自动查询 `/v1/orders` 与 `/v1/trades`，与本地当日状态签名基线比对并仅补发缺失事件，同时对重复到达的实时事件去重。
+- **跨日自动重置**：主循环检测到本地日期变更时，自动清空注册表、幂等缓存与 SSE 缓冲，刷新 `boot_id` 并断开旧交易 SSE，促使客户端重建新交易日基线。
+
+### 3.4 客户端回调线程模型与异步保序
+
+`XtQuantTrader` 对齐原版 `xtquant.xttrader` 的并发与回调顺序语义：
+
+- **三类执行器分离**：异步请求 I/O 线程池（默认 4 线程）、主推回调单线程 `executor`（串行派发委托/成交/资产/持仓/错误回调）、以及可选的宽松响应单线程 `relaxed_resp_executor`（由 `set_relaxed_response_order_enabled()` 切换）。
+- **异步响应先于主推**：`order_stock_async` 与 `cancel_order_stock_async` 在发请求前将 `client_req_id` 记为 pending；若 SSE 推送的相关 `stock_order`、`stock_trade`、`order_error` 或 `cancel_error` 先于 HTTP 响应到达，客户端将其暂存，待对应异步响应回调执行后再按原顺序释放，确保策略先建立 `seq <-> order_id` 关联。
+
+### 3.5 跨平台 `xtdata` 行情机制
+
+- **按平台自动路由**：
+  - Windows：`xtbridge.xtdata` 用 `_NativeXtDataProxy`（`types.ModuleType` 子类）包装本地 `xtquant.xtdata`，拦截 `connect`/`reconnect` 及业务调用，按 `xtbridge.connect()` 配置自动连接或切换原生行情端口。
+  - 非 Windows：`xtbridge.xtdata` 导出 `_xtdata_remote`，通过 HTTP/1.1 Keep-Alive 与独立行情 SSE 对接大 QMT 内核。
+- **内核专属单工作线程**：`XtDataService` 在单一 daemon 工作线程中懒加载大 QMT 内置 `xtquant.xtdata`，通过有界队列（默认 64，满时返回 `503 DATA_BUSY`）串行执行行情查询、二进制编码、压缩与历史下载，不阻塞大 QMT 主线程；客户端断连时标记排队任务取消，避免无效计算。
+- **列式二进制帧 `XTB1` 与自动分片**：行情、财务、除权等 `DataFrame` / `ndarray` 载荷采用自定义 `XTB1` 帧传输（JSON 元数据树 + 连续 C 布局数值字节流 + 可选 `zlib level=1` 压缩），完整保真 `float64`/`int64`/`NaN`/`Inf`、结构化数组、`DatetimeIndex`、pandas 3.x `StringDtype` 与 tick 嵌套列表；普通 JSON 响应超过 4KB 时自动 `gzip`。客户端对大批量请求按固定批次自动分片并合并结果（行情 50 只、tick/合约详情 200 只、财务 20 只）。
+- **独立行情 SSE 与订阅治理**：实时订阅走独立端点 `GET /v1/data/events?client_id=...`。大 QMT 后台 C++ 线程触发的订阅回调仅向 `SimpleQueue` 投递原始载荷，由主线程 `poll_io` 排空并按 `(client_id, sub_id, kind)` 合批推送（K 线按相同 `time` 合并，全推按标的保留最新快照），发送缓冲超限时丢帧或断开慢消费者。SSE 断连超过宽限期（默认 30s）后内核自动退订回收僵尸订阅；客户端重连收到 `hello` 后在独立线程自动重订阅全部活跃标的。
+
+### 3.6 安全准入与只写审计
+
+- **三层准入控制**：接受 TCP 连接时校验 `ALLOWED_IPS`（未命中返回 `403 FORBIDDEN_IP`）；除 `/v1/ping` 外全部请求校验 `X-Bridge-Token`（配置非空时恒定时间比对）与 `X-Bridge-Version`（客户端与内核版本强一致，不一致返回 `409 VERSION_MISMATCH`）。`/v1/ping` 未通过 Token 校验时仅返回版本号。
+- **只写审计日志**：内核仅以追加模式写 `userdata/logs/xtbridge_YYYYMMDD.log`，记录实例启停、下单/撤单耗时、拒单与异常、慢行情任务（>= 3000ms）及共用实例告警。
+
+## 4. 重要注意点
+
+### 大 QMT 运行环境红线
+
+- **禁止读取本地文件**：大 QMT 沙箱拦截读文件操作（包括 `open(..., 'r')`、`importlib.metadata`、`spec_from_file_location` 等，会抛 `PermissionError: Forbidden fileIO`）。内核必须保持零读文件，日志仅允许以追加模式写入 `userdata/logs/`。
+- **禁止直接调用 `sys.executable`**：在大 QMT 内 `sys.executable` 指向 `XtItClient.exe`，子进程调用 Python/pip 必须定位同级目录的 `python312/python.exe`。
+- **依赖与编码边界**：`src/xtbridge/kernel/`、包根及交易链路保持零第三方依赖，源码统一 UTF-8；仅通过 `src/xtbridge/_bootstrap.py` 输出并粘贴进大 QMT 策略编辑器的引导脚本内容保留 `#coding:gbk` 且须可无损编码为 GBK。敏感配置仅保留在引导壳或环境变量中。
+- **回调前置与异常隔离**：交易实例必须在 `init()` 中调用 `ContextInfo.set_account(ACCOUNT_ID)` 才能接收交易回调；`poll_io` 与全部原生 `*_callback` 必须捕获所有异常，防止中断大 QMT 宿主循环。
+
+### 大 QMT 交易与数据口径差异
+
+- **市价单行情预热与保护限价**：大 QMT `passorder` 对非限价单依赖内部行情缓存，内核下单前先调用 `get_full_tick` 预热；沪/北市价单未传 `price` 时，自动取合约详情中的涨/跌停价补齐保护限价。
+- **可用资金冻结口径适配**：部分券商大 QMT 挂单冻结期间 `m_dAvailable` 未扣减 `m_dFrozenCash`。`mapper.map_asset` 通过对比总资产恒等式（`available + market_value` 与 `available + frozen_cash + market_value` 距 `total_asset` 的误差）自动判断是否扣减，避免对已扣减券商重复扣减。
+- **C++ 极值哨兵清洗**：大 QMT 原始结构体未赋值字段可能返回 `>= 2147483647`、`DBL_MAX`、`NaN` 或 `Inf`，均在 `mapper` 层统一清洗为默认值。
+- **字段映射特例**：
+  - `strategy_name` 取自 `m_xtTag.m_strStrategyName`，不取 `m_strOptName`。
+  - `orderError_callback` 的 `userOrderId` 位于 `passOrderInfo.strategyName`，且本地拦截时会拼接为 `{strategy_name}_&&&_q{order_id}|{remark}`，内核同时兼容两种形态解析。
+  - `CAccountDetail.m_strStatus` 为中文状态字符串，内核按精确表与关键词规则归一化为 `ACCOUNT_STATUS_*` 整数常量。
+  - 委托回报 `m_nOrderPriceType` 的 49/50 映射回 `LATEST_PRICE`/`FIX_PRICE`；本网关下单记录优先保留下单时的原始 `price_type`、`strategy_name` 与 `order_remark`。
+- **高频主推去重**：大 QMT 的资产与持仓回调触发频繁，内核对关键数值字段做签名去重，仅在实际变化时广播 SSE。
+
+### 多实例与运维注意
+
+- **多实例热重载限制**：同一大 QMT 进程存在其他活跃 xtBridge 实例时，重启单个策略不会清理 `sys.modules` 或执行跨版本热切换；升级或更新本地代码前需先停止全部 xtBridge 策略实例。
+- **高频行情隔离**：非 Windows 场景若执行大批量历史拉取或大范围 `subscribe_whole_quote`（超过 200 只或含市场级代码），会触发内核与客户端高负载告警，应拆分独立纯行情实例并缩小标的列表。

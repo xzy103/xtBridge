@@ -1,0 +1,71 @@
+[project]
+name = "xtbridge"
+version = "0.1.0"
+description = "让原 miniQMT 策略在修改极少代码的情况下，桥接大 QMT 实现执行。"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Silas" },
+]
+requires-python = ">=3.12"
+keywords = ["qmt", "miniqmt", "xtquant", "xttrader", "quant", "trading"]
+dependencies = [
+    "xtquant; sys_platform == 'win32'",
+    "pandas>=2.0; sys_platform != 'win32'",
+    "numpy>=1.26; sys_platform != 'win32'",
+]
+
+[project.urls]
+Homepage = "https://github.com/xzy103/xtBridge"
+Repository = "https://github.com/xzy103/xtBridge"
+Issues = "https://github.com/xzy103/xtBridge/issues"
+
+[project.optional-dependencies]
+kernel = []
+
+[project.scripts]
+xtbridge = "xtbridge._bootstrap:main"
+
+[dependency-groups]
+dev = [
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "pytest>=8.3",
+    "ruff>=0.11",
+    "ty>=1.0.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+addopts = ["-ra", "--strict-markers"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+extend-exclude = ["xtquant", "scripts"]
+
+[tool.ruff.format]
+exclude = ["README.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+# 允许中文注释与文档字符串使用全角标点
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/xtbridge/_bootstrap.py" = ["E501"]
+"src/xtbridge/xtconstant.py" = ["E501", "RUF"]
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.src]
+include = ["src", "tests"]
+exclude = ["xtquant", "scripts"]
