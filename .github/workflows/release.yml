@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  release:
+    types: [released]
+
+permissions: {}
+
+jobs:
+  check:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check.yml
+
+  build:
+    name: Build distributions
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+
+      - name: Verify tag matches package version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, tomllib
+          tag = os.environ["TAG"].removeprefix("v")
+          with open("pyproject.toml", "rb") as f:
+              proj_ver = tomllib.load(f)["project"]["version"]
+          with open("src/xtbridge/__init__.py", encoding="utf-8") as f:
+              match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', f.read())
+          assert match is not None, "未能从 src/xtbridge/__init__.py 解析 __version__"
+          init_ver = match.group(1)
+          assert tag == proj_ver == init_ver, f"版本不一致: tag={tag}, pyproject={proj_ver}, __init__={init_ver}"
+          PY
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Smoke-test built wheel
+        run: |
+          uv run --isolated --no-project --with dist/*.whl python - <<'PY'
+          import importlib.resources
+          import xtbridge
+          import xtbridge.kernel
+
+          assert xtbridge.__version__
+          assert importlib.resources.files("xtbridge").joinpath("py.typed").is_file()
+          print("Smoke test passed:", xtbridge.__version__)
+          PY
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: pypi-distributions
+          path: dist/
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/xtbridge
+    permissions:
+      id-token: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: pypi-distributions
+          path: dist/
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Publish to PyPI
+        run: uv publish --trusted-publishing always

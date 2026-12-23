@@ -1,0 +1,35 @@
+name: Check
+
+on:
+  workflow_call:
+
+jobs:
+  check:
+    name: Lint, typecheck, and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Ruff lint
+        run: uv run --no-sync ruff check src tests
+
+      - name: Ruff format check
+        run: uv run --no-sync ruff format --check src tests
+
+      - name: Type check
+        run: uv run --no-sync ty check src tests
+
+      - name: Run tests
+        run: uv run --no-sync pytest -v
