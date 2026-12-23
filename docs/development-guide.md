@@ -35,7 +35,7 @@ uv run pytest -v
    - 先请求 `GET http://<大QMT主机IP>:<端口>/v1/ping`（配置了 Token 时附带 `X-Bridge-Token` 请求头），确认返回版本号、`capabilities` 与 `ready` 状态。
    - 在策略环境通过 `xtbridge.connect(ip=..., trade_port=..., data_port=..., token=...)` 发起账户查询、行情拉取或盘中小单报撤单联调，同时查看大 QMT `userdata/logs/xtbridge_YYYYMMDD.log` 审计日志。
 
-## 构建与发布检查
+## 构建
 
 ```bash
 uv build
@@ -51,7 +51,7 @@ uv build
 - 包内源码统一 UTF-8；内核引导脚本模板内嵌于 `src/xtbridge/_bootstrap.py`，内容保留 `#coding:gbk` 且全部字符须可无损编码为 GBK。
 - 账号、Token、白名单 IP 等敏感配置仅留在引导壳或环境变量中，严禁硬编码进包内。
 
-## 未开发的扩展/高级功能
+## 未开发的扩展 / 高级功能
 
 这部分功能用户可借助AI自行开发实现，这里仅做提示与参考：
 
