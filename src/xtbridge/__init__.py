@@ -11,7 +11,7 @@ from typing import Any
 from ._bootstrap import print_bootstrap
 from ._config import BridgeConfig, connect, get_config
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = [
     "BridgeConfig",
     "__version__",
