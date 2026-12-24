@@ -8,15 +8,23 @@ import json
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import xtbridge
-from mock_kernel import MockContextInfo, MockQmtKernel, MockQmtPosition
+from mock_kernel import MockContextInfo, MockQmtDeal, MockQmtKernel, MockQmtOrder, MockQmtPosition
 from xtbridge import _bootstrap, xtconstant
 from xtbridge.client import BridgeError, BridgeHttpClient
-from xtbridge.kernel import mount
+from xtbridge.kernel import mapper, mount
 from xtbridge.xttrader import XtQuantTrader, XtQuantTraderCallback
-from xtbridge.xttype import StockAccount, XtAsset, XtOrder, XtPosition, XtTrade
+from xtbridge.xttype import (
+    StockAccount,
+    XtAsset,
+    XtCancelError,
+    XtOrder,
+    XtPosition,
+    XtTrade,
+)
 
 ACC_A = StockAccount("8880001")
 ACC_B = StockAccount("8880002")
@@ -39,6 +47,7 @@ class _MultiCollector(XtQuantTraderCallback):
         self.trades: list[XtTrade] = []
         self.assets: list[XtAsset] = []
         self.positions: list[XtPosition] = []
+        self.cancel_errors: list[XtCancelError] = []
 
     def on_connected(self) -> None:
         self.connected.set()
@@ -58,6 +67,10 @@ class _MultiCollector(XtQuantTraderCallback):
     def on_stock_position(self, position: XtPosition) -> None:
         with self.lock:
             self.positions.append(position)
+
+    def on_cancel_error(self, cancel_error: XtCancelError) -> None:
+        with self.lock:
+            self.cancel_errors.append(cancel_error)
 
 
 def test_mount_calls_set_account_for_all_configured_accounts() -> None:
@@ -287,5 +300,233 @@ def test_independent_account_recovery_and_scoped_cancel_all(
             out = capsys.readouterr().out
             assert rc == 0
             assert "8880001" in out and "8880002" in out
+        finally:
+            trader.stop()
+
+
+@dataclass
+class _MockCancelErr:
+    m_strAccountID: str = ""
+    m_strOrderSysID: str = ""
+    m_strExchangeID: str = "SH"
+    m_strRemark: str = ""
+
+
+def test_cancel_error_ignores_unconfigured_account_and_disambiguates_multi_account() -> None:
+    kernel = MockQmtKernel(
+        account_ids=("8880001", "8880002"),
+        order_callback_delay_sec=0.02,
+    )
+    cb = _MultiCollector()
+    with kernel:
+        xtbridge.connect(ip=kernel.host, trade_port=kernel.port)
+        trader = XtQuantTrader("", session=405, callback=cb)
+        trader.start()
+        try:
+            assert trader.connect() == 0
+            assert cb.connected.wait(timeout=3.0)
+
+            oid_a = trader.order_stock(
+                ACC_A, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
+            )
+            oid_b = trader.order_stock(
+                ACC_B, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
+            )
+            assert oid_a == oid_b and oid_a > 0
+            assert _wait_until(lambda: len(cb.orders) == 2, timeout=3.0)
+            sysid_a = trader.query_stock_orders(ACC_A)[0].order_sysid
+            assert sysid_a
+
+            # 非托管账号的撤单错误即使 sysid/order_id 与托管账号相同也必须被丢弃
+            kernel.emit_cancel_error_callback(
+                _MockCancelErr(
+                    m_strAccountID="9999999",
+                    m_strOrderSysID=sysid_a,
+                    m_strRemark=mapper.encode_remark(oid_a, ""),
+                ),
+                "非托管账号拒撤",
+            )
+            # 多账号重叠 order_id 且无 account_id/sysid 与在途撤单上下文时，不应误归属
+            kernel.emit_cancel_error_callback(
+                _MockCancelErr(
+                    m_strAccountID="",
+                    m_strOrderSysID="",
+                    m_strRemark=mapper.encode_remark(oid_a, ""),
+                ),
+                "歧义无账号拒撤",
+            )
+            time.sleep(0.1)
+            assert cb.cancel_errors == []
+
+            # 仅账号 B 发起异步撤单后，通过无 account_id 的 remark 可消除歧义并归属到 B
+            kernel.cancel_behavior = lambda _sysid: True
+            assert trader.cancel_order_stock_async(ACC_B, oid_b) > 0
+            assert _wait_until(
+                lambda: (
+                    kernel.server is not None
+                    and ("8880002", oid_b) in kernel.server._cancel_req_by_order
+                ),
+                timeout=2.0,
+            )
+            kernel.emit_cancel_error_callback(
+                _MockCancelErr(
+                    m_strAccountID="",
+                    m_strOrderSysID="",
+                    m_strRemark=mapper.encode_remark(oid_b, ""),
+                ),
+                "仅账号 B 拒撤",
+            )
+            assert _wait_until(lambda: len(cb.cancel_errors) == 1, timeout=2.0)
+            assert cb.cancel_errors[0].account_id == "8880002"
+            assert cb.cancel_errors[0].order_id == oid_b
+        finally:
+            trader.stop()
+
+
+def test_sse_gap_reconcile_keeps_ready_account_live_while_other_unready() -> None:
+    kernel = MockQmtKernel(
+        account_ids=("8880001", "8880002"),
+        initial_status="登录中",
+        auto_fill_volume=True,
+        order_callback_delay_sec=0.02,
+    )
+    kernel.accounts["8880001"].m_strStatus = "登录成功"
+    cb = _MultiCollector()
+
+    with kernel:
+        xtbridge.connect(ip=kernel.host, trade_port=kernel.port)
+        trader = XtQuantTrader("", session=406, callback=cb, reconnect_delays=(0.05, 0.1))
+        trader.sse_consumer.reconcile_retry_delay = 0.02
+        trader.sse_consumer.reconcile_max_attempts = 5
+        trader.start()
+        try:
+            assert trader.connect() == 0
+            assert cb.connected.wait(timeout=3.0)
+
+            oid1 = trader.order_stock(
+                ACC_A, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
+            )
+            assert oid1 > 0
+            assert _wait_until(lambda: len(cb.trades) == 1, timeout=3.0)
+
+            # 模拟内核重启触发 gap=True，此时账号 B 仍未登录
+            cb.connected.clear()
+            kernel.advance_clock(seconds=2)
+            kernel.restart_kernel(keep_port=True)
+
+            # 停机窗口内分别为账号 A 和 B 写入一笔成交
+            for acct_id, sysid, tid in (
+                ("8880001", "770001", "TGAP_A"),
+                ("8880002", "770002", "TGAP_B"),
+            ):
+                kernel.orders.append(
+                    MockQmtOrder(
+                        m_strAccountID=acct_id,
+                        m_strInstrumentID="600000",
+                        m_strExchangeID="SH",
+                        m_strOrderSysID=sysid,
+                        m_nOpType=23,
+                        m_nOffsetFlag=48,
+                        m_nDirection=48,
+                        m_nOrderPriceType=50,
+                        m_dLimitPrice=10.0,
+                        m_nVolumeTotalOriginal=100,
+                        m_nVolumeTraded=100,
+                        m_dTradedPrice=10.0,
+                        m_nOrderStatus=56,
+                    )
+                )
+                kernel.deals.append(
+                    MockQmtDeal(
+                        m_strAccountID=acct_id,
+                        m_strInstrumentID="600000",
+                        m_strExchangeID="SH",
+                        m_nOpType=23,
+                        m_nOffsetFlag=48,
+                        m_nDirection=48,
+                        m_strTradeID=tid,
+                        m_strTradeDate="20261224",
+                        m_strTradeTime="101000",
+                        m_dPrice=10.0,
+                        m_nVolume=100,
+                        m_dTradeAmount=1000.0,
+                        m_strOrderSysID=sysid,
+                    )
+                )
+
+            # SSE 必须迅速重连恢复，先完成账号 A 的补发并保持实时推送畅通
+            assert cb.connected.wait(timeout=3.0)
+            assert _wait_until(lambda: any(t.traded_id == "TGAP_A" for t in cb.trades), timeout=2.0)
+            oid2 = trader.order_stock(
+                ACC_A, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.5
+            )
+            assert oid2 > 0
+            assert _wait_until(lambda: any(o.order_id == oid2 for o in cb.orders), timeout=2.0)
+
+            # 随后账号 B 登录成功，应自动补发其 gap 期间遗漏的成交 TGAP_B
+            kernel.accounts["8880002"].m_strStatus = "登录成功"
+            kernel.emit_account_callback("8880002")
+            assert _wait_until(lambda: any(t.traded_id == "TGAP_B" for t in cb.trades), timeout=2.0)
+        finally:
+            trader.stop()
+
+
+def test_multi_account_cancel_all_continues_on_single_account_query_error() -> None:
+    acc_c = StockAccount("8880003")
+    kernel = MockQmtKernel(
+        account_ids=("8880001", "8880002", "8880003"),
+        order_callback_delay_sec=0.02,
+    )
+    with kernel:
+        xtbridge.connect(ip=kernel.host, trade_port=kernel.port)
+        trader = XtQuantTrader("", session=407)
+        trader.start()
+        try:
+            assert trader.connect() == 0
+            for acc in (ACC_A, ACC_B, acc_c):
+                assert (
+                    trader.order_stock(
+                        acc, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
+                    )
+                    > 0
+                )
+            assert _wait_until(
+                lambda: all(
+                    len(trader.query_stock_orders(acc, cancelable_only=True)) == 1
+                    for acc in (ACC_A, ACC_B, acc_c)
+                ),
+                timeout=2.0,
+            )
+
+            assert kernel.server is not None
+            orig_detail = kernel.server._get_trade_detail_data_fn
+            assert orig_detail is not None
+
+            def _flaky_detail(account_id: str, account_type: str, data_type: str) -> list[Any]:
+                if account_id == "8880002" and data_type == "order":
+                    raise RuntimeError("simulated order query failure for B")
+                return orig_detail(account_id, account_type, data_type)
+
+            kernel.server._get_trade_detail_data_fn = _flaky_detail
+            res = trader.client.cancel_all_orders()
+            assert len(res["cancelled"]) == 2
+            assert len(res["failed"]) == 1
+            assert res["failed"][0]["account_id"] == "8880002"
+            assert "simulated order query failure" in res["failed"][0]["msg"]
+            assert len(res["by_account"]["8880001"]["cancelled"]) == 1
+            assert len(res["by_account"]["8880002"]["failed"]) == 1
+            assert len(res["by_account"]["8880003"]["cancelled"]) == 1
+        finally:
+            trader.stop()
+
+
+def test_trader_connect_rejects_unconfigured_account_filter() -> None:
+    with MockQmtKernel(account_ids=("8880001", "8880002")) as kernel:
+        xtbridge.connect(ip=kernel.host, trade_port=kernel.port)
+        trader = XtQuantTrader("", session=408, account_ids=["8880001", "9999999"])
+        trader.start()
+        try:
+            assert trader.connect() == -1
+            assert trader.connected is False
         finally:
             trader.stop()

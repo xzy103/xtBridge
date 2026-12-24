@@ -140,10 +140,14 @@ class _NativeXtDataProxy(types.ModuleType):
         setattr(self._xtbridge_native, name, value)
 
     def __delattr__(self, name: str) -> None:
+        if is_force_remote_data():
+            delattr(self._xtbridge_remote_module(), name)
+            return
         delattr(self._xtbridge_native, name)
 
     def __dir__(self) -> list[str]:
-        return sorted(set(dir(self._xtbridge_native)) | {"connect", "reconnect", "disconnect"})
+        target = self._xtbridge_remote_module() if is_force_remote_data() else self._xtbridge_native
+        return sorted(set(dir(target)) | {"connect", "reconnect", "disconnect"})
 
 
 if sys.platform == "win32":

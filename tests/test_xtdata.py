@@ -199,6 +199,18 @@ def test_xtdata_platform_routing(
     mod_win: Any = importlib.import_module("xtbridge.xtdata")
     assert mod_win._xtbridge_native is fake_native
 
+    # force_remote_data 开启时 __setattr__/__delattr__/__dir__ 均路由至远程模块
+    xtbridge._config.set_force_remote_data(True)
+    try:
+        mod_win._temp_remote_attr = 123
+        remote_mod: Any = sys.modules["xtbridge._xtdata_remote"]
+        assert remote_mod._temp_remote_attr == 123
+        assert "_temp_remote_attr" in dir(mod_win)
+        delattr(mod_win, "_temp_remote_attr")
+        assert not hasattr(remote_mod, "_temp_remote_attr")
+    finally:
+        xtbridge._config.set_force_remote_data(False)
+
     # Linux 路由：自动切换远程模式
     sys.modules.pop("xtbridge.xtdata", None)
     monkeypatch.setattr(sys, "platform", "linux")

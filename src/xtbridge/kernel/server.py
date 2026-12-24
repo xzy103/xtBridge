@@ -1921,8 +1921,25 @@ class KernelServer:
             reg = self.registries[aid]
             if not reg.ready:
                 self._ensure_recovered(aid)
-            if (raw_orders := self._query_detail_or_error(conn, aid, "order", close=close)) is None:
-                return
+            raw_orders, api_err = self._call_detail(aid, "order")
+            if api_err is not None:
+                if len(target_accounts) == 1:
+                    self._send_err(conn, 200, "QMT_API_ERROR", api_err, close=close)
+                    return
+                err_item = {
+                    "account_id": aid,
+                    "order_id": -1,
+                    "order_sysid": "",
+                    "msg": api_err,
+                }
+                failed.append(err_item)
+                by_account[aid] = {
+                    "total": 0,
+                    "cancelled": [],
+                    "queued": [],
+                    "failed": [err_item],
+                }
+                continue
             cancelable = reg.merge_orders_with_pending(raw_orders, cancelable_only=True)
             acct_cancelled: list[int] = []
             acct_queued: list[int] = []
@@ -2480,16 +2497,39 @@ class KernelServer:
         parsed_id: int | None,
         order_sysid: str,
     ) -> str | None:
-        if resolved := self._resolve_callback_account(raw_acct_id):
-            return resolved
+        cleaned = raw_acct_id.strip()
+        if cleaned:
+            return cleaned if cleaned in self._account_id_set else None
+        if len(self.account_ids) == 1:
+            return self.account_ids[0]
         if order_sysid:
-            for aid, reg in self.registries.items():
-                if reg.get_order_id_by_sysid(order_sysid) > 0:
-                    return aid
+            sysid_matches = [
+                aid
+                for aid, reg in self.registries.items()
+                if reg.get_order_id_by_sysid(order_sysid) > 0
+            ]
+            if len(sysid_matches) == 1:
+                return sysid_matches[0]
+            if len(sysid_matches) > 1:
+                req_matches = [
+                    aid for aid in sysid_matches if (aid, order_sysid) in self._cancel_req_by_sysid
+                ]
+                if len(req_matches) == 1:
+                    return req_matches[0]
+                return None
         if parsed_id is not None and parsed_id > 0:
-            for aid, reg in self.registries.items():
-                if parsed_id in reg.orders_by_id:
-                    return aid
+            id_matches = [
+                aid for aid, reg in self.registries.items() if parsed_id in reg.orders_by_id
+            ]
+            if len(id_matches) == 1:
+                return id_matches[0]
+            if len(id_matches) > 1:
+                req_matches = [
+                    aid for aid in id_matches if (aid, parsed_id) in self._cancel_req_by_order
+                ]
+                if len(req_matches) == 1:
+                    return req_matches[0]
+                return None
         return None
 
     def on_cancel_error_callback(self, ctx: Any, cancel_info: Any, msg: str = "") -> None:

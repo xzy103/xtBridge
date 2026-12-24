@@ -67,6 +67,11 @@ class DryRunXtDataBackend:
         self.connected = True
         return self
 
+    def has_price(self, stock_code: str) -> bool:
+        code = stock_code.strip().upper()
+        with self._lock:
+            return code in self._prices
+
     def get_price(self, stock_code: str) -> float:
         code = stock_code.strip().upper()
         with self._lock:
@@ -192,11 +197,13 @@ class DryRunXtDataBackend:
         for f in fields:
             if f == "volume":
                 data = np.full((len(stocks), n), 1000, dtype=np.int64)
-            else:
+            elif stocks:
                 data = np.array(
                     [[self.get_price(code)] * n for code in stocks],
                     dtype=np.float64,
                 )
+            else:
+                data = np.empty((0, n), dtype=np.float64)
             res[f] = pd.DataFrame(data, index=stocks, columns=cols)
         return res
 
@@ -690,9 +697,16 @@ class DryRunEnv:
                 inst, exch = _split_code(code)
                 vol = int(item.get("volume", 0))
                 can_use = int(item.get("can_use_volume", vol))
+                has_explicit_price = self.xtdata_backend.has_price(code)
                 avg_price = float(item.get("avg_price", self.xtdata_backend.get_price(code)))
-                last_price = float(item.get("last_price", avg_price))
-                self.xtdata_backend.set_price(code, last_price)
+                if "last_price" in item:
+                    last_price = float(item["last_price"])
+                    self.xtdata_backend.set_price(code, last_price)
+                elif has_explicit_price:
+                    last_price = self.xtdata_backend.get_price(code)
+                else:
+                    last_price = avg_price
+                    self.xtdata_backend.set_price(code, last_price)
                 mkt_val = round(vol * last_price, 2)
                 profit = round((last_price - avg_price) * vol, 2)
                 rate = ((last_price - avg_price) / avg_price) if avg_price > 0 else 0.0
@@ -855,6 +869,7 @@ class DryRunEnv:
         is_complete = new_traded >= order.m_nVolumeTotalOriginal
         order.m_nOrderStatus = 56 if is_complete else 55
 
+        closed_pos: _SimPosition | None = None
         if order.m_nOpType == 23:
             # 买入：释放对应冻结资金并按实际成交扣款，增加持仓
             actual_cost = amount + commission
@@ -903,7 +918,12 @@ class DryRunEnv:
                 pos.m_nFrozenVolume = max(0, pos.m_nFrozenVolume - qty)
                 pos.m_nVolume = max(0, pos.m_nVolume - qty)
                 if pos.m_nVolume == 0:
-                    pos_map.pop(code, None)
+                    pos.m_nCanUseVolume = 0
+                    pos.m_dMarketValue = 0.0
+                    pos.m_dFloatProfit = 0.0
+                    pos.m_dPositionProfit = 0.0
+                    pos.m_dProfitRate = 0.0
+                    closed_pos = pos_map.pop(code, None)
             acct.m_dAvailable = round(acct.m_dAvailable + amount - commission, 2)
 
         self._recalc_account(account_id)
@@ -932,7 +952,8 @@ class DryRunEnv:
         self._globals["order_callback"](ctx, order)
         self._globals["deal_callback"](ctx, deal)
         self._globals["account_callback"](ctx, acct)
-        if (updated_pos := self._positions[account_id].get(code)) is not None:
+        updated_pos = self._positions[account_id].get(code) or closed_pos
+        if updated_pos is not None:
             self._globals["position_callback"](ctx, updated_pos)
         return True
 

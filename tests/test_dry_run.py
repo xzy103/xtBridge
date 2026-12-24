@@ -16,7 +16,7 @@ import xtbridge
 from xtbridge import _config, xtconstant
 from xtbridge.client import BridgeHttpClient
 from xtbridge.xttrader import XtQuantTrader, XtQuantTraderCallback
-from xtbridge.xttype import StockAccount, XtOrder, XtOrderError, XtTrade
+from xtbridge.xttype import StockAccount, XtOrder, XtOrderError, XtPosition, XtTrade
 
 ACCOUNT = StockAccount("8880001")
 
@@ -37,6 +37,7 @@ class _DryCollector(XtQuantTraderCallback):
         self.disconnected = threading.Event()
         self.orders: list[XtOrder] = []
         self.trades: list[XtTrade] = []
+        self.positions: list[XtPosition] = []
         self.order_errors: list[XtOrderError] = []
 
     def on_connected(self) -> None:
@@ -52,6 +53,10 @@ class _DryCollector(XtQuantTraderCallback):
     def on_stock_trade(self, trade: XtTrade) -> None:
         with self.lock:
             self.trades.append(trade)
+
+    def on_stock_position(self, position: XtPosition) -> None:
+        with self.lock:
+            self.positions.append(position)
 
     def on_order_error(self, order_error: XtOrderError) -> None:
         with self.lock:
@@ -274,3 +279,57 @@ def test_dry_run_cli_subprocess_starts_and_serves_requests() -> None:
             proc.wait(timeout=5.0)
         if proc.poll() is None:
             proc.kill()
+
+
+def test_dry_run_preserves_explicit_prices_emits_zero_position_and_empty_market_data(
+    isolate_xtdata_modules: None,
+) -> None:
+    del isolate_xtdata_modules
+    cb = _DryCollector()
+    with xtbridge.dry_run(
+        account_id="8880001",
+        cash=100_000.0,
+        prices={"600000.SH": 10.0},
+        positions=[{"stock_code": "600000.SH", "volume": 100, "avg_price": 8.0}],
+        auto_fill=True,
+        commission_rate=0.0,
+    ) as env:
+        xtdata: Any = xtbridge.xtdata
+        xtdata.enable_hello = False
+
+        # 初始化持仓未提供 last_price 时，不得覆盖显式传入的 prices 市价
+        ticks = xtdata.get_full_tick(["600000.SH"])
+        assert ticks["600000.SH"]["lastPrice"] == pytest.approx(10.0)
+
+        # 空 stock_list 调用仿真后端 get_market_data 应返回 (0, n) 空表而非抛 ValueError
+        empty_md = env.xtdata_backend.get_market_data(
+            ["open", "close", "volume"], [], period="1d", count=3
+        )
+        assert empty_md["open"].shape == (0, 3)
+        assert empty_md["close"].shape == (0, 3)
+        assert empty_md["volume"].shape == (0, 3)
+
+        trader = XtQuantTrader("", session=503, callback=cb)
+        trader.start()
+        try:
+            assert trader.connect() == 0
+            assert cb.connected.wait(timeout=3.0)
+
+            pos0 = trader.query_stock_position(ACCOUNT, "600000.SH")
+            assert pos0 is not None
+            assert pos0.avg_price == pytest.approx(8.0)
+            assert pos0.market_value == pytest.approx(1000.0)
+            assert pos0.float_profit == pytest.approx(200.0)
+
+            # 全部卖出清仓时，必须触发 volume=0 的持仓回调且查询结果为空
+            oid = trader.order_stock(
+                ACCOUNT, "600000.SH", xtconstant.STOCK_SELL, 100, xtconstant.FIX_PRICE, 10.0
+            )
+            assert oid > 0
+            assert _wait_until(
+                lambda: any(p.stock_code == "600000.SH" and p.volume == 0 for p in cb.positions),
+                timeout=3.0,
+            )
+            assert trader.query_stock_positions(ACCOUNT) == []
+        finally:
+            trader.stop()

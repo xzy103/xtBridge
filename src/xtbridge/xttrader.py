@@ -238,11 +238,27 @@ class XtQuantTrader:
             self.connected = False
             return -1
 
+        kernel_accounts = ping_data.get("account_ids")
+        kernel_account_ids = (
+            tuple(str(a).strip() for a in kernel_accounts if str(a).strip())
+            if isinstance(kernel_accounts, list)
+            else ()
+        )
+        if filter_ids := self.sse_consumer.filter_account_ids:
+            missing = [aid for aid in filter_ids if aid not in kernel_account_ids]
+            if missing:
+                logger.error(
+                    "connect failed: 指定的 account_ids %s 未在目标内核配置 (kernel=%s)",
+                    missing,
+                    list(kernel_account_ids),
+                )
+                self.connected = False
+                return -1
+
         self._sync_boot_id(str(ping_data.get("boot_id", "")))
 
         self.connected = True
-        account_ids = ping_data.get("account_ids")
-        self.sse_consumer.start(account_ids=account_ids if isinstance(account_ids, list) else ())
+        self.sse_consumer.start(account_ids=kernel_account_ids)
         return 0
 
     def sleep(self, seconds: float) -> None:

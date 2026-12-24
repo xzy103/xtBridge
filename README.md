@@ -181,7 +181,7 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
 
 **什么情况适合选本项目：**
 
-- 已有或习惯 miniQMT，想无痛迁移到大 QMT：xtBridge 只需要改 import 就能让大 QMT 运行原有的 miniQMT 代码。
+- 已有成熟 miniQMT 代码，想无痛迁移到大 QMT：xtBridge 只需要改 import 就能让大 QMT 运行原有的 miniQMT 代码。
 - 想将策略运行在 Linux / macOS 上：xtBridge 原生支持非 Windows 端，并支持用“双内核”把交易和行情拆开减少延迟。
 - 打算基于 AI 二次开发、增加功能：xtBridge 无中间进程、模块清晰，人工审查或交给 AI 改功能都很容易。
 - 只做股票交易，只希望把大 QMT 变成一个干净、无侵入、行为可预期的底层执行通道，xtBridge 的冗余复杂度最低。
