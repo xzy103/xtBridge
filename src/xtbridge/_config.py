@@ -39,6 +39,7 @@ class _ConfigState:
         self.explicit_trade_port: int | None = None
         self.explicit_data_port: int | None = None
         self.explicit_token: str | None = None
+        self.force_remote_data: bool = False
         self.generation: int = 0
 
 
@@ -91,6 +92,8 @@ def _set_explicit(
     trade_port: int | None = None,
     data_port: int | None = None,
     token: str | None = None,
+    *,
+    force_remote_data: bool | None = None,
 ) -> None:
     state = _get_state()
     with state.lock:
@@ -98,7 +101,51 @@ def _set_explicit(
         state.explicit_trade_port = trade_port
         state.explicit_data_port = data_port
         state.explicit_token = token
+        if force_remote_data is not None:
+            state.force_remote_data = force_remote_data
         state.generation += 1
+
+
+def snapshot_explicit_config() -> tuple[str | None, int | None, int | None, str | None, bool]:
+    """保存当前显式连接配置快照（供 ``dry_run`` 退出时还原）。"""
+    state = _get_state()
+    with state.lock:
+        return (
+            state.explicit_ip,
+            state.explicit_trade_port,
+            state.explicit_data_port,
+            state.explicit_token,
+            state.force_remote_data,
+        )
+
+
+def restore_explicit_config(
+    snapshot: tuple[str | None, int | None, int | None, str | None, bool],
+) -> None:
+    """还原先前保存的显式连接配置快照。"""
+    ip, trade_port, data_port, token, force_remote = snapshot
+    _set_explicit(
+        ip=ip,
+        trade_port=trade_port,
+        data_port=data_port,
+        token=token,
+        force_remote_data=force_remote,
+    )
+
+
+def set_force_remote_data(enabled: bool) -> None:
+    """控制 Windows 下是否强制将 ``xtbridge.xtdata`` 路由至远程内核（供 ``dry_run`` 使用）。"""
+    state = _get_state()
+    with state.lock:
+        state.force_remote_data = bool(enabled)
+        state.generation += 1
+
+
+def is_force_remote_data() -> bool:
+    """返回当前是否强制使用远程 ``xtdata`` 客户端。"""
+    state = _get_state()
+    with state.lock:
+        return state.force_remote_data
 
 
 def connect(
@@ -183,4 +230,4 @@ def resolve_native_data_spec() -> tuple[str, int]:
 
 def reset_config() -> None:
     """清空显式配置（供单元测试隔离使用）。"""
-    _set_explicit()
+    _set_explicit(force_remote_data=False)

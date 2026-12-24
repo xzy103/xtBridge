@@ -13,7 +13,7 @@ import socket
 import sys
 import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -109,11 +109,18 @@ _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_CANCEL_REQ_CACHE = 4096
 
 
+def _normalize_account_ids(account_ids: str | Iterable[str]) -> tuple[str, ...]:
+    if isinstance(account_ids, str):
+        cleaned = account_ids.strip()
+        return (cleaned,) if cleaned else ()
+    return tuple(dict.fromkeys(s for item in account_ids if (s := str(item).strip())))
+
+
 @dataclass(frozen=True)
 class KernelConfig:
     """内核运行时配置。"""
 
-    account_id: str = ""
+    account_ids: tuple[str, ...] = ()
     port: int = 18766
     token: str = ""
     allowed_ips: frozenset[str] = field(default_factory=frozenset)
@@ -148,9 +155,10 @@ class _Conn:
     close_after_send: bool = False
     last_active: float = field(default_factory=time.monotonic)
     last_ping: float = field(default_factory=time.monotonic)
-    waiting_order_id: int | None = None
+    waiting_order_key: tuple[str, int] | None = None
     waiting_data_req_id: int | None = None
     data_client_id: str = ""
+    sse_account_ids: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass
@@ -159,6 +167,7 @@ class _PendingHttpAck:
     close: bool
     deadline_mono: float
     client_req_id: str
+    account_id: str
     order_id: int
 
 
@@ -167,6 +176,7 @@ class _SseEvent:
     seq: int
     event_id: str
     frame: bytes
+    account_id: str = ""
 
 
 def _is_conn_open(conn: _Conn) -> bool:
@@ -322,7 +332,9 @@ class KernelServer:
         datetime_fn: Callable[[], datetime.datetime] | None = None,
     ) -> None:
         self.config = config
-        self.has_trader: bool = bool(config.account_id.strip())
+        self.account_ids: tuple[str, ...] = _normalize_account_ids(config.account_ids)
+        self._account_id_set: frozenset[str] = frozenset(self.account_ids)
+        self.has_trader: bool = bool(self.account_ids)
         self.capabilities: list[str] = ["trader", "xtdata"] if self.has_trader else ["xtdata"]
         self._passorder_fn = passorder_fn
         self._cancel_fn = cancel_fn
@@ -356,34 +368,41 @@ class KernelServer:
         self._orders_today_count: int = 0
         self._risk_rejected_count: int = 0
         self._last_callback_ts: dict[str, float] = {}
-        self._cancel_req_by_order: collections.OrderedDict[int, str] = collections.OrderedDict()
-        self._cancel_req_by_sysid: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._cancel_req_by_order: collections.OrderedDict[tuple[str, int], str] = (
+            collections.OrderedDict()
+        )
+        self._cancel_req_by_sysid: collections.OrderedDict[tuple[str, str], str] = (
+            collections.OrderedDict()
+        )
 
         self.active_ctx: Any = None
-        self.account_status: int = (
-            _xtconst.ACCOUNT_STATUS_INVALID if self.has_trader else _xtconst.ACCOUNT_STATUS_OK
-        )
+        now_dt = self._datetime_fn()
+        self.trading_date: datetime.date = now_dt.date()
+        self.account_statuses: dict[str, int] = {
+            aid: _xtconst.ACCOUNT_STATUS_INVALID for aid in self.account_ids
+        }
         self.subscribed_accounts: set[str] = set()
-        self._last_asset_sig: tuple[Any, ...] | None = None
-        self._last_status_emitted: int | None = None
-        self._last_position_sigs: dict[str, tuple[Any, ...]] = {}
+        self._last_asset_sigs: dict[str, tuple[Any, ...]] = {}
+        self._last_status_emitted: dict[str, int] = {}
+        self._last_position_sigs: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._last_recovery_check_mono: float = 0.0
         self.trader_active: bool = False
         self._data_used: bool = False
         self._shared_warned: bool = False
 
-        self.registry = OrderRegistry(
-            pending_cancel_timeout=config.pending_cancel_timeout,
-            now_dt=self._datetime_fn(),
-        )
-        if not self.has_trader:
-            self.registry.ready = True
+        self.registries: dict[str, OrderRegistry] = {
+            aid: OrderRegistry(
+                pending_cancel_timeout=config.pending_cancel_timeout,
+                now_dt=now_dt,
+            )
+            for aid in self.account_ids
+        }
 
         self.event_seq = 0
         self.sse_buffer: collections.deque[_SseEvent] = collections.deque(
             maxlen=config.sse_buffer_size
         )
-        self.pending_http_acks: dict[int, list[_PendingHttpAck]] = {}
+        self.pending_http_acks: dict[tuple[str, int], list[_PendingHttpAck]] = {}
         self.conns: dict[int, _Conn] = {}
         self.sse_conns: set[_Conn] = set()
 
@@ -432,6 +451,12 @@ class KernelServer:
     @property
     def bound_port(self) -> int:
         return int(self.listen_sock.getsockname()[1])
+
+    @property
+    def ready(self) -> bool:
+        if not self.has_trader:
+            return True
+        return all(reg.ready for reg in self.registries.values())
 
     def set_context(self, ctx: Any) -> None:
         self.active_ctx = ctx
@@ -534,14 +559,14 @@ class KernelServer:
             self.pending_data_conns.pop(req_id, None)
             self.data_service.cancel(req_id)
             conn.waiting_data_req_id = None
-        if (oid := conn.waiting_order_id) is not None:
-            if (waiters := self.pending_http_acks.get(oid)) is not None:
+        if (order_key := conn.waiting_order_key) is not None:
+            if (waiters := self.pending_http_acks.get(order_key)) is not None:
                 remaining = [w for w in waiters if w.conn is not conn]
                 if remaining:
-                    self.pending_http_acks[oid] = remaining
+                    self.pending_http_acks[order_key] = remaining
                 else:
-                    self.pending_http_acks.pop(oid, None)
-            conn.waiting_order_id = None
+                    self.pending_http_acks.pop(order_key, None)
+            conn.waiting_order_key = None
 
         with contextlib.suppress(OSError):
             self.conns.pop(conn.sock.fileno(), None)
@@ -619,7 +644,7 @@ class KernelServer:
         while (
             conn.mode == "http"
             and not conn.close_after_send
-            and conn.waiting_order_id is None
+            and conn.waiting_order_key is None
             and conn.waiting_data_req_id is None
             and _is_conn_open(conn)
         ):
@@ -712,8 +737,8 @@ class KernelServer:
     def _check_account(self, account_id: str) -> str | None:
         if not account_id:
             return "account_id is required"
-        if account_id != self.config.account_id:
-            return f"account_id mismatch: expected {self.config.account_id}, got {account_id}"
+        if account_id not in self._account_id_set:
+            return f"account_id {account_id!r} is not configured"
         return None
 
     def _mark_trader_used(self) -> None:
@@ -732,7 +757,8 @@ class KernelServer:
             self.logger.warning(
                 "当前大 QMT 策略实例同时承接交易与远程 xtdata 行情服务 (boot_id="
                 f"{self.boot_id})。批量行情查询/下载或重启升级可能影响交易稳定性，"
-                "建议单独开启一个策略实例（留空 ACCOUNT_ID、使用独立端口如 18767）专职承接 xtdata。"
+                "建议单独开启一个策略实例（留空 ACCOUNT_IDS、使用独立端口如 18767）"
+                "专职承接 xtdata。"
             )
 
     def _check_host_and_origin(self, headers: dict[str, str]) -> tuple[str, str] | None:
@@ -800,7 +826,7 @@ class KernelServer:
                 conn,
                 200,
                 "TRADER_DISABLED",
-                "this kernel instance has no account_id configured (xtdata-only)",
+                "this kernel instance has no account_ids configured (xtdata-only)",
                 close=close,
             )
             return
@@ -808,7 +834,7 @@ class KernelServer:
         self._mark_trader_used()
         match (method, path):
             case ("GET", "/v1/events"):
-                self._handle_sse(conn, headers)
+                self._handle_sse(conn, qs, headers)
             case ("GET", "/v1/asset"):
                 self._handle_asset(conn, qs, close=close)
             case ("GET", "/v1/positions"):
@@ -830,7 +856,7 @@ class KernelServer:
             case ("POST", "/v1/admin/pause"):
                 self._handle_admin_pause(conn, body, close=close)
             case ("POST", "/v1/admin/cancel_all"):
-                self._handle_admin_cancel_all(conn, close=close)
+                self._handle_admin_cancel_all(conn, body, close=close)
             case _:
                 self._send_err(conn, 404, "NOT_FOUND", f"not found: {method} {path}", close=close)
 
@@ -983,16 +1009,17 @@ class KernelServer:
             data.update(
                 {
                     "boot_id": self.boot_id,
-                    "account_id": self.config.account_id,
+                    "account_ids": list(self.account_ids),
+                    "accounts_ready": {aid: reg.ready for aid, reg in self.registries.items()},
+                    "account_statuses": dict(self.account_statuses),
                     "capabilities": list(self.capabilities),
                     "bind_host": self.bind_host,
                     "insecure_open": self.insecure_open,
                     "read_only": self.config.read_only,
                     "trading_paused": self.trading_paused,
                     "trader_active": self.trader_active,
-                    "ready": self.registry.ready,
+                    "ready": self.ready,
                     "data_ready": self.data_service.ready,
-                    "account_status": self.account_status,
                     "uptime": round(max(0.0, self._mono_fn() - self.started_mono), 3),
                     "poll_count": self.poll_count,
                     "sse_clients": len(self.sse_conns),
@@ -1014,17 +1041,28 @@ class KernelServer:
         trader_info: dict[str, Any] | None = None
         if self.has_trader:
             orders_last_min = self._prune_order_minute_window(now_mono)
+            accounts_detail = {
+                aid: {
+                    "status": self.account_statuses[aid],
+                    "ready": reg.ready,
+                    "tracked_orders": len(reg.orders_by_id),
+                    "pending_cancels": len(reg.pending_cancels),
+                }
+                for aid, reg in self.registries.items()
+            }
             trader_info = {
-                "account_id": self.config.account_id,
-                "account_status": self.account_status,
-                "ready": self.registry.ready,
-                "trading_date": self.registry.trading_date.isoformat(),
+                "account_ids": list(self.account_ids),
+                "ready": self.ready,
+                "trading_date": self.trading_date.isoformat(),
+                "accounts": accounts_detail,
                 "sse_clients": len(self.sse_conns),
                 "sse_buffer_len": len(self.sse_buffer),
                 "last_seq": self.event_seq,
-                "tracked_orders": len(self.registry.orders_by_id),
+                "tracked_orders": sum(len(reg.orders_by_id) for reg in self.registries.values()),
                 "pending_http_acks": sum(len(v) for v in self.pending_http_acks.values()),
-                "pending_cancels": len(self.registry.pending_cancels),
+                "pending_cancels": sum(
+                    len(reg.pending_cancels) for reg in self.registries.values()
+                ),
                 "last_callbacks": dict(self._last_callback_ts),
                 "risk": {
                     "max_order_value": self.config.max_order_value,
@@ -1065,7 +1103,11 @@ class KernelServer:
         }
         self._send_ok(conn, data, close=close)
 
-    def _compute_sse_replay(self, last_event_id: str) -> tuple[bool, list[_SseEvent]]:
+    def _compute_sse_replay(
+        self,
+        last_event_id: str,
+        account_filter: frozenset[str],
+    ) -> tuple[bool, list[_SseEvent]]:
         if not last_event_id:
             return False, []
         req_boot_id, sep, raw_seq = last_event_id.rpartition("-")
@@ -1078,25 +1120,61 @@ class KernelServer:
             return False, []
         if self.sse_buffer and seq_num < self.sse_buffer[0].seq - 1:
             return True, []
-        return False, [ev for ev in self.sse_buffer if ev.seq > seq_num]
+        replayed = [
+            ev
+            for ev in self.sse_buffer
+            if ev.seq > seq_num
+            and (not account_filter or not ev.account_id or ev.account_id in account_filter)
+        ]
+        return False, replayed
 
-    def _handle_sse(self, conn: _Conn, headers: dict[str, str]) -> None:
+    def _parse_sse_account_filter(
+        self, qs: dict[str, list[str]]
+    ) -> tuple[frozenset[str] | None, str | None]:
+        raw_values = qs.get("account_id", [])
+        requested: list[str] = []
+        for item in raw_values:
+            for part in item.split(","):
+                if cleaned := part.strip():
+                    requested.append(cleaned)
+        if not requested:
+            return frozenset(), None
+        for aid in requested:
+            if err := self._check_account(aid):
+                return None, err
+        return frozenset(requested), None
+
+    def _handle_sse(self, conn: _Conn, qs: dict[str, list[str]], headers: dict[str, str]) -> None:
+        acct_filter, acct_err = self._parse_sse_account_filter(qs)
+        if acct_filter is None:
+            self._send_err(conn, 400, "ACCOUNT_MISMATCH", acct_err or "", close=True)
+            return
+
         conn.mode = "sse"
+        conn.sse_account_ids = acct_filter
         conn.close_after_send = False
         conn.last_ping = self._mono_fn()
         self.sse_conns.add(conn)
 
         last_event_id = headers.get("last-event-id", "").strip()
-        gap, replay = self._compute_sse_replay(last_event_id)
+        gap, replay = self._compute_sse_replay(last_event_id, acct_filter)
+        subscribed_ids = (
+            [aid for aid in self.account_ids if aid in acct_filter]
+            if acct_filter
+            else list(self.account_ids)
+        )
+        accounts_ready = {aid: self.registries[aid].ready for aid in subscribed_ids}
 
         hello_payload = {
             "version": self.version,
             "boot_id": self.boot_id,
             "last_seq": self.event_seq,
             "gap": gap,
-            "account_id": self.config.account_id,
-            "ready": self.registry.ready,
-            "trading_date": self.registry.trading_date.isoformat(),
+            "account_ids": list(self.account_ids),
+            "subscribed_account_ids": subscribed_ids,
+            "ready": all(accounts_ready.values()) if accounts_ready else True,
+            "accounts_ready": accounts_ready,
+            "trading_date": self.trading_date.isoformat(),
         }
         chunks = [
             _SSE_HEADERS,
@@ -1105,73 +1183,90 @@ class KernelServer:
         ]
         self._enqueue(conn, b"".join(chunks))
         self.logger.info(
-            f"sse connected addr={conn.addr[0]}:{conn.addr[1]} gap={gap} "
-            f"replayed={len(replay)} total={len(self.sse_conns)}"
+            f"sse connected addr={conn.addr[0]}:{conn.addr[1]} accounts={subscribed_ids} "
+            f"gap={gap} replayed={len(replay)} total={len(self.sse_conns)}"
         )
 
-    def _call_detail(self, dtype: str) -> tuple[list[Any], str | None]:
+    def _call_detail(self, account_id: str, dtype: str) -> tuple[list[Any], str | None]:
         fn = self._get_trade_detail_data_fn
         if fn is None:
             return [], "get_trade_detail_data unavailable"
         try:
-            items = fn(self.config.account_id, "STOCK", dtype) or []
+            items = fn(account_id, "STOCK", dtype) or []
             return list(items), None
         except Exception as exc:
             return [], str(exc)
 
-    def _ensure_recovered(self, force: bool = False) -> bool:
-        if self.registry.ready and not force:
+    def _ensure_recovered(self, account_id: str, force: bool = False) -> bool:
+        reg = self.registries.get(account_id)
+        if reg is None:
+            return False
+        if reg.ready and not force:
             return True
-        accounts, err = self._call_detail("account")
+        accounts, err = self._call_detail(account_id, "account")
         if err is not None:
-            self.logger.warning(f"recovery account query failed: {err}")
+            self.logger.warning(f"recovery account query failed account={account_id}: {err}")
             return False
         if not accounts:
             return False
 
         status_info = mapper.map_account_status(accounts[0])
-        self.account_status = status_info["status"]
-        if self.account_status != _xtconst.ACCOUNT_STATUS_OK:
+        self.account_statuses[account_id] = status_info["status"]
+        if self.account_statuses[account_id] != _xtconst.ACCOUNT_STATUS_OK:
             return False
 
-        raw_orders, ord_err = self._call_detail("order")
+        raw_orders, ord_err = self._call_detail(account_id, "order")
         if ord_err is not None:
-            self.logger.warning(f"recovery order query failed: {ord_err}")
+            self.logger.warning(f"recovery order query failed account={account_id}: {ord_err}")
             return False
 
-        recovered = self.registry.recover_from_orders(raw_orders)
+        recovered = reg.recover_from_orders(raw_orders)
         self.logger.info(
-            f"recovery complete own_orders={recovered} next_order_id={self.registry.next_order_id}"
+            f"recovery complete account={account_id} own_orders={recovered} "
+            f"next_order_id={reg.next_order_id}"
         )
         return True
 
+    def _ensure_all_recovered(self) -> None:
+        for aid, reg in self.registries.items():
+            if not reg.ready:
+                self._ensure_recovered(aid)
+
     def _validate_query_account(
         self, conn: _Conn, qs: dict[str, list[str]], *, close: bool
-    ) -> bool:
-        account_id = qs.get("account_id", [self.config.account_id])[0]
-        if err := self._check_account(account_id):
+    ) -> str | None:
+        raw = qs.get("account_id", [""])[0].strip()
+        if not raw and len(self.account_ids) == 1:
+            raw = self.account_ids[0]
+        if err := self._check_account(raw):
             self._send_err(conn, 200, "ACCOUNT_MISMATCH", err, close=close)
-            return False
-        return True
+            return None
+        return raw
 
-    def _query_detail_or_error(self, conn: _Conn, dtype: str, *, close: bool) -> list[Any] | None:
-        items, api_err = self._call_detail(dtype)
+    def _query_detail_or_error(
+        self, conn: _Conn, account_id: str, dtype: str, *, close: bool
+    ) -> list[Any] | None:
+        items, api_err = self._call_detail(account_id, dtype)
         if api_err is not None:
             self._send_err(conn, 200, "QMT_API_ERROR", api_err, close=close)
             return None
         return items
 
     def _handle_asset(self, conn: _Conn, qs: dict[str, list[str]], *, close: bool) -> None:
-        if not self._validate_query_account(conn, qs, close=close):
+        if (account_id := self._validate_query_account(conn, qs, close=close)) is None:
             return
-        if (accounts := self._query_detail_or_error(conn, "account", close=close)) is None:
+        if (
+            accounts := self._query_detail_or_error(conn, account_id, "account", close=close)
+        ) is None:
             return
         self._send_ok(conn, mapper.map_asset(accounts[0]) if accounts else None, close=close)
 
     def _handle_positions(self, conn: _Conn, qs: dict[str, list[str]], *, close: bool) -> None:
-        if not self._validate_query_account(conn, qs, close=close):
+        if (account_id := self._validate_query_account(conn, qs, close=close)) is None:
             return
-        if (raw_positions := self._query_detail_or_error(conn, "position", close=close)) is None:
+        if (
+            raw_positions := self._query_detail_or_error(conn, account_id, "position", close=close)
+        ) is None:
             return
         stock_code = qs.get("stock_code", [""])[0].strip().upper()
         mapped = [mapper.map_position(p) for p in raw_positions]
@@ -1180,7 +1275,7 @@ class KernelServer:
         self._send_ok(conn, mapped, close=close)
 
     def _handle_orders_get(self, conn: _Conn, qs: dict[str, list[str]], *, close: bool) -> None:
-        if not self._validate_query_account(conn, qs, close=close):
+        if (account_id := self._validate_query_account(conn, qs, close=close)) is None:
             return
         order_id: int | None = None
         if raw_order_id := qs.get("order_id", [""])[0].strip():
@@ -1194,11 +1289,14 @@ class KernelServer:
             "yes",
         )
 
-        if not self.registry.ready:
-            self._ensure_recovered()
-        if (raw_orders := self._query_detail_or_error(conn, "order", close=close)) is None:
+        reg = self.registries[account_id]
+        if not reg.ready:
+            self._ensure_recovered(account_id)
+        if (
+            raw_orders := self._query_detail_or_error(conn, account_id, "order", close=close)
+        ) is None:
             return
-        result = self.registry.merge_orders_with_pending(
+        result = reg.merge_orders_with_pending(
             raw_orders,
             order_id=order_id,
             cancelable_only=cancelable_only,
@@ -1206,43 +1304,52 @@ class KernelServer:
         self._send_ok(conn, result, close=close)
 
     def _handle_trades(self, conn: _Conn, qs: dict[str, list[str]], *, close: bool) -> None:
-        if not self._validate_query_account(conn, qs, close=close):
+        if (account_id := self._validate_query_account(conn, qs, close=close)) is None:
             return
-        if not self.registry.ready:
-            self._ensure_recovered()
-        if (raw_deals := self._query_detail_or_error(conn, "deal", close=close)) is None:
+        reg = self.registries[account_id]
+        if not reg.ready:
+            self._ensure_recovered(account_id)
+        if (
+            raw_deals := self._query_detail_or_error(conn, account_id, "deal", close=close)
+        ) is None:
             return
         result = sorted(
-            (self.registry.map_trade(d) for d in raw_deals),
+            (reg.map_trade(d) for d in raw_deals),
             key=lambda item: (item["traded_time"], item["traded_id"]),
         )
         self._send_ok(conn, result, close=close)
 
     def _handle_accounts(self, conn: _Conn, *, close: bool) -> None:
-        accounts, api_err = self._call_detail("account")
-        acct = None if (api_err is not None or not accounts) else accounts[0]
-        info = mapper.map_account_info(
-            acct,
-            account_id=self.config.account_id,
-            fallback_status=self.account_status,
-        )
-        if acct is not None:
-            self.account_status = info["login_status"]
-        self._send_ok(conn, [info], close=close)
+        infos: list[dict[str, Any]] = []
+        for aid in self.account_ids:
+            accounts, api_err = self._call_detail(aid, "account")
+            acct = None if (api_err is not None or not accounts) else accounts[0]
+            info = mapper.map_account_info(
+                acct,
+                account_id=aid,
+                fallback_status=self.account_statuses[aid],
+            )
+            if acct is not None:
+                self.account_statuses[aid] = info["login_status"]
+            infos.append(info)
+        self._send_ok(conn, infos, close=close)
 
     def _handle_account_status(self, conn: _Conn, *, close: bool) -> None:
-        if (accounts := self._query_detail_or_error(conn, "account", close=close)) is None:
-            return
-        if accounts:
-            status_info = mapper.map_account_status(accounts[0])
-            self.account_status = status_info["status"]
-        else:
-            status_info = {
-                "account_id": self.config.account_id,
-                "account_type": _xtconst.SECURITY_ACCOUNT,
-                "status": self.account_status,
-            }
-        self._send_ok(conn, [status_info], close=close)
+        statuses: list[dict[str, Any]] = []
+        for aid in self.account_ids:
+            if (accounts := self._query_detail_or_error(conn, aid, "account", close=close)) is None:
+                return
+            if accounts:
+                status_info = mapper.map_account_status(accounts[0])
+                self.account_statuses[aid] = status_info["status"]
+            else:
+                status_info = {
+                    "account_id": aid,
+                    "account_type": _xtconst.SECURITY_ACCOUNT,
+                    "status": self.account_statuses[aid],
+                }
+            statuses.append(status_info)
+        self._send_ok(conn, statuses, close=close)
 
     def _handle_subscribe(self, conn: _Conn, body: bytes, *, close: bool) -> None:
         req, parse_err = _parse_json_object(body, allow_empty=True)
@@ -1336,36 +1443,48 @@ class KernelServer:
     def _register_http_ack(
         self,
         conn: _Conn,
+        account_id: str,
         order_id: int,
         client_req_id: str,
         wait_ms: int,
         *,
         close: bool,
     ) -> None:
-        conn.waiting_order_id = order_id
+        key = (account_id, order_id)
+        conn.waiting_order_key = key
         ack = _PendingHttpAck(
             conn=conn,
             close=close,
             deadline_mono=self._mono_fn() + wait_ms / 1000.0,
             client_req_id=client_req_id,
+            account_id=account_id,
             order_id=order_id,
         )
-        self.pending_http_acks.setdefault(order_id, []).append(ack)
+        self.pending_http_acks.setdefault(key, []).append(ack)
 
     def _record_idempotency_accepted(
-        self, client_req_id: str, order_id: int, payload: dict[str, Any]
+        self,
+        account_id: str,
+        client_req_id: str,
+        order_id: int,
+        payload: dict[str, Any],
     ) -> None:
-        if client_req_id:
-            self.registry.set_idempotency(
+        if client_req_id and (reg := self.registries.get(account_id)) is not None:
+            reg.set_idempotency(
                 client_req_id,
                 IdempotencyEntry(order_id=order_id, state="accepted", payload=dict(payload)),
             )
 
     def _record_idempotency_rejected(
-        self, client_req_id: str, order_id: int, code: str, msg: str
+        self,
+        account_id: str,
+        client_req_id: str,
+        order_id: int,
+        code: str,
+        msg: str,
     ) -> None:
-        if client_req_id:
-            self.registry.set_idempotency(
+        if client_req_id and (reg := self.registries.get(account_id)) is not None:
+            reg.set_idempotency(
                 client_req_id,
                 IdempotencyEntry(
                     order_id=order_id,
@@ -1378,6 +1497,7 @@ class KernelServer:
     def _send_order_junk_error(
         self,
         conn: _Conn,
+        account_id: str,
         order_id: int,
         client_req_id: str,
         status_msg: str,
@@ -1385,7 +1505,9 @@ class KernelServer:
         close: bool,
     ) -> None:
         err_text = status_msg or "order rejected (ORDER_JUNK)"
-        self._record_idempotency_rejected(client_req_id, order_id, "ORDER_REJECTED", err_text)
+        self._record_idempotency_rejected(
+            account_id, client_req_id, order_id, "ORDER_REJECTED", err_text
+        )
         self._send_err(
             conn,
             200,
@@ -1398,29 +1520,31 @@ class KernelServer:
     def _handle_idempotent_order(
         self,
         conn: _Conn,
+        account_id: str,
         client_req_id: str,
         wait_ms: int,
         *,
         close: bool,
     ) -> bool:
-        cached = self.registry.get_idempotency(client_req_id) if client_req_id else None
+        reg = self.registries[account_id]
+        cached = reg.get_idempotency(client_req_id) if client_req_id else None
         if cached is None:
             return False
 
         if cached.state == "waiting":
-            rec = self.registry.orders_by_id.get(cached.order_id)
+            rec = reg.orders_by_id.get(cached.order_id)
             if rec is not None and rec.order_status == _xtconst.ORDER_JUNK:
                 self._send_order_junk_error(
-                    conn, cached.order_id, client_req_id, rec.status_msg, close=close
+                    conn, account_id, cached.order_id, client_req_id, rec.status_msg, close=close
                 )
                 return True
             if rec is not None and _is_order_reported(rec.order_status, rec.order_sysid):
                 settled = _order_ack_payload(rec.order_id, rec.order_sysid, rec.order_status)
-                self._record_idempotency_accepted(client_req_id, rec.order_id, settled)
+                self._record_idempotency_accepted(account_id, client_req_id, rec.order_id, settled)
                 self._send_ok(conn, {**settled, "duplicated": True}, close=close)
                 return True
             self._register_http_ack(
-                conn, cached.order_id, client_req_id, max(wait_ms, 1000), close=close
+                conn, account_id, cached.order_id, client_req_id, max(wait_ms, 1000), close=close
             )
             return True
 
@@ -1548,17 +1672,20 @@ class KernelServer:
             self._send_err(conn, 200, err_code or "INVALID_PARAM", err_msg or "", close=close)
             return
 
+        account_id: str = req["account_id"]
+        reg = self.registries[account_id]
         client_req_id: str = req["client_req_id"]
         wait_ms: int = req["wait_ms"]
-        if self._handle_idempotent_order(conn, client_req_id, wait_ms, close=close):
+        if self._handle_idempotent_order(conn, account_id, client_req_id, wait_ms, close=close):
             return
 
-        if not self.registry.ready and not self._ensure_recovered():
+        if not reg.ready and not self._ensure_recovered(account_id):
             self._send_err(
                 conn,
                 200,
                 "ACCOUNT_NOT_READY",
-                f"account not ready or recovering (status={self.account_status})",
+                f"account {account_id} not ready or recovering "
+                f"(status={self.account_statuses[account_id]})",
                 close=close,
             )
             return
@@ -1581,15 +1708,15 @@ class KernelServer:
             r_code, r_msg = risk_err
             self._risk_rejected_count += 1
             self.logger.warning(
-                f"order blocked by guard code={r_code} stock={req['stock_code']} "
-                f"vol={req['order_volume']} msg={r_msg}"
+                f"order blocked by guard account={account_id} code={r_code} "
+                f"stock={req['stock_code']} vol={req['order_volume']} msg={r_msg}"
             )
-            self._record_idempotency_rejected(client_req_id, -1, r_code, r_msg)
+            self._record_idempotency_rejected(account_id, client_req_id, -1, r_code, r_msg)
             self._send_err(conn, 200, r_code, r_msg, close=close)
             return
 
-        rec = self.registry.allocate_order(
-            account_id=req["account_id"],
+        rec = reg.allocate_order(
+            account_id=account_id,
             stock_code=req["stock_code"],
             order_type=req["order_type"],
             order_volume=req["order_volume"],
@@ -1603,21 +1730,23 @@ class KernelServer:
         encoded_remark = mapper.encode_remark(rec.order_id, req["order_remark"])
 
         if client_req_id:
-            self.registry.set_idempotency(
+            reg.set_idempotency(
                 client_req_id,
                 IdempotencyEntry(order_id=rec.order_id, state="waiting"),
             )
 
         if wait_ms > 0:
-            # 在调用 passorder 前登记等待项，兼容同步触发回调的 mock/宿主实现
-            self._register_http_ack(conn, rec.order_id, client_req_id, wait_ms, close=close)
+            # 在调用 passorder 前登记等待项，兼容同步触发回调的仿真/宿主实现
+            self._register_http_ack(
+                conn, account_id, rec.order_id, client_req_id, wait_ms, close=close
+            )
 
         t0 = time.perf_counter()
         try:
             ret = self._passorder_fn(
                 req["order_type"],
                 1101,
-                req["account_id"],
+                account_id,
                 req["stock_code"],
                 req["price_type"],
                 effective_price,
@@ -1628,9 +1757,11 @@ class KernelServer:
                 self.active_ctx,
             )
         except Exception as exc:
-            self.logger.error(f"passorder exception order_id={rec.order_id}: {exc}")
-            self._resolve_http_acks_error(rec.order_id, "QMT_API_ERROR", str(exc))
-            self.registry.orders_by_id.pop(rec.order_id, None)
+            self.logger.error(
+                f"passorder exception account={account_id} order_id={rec.order_id}: {exc}"
+            )
+            self._resolve_http_acks_error(account_id, rec.order_id, "QMT_API_ERROR", str(exc))
+            reg.orders_by_id.pop(rec.order_id, None)
             if wait_ms == 0:
                 self._send_err(conn, 200, "QMT_API_ERROR", str(exc), close=close)
             return
@@ -1644,7 +1775,7 @@ class KernelServer:
             else f"{effective_price}"
         )
         self.logger.info(
-            f"order submitted id={rec.order_id} code={req['stock_code']} "
+            f"order submitted account={account_id} id={rec.order_id} code={req['stock_code']} "
             f"type={req['order_type']} vol={req['order_volume']} "
             f"pt={req['price_type']} price={price_note} ret={ret} ms={elapsed_ms}"
         )
@@ -1653,11 +1784,11 @@ class KernelServer:
             return
         if rec.order_status == _xtconst.ORDER_JUNK:
             self._send_order_junk_error(
-                conn, rec.order_id, client_req_id, rec.status_msg, close=close
+                conn, account_id, rec.order_id, client_req_id, rec.status_msg, close=close
             )
             return
         payload = _order_ack_payload(rec.order_id, rec.order_sysid, rec.order_status)
-        self._record_idempotency_accepted(client_req_id, rec.order_id, payload)
+        self._record_idempotency_accepted(account_id, client_req_id, rec.order_id, payload)
         self._send_ok(conn, payload, close=close)
 
     def _handle_order_cancel(self, conn: _Conn, body: bytes, *, close: bool) -> None:
@@ -1675,6 +1806,7 @@ class KernelServer:
             self._send_err(conn, 200, "ACCOUNT_MISMATCH", err, close=close)
             return
 
+        reg = self.registries[account_id]
         client_req_id = str(req.get("client_req_id", "")).strip()
         raw_order_id = req.get("order_id")
         order_sysid = str(req.get("order_sysid", "")).strip()
@@ -1686,15 +1818,15 @@ class KernelServer:
                 return
             order_id = parsed_oid
 
-        if not self.registry.ready:
-            self._ensure_recovered()
+        if not reg.ready:
+            self._ensure_recovered(account_id)
 
         if not order_sysid and order_id > 0:
-            order_sysid = self.registry.get_sysid(order_id)
+            order_sysid = reg.get_sysid(order_id)
         if order_id <= 0 and order_sysid:
-            order_id = self.registry.get_order_id_by_sysid(order_sysid)
+            order_id = reg.get_order_id_by_sysid(order_sysid)
 
-        rec = self.registry.orders_by_id.get(order_id) if order_id > 0 else None
+        rec = reg.orders_by_id.get(order_id) if order_id > 0 else None
         if rec is not None and rec.order_status in mapper.TERMINAL_ORDER_STATUSES:
             msg = f"order_id {order_id} already terminal (status={rec.order_status})"
             self._emit_cancel_error(
@@ -1721,10 +1853,10 @@ class KernelServer:
                 )
                 self._send_err(conn, 200, "INVALID_PARAM", msg, close=close)
                 return
-            self.registry.enqueue_pending_cancel(
-                order_id, self._mono_fn(), client_req_id=client_req_id
+            reg.enqueue_pending_cancel(order_id, self._mono_fn(), client_req_id=client_req_id)
+            self.logger.info(
+                f"cancel queued (pending sysid) account={account_id} order_id={order_id}"
             )
-            self.logger.info(f"cancel queued (pending sysid) order_id={order_id}")
             self._send_ok(
                 conn,
                 {"order_id": order_id, "order_sysid": "", "queued": True},
@@ -1764,68 +1896,110 @@ class KernelServer:
         self.logger.warning(f"admin trading_paused set to {paused}")
         self._send_ok(conn, {"trading_paused": self.trading_paused}, close=close)
 
-    def _handle_admin_cancel_all(self, conn: _Conn, *, close: bool) -> None:
+    def _handle_admin_cancel_all(self, conn: _Conn, body: bytes, *, close: bool) -> None:
         if self.config.read_only:
             self._send_err(conn, 200, "READ_ONLY", "kernel is in read-only mode", close=close)
             return
-        if not self.registry.ready:
-            self._ensure_recovered()
-        if (raw_orders := self._query_detail_or_error(conn, "order", close=close)) is None:
+        req, parse_err = _parse_json_object(body, allow_empty=True)
+        if req is None:
+            self._send_err(conn, 200, "INVALID_PARAM", parse_err or "", close=close)
             return
 
-        cancelable = self.registry.merge_orders_with_pending(raw_orders, cancelable_only=True)
+        req_account = str(req.get("account_id", "")).strip()
+        if req_account:
+            if err := self._check_account(req_account):
+                self._send_err(conn, 200, "ACCOUNT_MISMATCH", err, close=close)
+                return
+            target_accounts = (req_account,)
+        else:
+            target_accounts = self.account_ids
+
+        total = 0
         cancelled: list[int] = []
         queued: list[int] = []
         failed: list[dict[str, Any]] = []
+        by_account: dict[str, dict[str, Any]] = {}
         now_mono = self._mono_fn()
 
-        for item in cancelable:
-            oid = int(item["order_id"])
-            sysid = str(item.get("order_sysid", "")).strip()
-            market = mapper.market_from_stock_code(str(item.get("stock_code", "")))
-            if sysid:
-                ok, err_msg = self._invoke_cancel(self.config.account_id, oid, market, sysid)
-                if ok:
-                    cancelled.append(oid)
-                else:
-                    failed.append({"order_id": oid, "order_sysid": sysid, "msg": err_msg})
-            elif oid > 0 and oid in self.registry.orders_by_id:
-                self.registry.enqueue_pending_cancel(oid, now_mono)
-                queued.append(oid)
+        for aid in target_accounts:
+            reg = self.registries[aid]
+            if not reg.ready:
+                self._ensure_recovered(aid)
+            if (raw_orders := self._query_detail_or_error(conn, aid, "order", close=close)) is None:
+                return
+            cancelable = reg.merge_orders_with_pending(raw_orders, cancelable_only=True)
+            acct_cancelled: list[int] = []
+            acct_queued: list[int] = []
+            acct_failed: list[dict[str, Any]] = []
+            for item in cancelable:
+                oid = int(item["order_id"])
+                sysid = str(item.get("order_sysid", "")).strip()
+                market = mapper.market_from_stock_code(str(item.get("stock_code", "")))
+                if sysid:
+                    ok, err_msg = self._invoke_cancel(aid, oid, market, sysid)
+                    if ok:
+                        acct_cancelled.append(oid)
+                    else:
+                        acct_failed.append(
+                            {
+                                "account_id": aid,
+                                "order_id": oid,
+                                "order_sysid": sysid,
+                                "msg": err_msg,
+                            }
+                        )
+                elif oid > 0 and oid in reg.orders_by_id:
+                    reg.enqueue_pending_cancel(oid, now_mono)
+                    acct_queued.append(oid)
+            total += len(cancelable)
+            cancelled.extend(acct_cancelled)
+            queued.extend(acct_queued)
+            failed.extend(acct_failed)
+            by_account[aid] = {
+                "total": len(cancelable),
+                "cancelled": acct_cancelled,
+                "queued": acct_queued,
+                "failed": acct_failed,
+            }
 
         self.logger.warning(
-            f"admin cancel_all executed total={len(cancelable)} cancelled={len(cancelled)} "
-            f"queued={len(queued)} failed={len(failed)}"
+            f"admin cancel_all executed accounts={list(target_accounts)} total={total} "
+            f"cancelled={len(cancelled)} queued={len(queued)} failed={len(failed)}"
         )
         self._send_ok(
             conn,
             {
-                "total": len(cancelable),
+                "total": total,
                 "cancelled": cancelled,
                 "queued": queued,
                 "failed": failed,
+                "by_account": by_account,
             },
             close=close,
         )
 
-    def _remember_cancel_req(self, order_id: int, order_sysid: str, client_req_id: str) -> None:
+    def _remember_cancel_req(
+        self, account_id: str, order_id: int, order_sysid: str, client_req_id: str
+    ) -> None:
         if not client_req_id:
             return
         if order_id > 0:
-            self._cancel_req_by_order[order_id] = client_req_id
-            self._cancel_req_by_order.move_to_end(order_id)
+            key_o = (account_id, order_id)
+            self._cancel_req_by_order[key_o] = client_req_id
+            self._cancel_req_by_order.move_to_end(key_o)
             while len(self._cancel_req_by_order) > MAX_CANCEL_REQ_CACHE:
                 self._cancel_req_by_order.popitem(last=False)
         if order_sysid:
-            self._cancel_req_by_sysid[order_sysid] = client_req_id
-            self._cancel_req_by_sysid.move_to_end(order_sysid)
+            key_s = (account_id, order_sysid)
+            self._cancel_req_by_sysid[key_s] = client_req_id
+            self._cancel_req_by_sysid.move_to_end(key_s)
             while len(self._cancel_req_by_sysid) > MAX_CANCEL_REQ_CACHE:
                 self._cancel_req_by_sysid.popitem(last=False)
 
-    def _pop_cancel_req(self, order_id: int, order_sysid: str) -> str:
-        cid = self._cancel_req_by_order.pop(order_id, "") if order_id > 0 else ""
+    def _pop_cancel_req(self, account_id: str, order_id: int, order_sysid: str) -> str:
+        cid = self._cancel_req_by_order.pop((account_id, order_id), "") if order_id > 0 else ""
         if order_sysid:
-            cid2 = self._cancel_req_by_sysid.pop(order_sysid, "")
+            cid2 = self._cancel_req_by_sysid.pop((account_id, order_sysid), "")
             cid = cid or cid2
         return cid
 
@@ -1846,23 +2020,28 @@ class KernelServer:
 
         if self._cancel_fn is None or self.active_ctx is None:
             return _fail("cancel or ContextInfo unavailable")
-        self._remember_cancel_req(order_id, order_sysid, client_req_id)
+        self._remember_cancel_req(account_id, order_id, order_sysid, client_req_id)
         t0 = time.perf_counter()
         try:
             ret = self._cancel_fn(order_sysid, account_id, "STOCK", self.active_ctx)
         except Exception as exc:
-            self._pop_cancel_req(order_id, order_sysid)
+            self._pop_cancel_req(account_id, order_id, order_sysid)
             msg = f"cancel exception: {exc}"
-            self.logger.error(f"cancel failed id={order_id} sysid={order_sysid}: {msg}")
+            self.logger.error(
+                f"cancel failed account={account_id} id={order_id} sysid={order_sysid}: {msg}"
+            )
             return _fail(msg)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if ret is False or (isinstance(ret, int) and not isinstance(ret, bool) and ret < 0):
-            self._pop_cancel_req(order_id, order_sysid)
+            self._pop_cancel_req(account_id, order_id, order_sysid)
             msg = f"cancel returned {ret!r}"
-            self.logger.warning(f"cancel rejected id={order_id} sysid={order_sysid}: {msg}")
+            self.logger.warning(
+                f"cancel rejected account={account_id} id={order_id} sysid={order_sysid}: {msg}"
+            )
             return _fail(msg)
         self.logger.info(
-            f"cancel sent id={order_id} sysid={order_sysid} ret={ret!r} ms={elapsed_ms}"
+            f"cancel sent account={account_id} id={order_id} sysid={order_sysid} "
+            f"ret={ret!r} ms={elapsed_ms}"
         )
         return True, ""
 
@@ -1870,36 +2049,44 @@ class KernelServer:
 
     def _resolve_http_acks_ok(
         self,
+        account_id: str,
         order_id: int,
         payload: dict[str, Any],
         *,
         record_idempotency: bool = True,
     ) -> None:
-        if record_idempotency:
-            rec = self.registry.orders_by_id.get(order_id)
+        reg = self.registries.get(account_id)
+        if record_idempotency and reg is not None:
+            rec = reg.orders_by_id.get(order_id)
             if rec is not None:
-                self._record_idempotency_accepted(rec.client_req_id, order_id, payload)
-        waiters = self.pending_http_acks.pop(order_id, None)
+                self._record_idempotency_accepted(account_id, rec.client_req_id, order_id, payload)
+        waiters = self.pending_http_acks.pop((account_id, order_id), None)
         if not waiters:
             return
         for idx, waiter in enumerate(waiters):
-            waiter.conn.waiting_order_id = None
+            waiter.conn.waiting_order_key = None
             resp = {**payload, "duplicated": True} if idx > 0 else dict(payload)
             if record_idempotency:
-                self._record_idempotency_accepted(waiter.client_req_id, order_id, payload)
+                self._record_idempotency_accepted(
+                    account_id, waiter.client_req_id, order_id, payload
+                )
             self._send_ok(waiter.conn, resp, close=waiter.close)
 
-    def _resolve_http_acks_error(self, order_id: int, code: str, msg: str) -> None:
-        rec = self.registry.orders_by_id.get(order_id)
-        if rec is not None:
-            self._record_idempotency_rejected(rec.client_req_id, order_id, code, msg)
-        waiters = self.pending_http_acks.pop(order_id, None)
+    def _resolve_http_acks_error(self, account_id: str, order_id: int, code: str, msg: str) -> None:
+        reg = self.registries.get(account_id)
+        if reg is not None:
+            rec = reg.orders_by_id.get(order_id)
+            if rec is not None:
+                self._record_idempotency_rejected(
+                    account_id, rec.client_req_id, order_id, code, msg
+                )
+        waiters = self.pending_http_acks.pop((account_id, order_id), None)
         if not waiters:
             return
         err_data = _order_error_data(code, order_id)
         for waiter in waiters:
-            waiter.conn.waiting_order_id = None
-            self._record_idempotency_rejected(waiter.client_req_id, order_id, code, msg)
+            waiter.conn.waiting_order_key = None
+            self._record_idempotency_rejected(account_id, waiter.client_req_id, order_id, code, msg)
             self._send_err(waiter.conn, 200, code, msg, close=waiter.close, data=err_data)
 
     # ======================== SSE 广播与维护 ========================
@@ -1907,9 +2094,14 @@ class KernelServer:
     def broadcast_sse(self, event_name: str, payload: dict[str, Any]) -> int:
         self.event_seq += 1
         event_id = f"{self.boot_id}-{self.event_seq}"
+        acct_id = str(payload.get("account_id", "")).strip()
         frame = _format_sse_frame(event_name, payload, event_id=event_id)
-        self.sse_buffer.append(_SseEvent(seq=self.event_seq, event_id=event_id, frame=frame))
+        self.sse_buffer.append(
+            _SseEvent(seq=self.event_seq, event_id=event_id, frame=frame, account_id=acct_id)
+        )
         for conn in list(self.sse_conns):
+            if conn.sse_account_ids and acct_id and acct_id not in conn.sse_account_ids:
+                continue
             if len(conn.send_buf) > self.config.sse_max_send_buf:
                 self.logger.warning(f"closing slow sse client {conn.addr[0]}:{conn.addr[1]}")
                 self._close_conn(conn)
@@ -1942,10 +2134,12 @@ class KernelServer:
     def _check_day_rollover(self) -> None:
         now_dt = self._datetime_fn()
         today = now_dt.date()
-        if today == self.registry.trading_date:
+        if today == self.trading_date:
             return
-        self.logger.info(f"day rollover detected: {self.registry.trading_date} -> {today}")
-        self.registry.reset_for_new_day(today, now_dt=now_dt)
+        self.logger.info(f"day rollover detected: {self.trading_date} -> {today}")
+        self.trading_date = today
+        for reg in self.registries.values():
+            reg.reset_for_new_day(today, now_dt=now_dt)
         ts_ms = int(self._now_fn() * 1000)
         new_boot_id = f"{ts_ms}-{self.bound_port}"
         if new_boot_id == self.boot_id:
@@ -1953,8 +2147,8 @@ class KernelServer:
         self.boot_id = new_boot_id
         self.event_seq = 0
         self.sse_buffer.clear()
-        self._last_asset_sig = None
-        self._last_status_emitted = None
+        self._last_asset_sigs.clear()
+        self._last_status_emitted.clear()
         self._last_position_sigs.clear()
         self._last_recovery_check_mono = 0.0
         self._orders_today_count = 0
@@ -1962,24 +2156,29 @@ class KernelServer:
         self._risk_rejected_count = 0
         self._cancel_req_by_order.clear()
         self._cancel_req_by_sysid.clear()
-        for order_id in list(self.pending_http_acks):
-            self._resolve_http_acks_error(order_id, "BOOT_ID_MISMATCH", "trading day rolled over")
+        for aid, order_id in list(self.pending_http_acks):
+            self._resolve_http_acks_error(
+                aid, order_id, "BOOT_ID_MISMATCH", "trading day rolled over"
+            )
         # 断开旧 SSE 连接，促使客户端带新 boot_id 重连并自动重置本地基线
         for conn in list(self.sse_conns):
             self._close_conn(conn)
 
     def _expire_http_acks(self, now_mono: float) -> None:
-        for order_id, waiters in list(self.pending_http_acks.items()):
+        for order_key, waiters in list(self.pending_http_acks.items()):
+            account_id, order_id = order_key
+            reg = self.registries.get(account_id)
             still_waiting: list[_PendingHttpAck] = []
             for waiter in waiters:
                 if now_mono < waiter.deadline_mono:
                     still_waiting.append(waiter)
                     continue
-                waiter.conn.waiting_order_id = None
-                rec = self.registry.orders_by_id.get(order_id)
+                waiter.conn.waiting_order_key = None
+                rec = reg.orders_by_id.get(order_id) if reg is not None else None
                 if rec is not None and rec.order_status == _xtconst.ORDER_JUNK:
                     self._send_order_junk_error(
                         waiter.conn,
+                        account_id,
                         order_id,
                         waiter.client_req_id,
                         rec.status_msg,
@@ -1992,12 +2191,14 @@ class KernelServer:
                         rec.order_status if rec else _xtconst.ORDER_WAIT_REPORTING,
                         wait_timeout=True,
                     )
-                    self._record_idempotency_accepted(waiter.client_req_id, order_id, payload)
+                    self._record_idempotency_accepted(
+                        account_id, waiter.client_req_id, order_id, payload
+                    )
                     self._send_ok(waiter.conn, payload, close=waiter.close)
             if still_waiting:
-                self.pending_http_acks[order_id] = still_waiting
+                self.pending_http_acks[order_key] = still_waiting
             else:
-                self.pending_http_acks.pop(order_id, None)
+                self.pending_http_acks.pop(order_key, None)
 
     def _maintain_connections(self, now_mono: float) -> None:
         for conn in list(self.conns.values()):
@@ -2009,7 +2210,7 @@ class KernelServer:
                 if now_mono - conn.last_active >= 0.05:
                     self._close_conn(conn)
             elif (
-                conn.waiting_order_id is None
+                conn.waiting_order_key is None
                 and conn.waiting_data_req_id is None
                 and now_mono - conn.last_active >= self.config.http_idle_timeout
             ):
@@ -2027,62 +2228,84 @@ class KernelServer:
     def _maintenance(self, now_mono: float) -> None:
         if (
             self.has_trader
-            and not self.registry.ready
+            and not self.ready
             and now_mono - self._last_recovery_check_mono >= RECOVERY_CHECK_INTERVAL
         ):
             self._last_recovery_check_mono = now_mono
-            self._ensure_recovered()
+            self._ensure_all_recovered()
 
         self._expire_http_acks(now_mono)
 
-        for pc in self.registry.expire_pending_cancels(now_mono):
-            msg = f"pending cancel timed out waiting for order_sysid (order_id={pc.order_id})"
-            self.logger.warning(msg)
-            self._emit_cancel_error(
-                pc.account_id,
-                pc.order_id,
-                pc.market,
-                "",
-                msg,
-                client_req_id=pc.client_req_id,
-            )
+        for reg in self.registries.values():
+            for pc in reg.expire_pending_cancels(now_mono):
+                msg = (
+                    f"pending cancel timed out waiting for order_sysid "
+                    f"(account={pc.account_id}, order_id={pc.order_id})"
+                )
+                self.logger.warning(msg)
+                self._emit_cancel_error(
+                    pc.account_id,
+                    pc.order_id,
+                    pc.market,
+                    "",
+                    msg,
+                    client_req_id=pc.client_req_id,
+                )
 
         self._reap_stale_data_clients(now_mono)
         self._maintain_connections(now_mono)
 
     # ======================== 大 QMT 原生回调入口 ========================
 
-    def _matches_account(self, obj: Any) -> bool:
-        acct_id = mapper.clean_str(mapper.safe_getattr(obj, "m_strAccountID"))
-        return not acct_id or acct_id == self.config.account_id
+    def _resolve_callback_account(self, raw_account_id: str) -> str | None:
+        cleaned = raw_account_id.strip()
+        if cleaned:
+            return cleaned if cleaned in self._account_id_set else None
+        if len(self.account_ids) == 1:
+            return self.account_ids[0]
+        return None
+
+    def _resolve_obj_account(self, obj: Any) -> str | None:
+        return self._resolve_callback_account(
+            mapper.clean_str(mapper.safe_getattr(obj, "m_strAccountID"))
+        )
 
     def on_account_callback(self, ctx: Any, account_info: Any) -> None:
         if self.closed or not self.has_trader:
             return
         self.active_ctx = ctx
         try:
-            if not self._matches_account(account_info):
+            acct_id = self._resolve_obj_account(account_info)
+            if acct_id is None:
                 return
             self._last_callback_ts["account"] = self._now_fn()
 
             status_info = mapper.map_account_status(account_info)
-            self.account_status = status_info["status"]
-            if self.account_status == _xtconst.ACCOUNT_STATUS_INVALID:
+            if not status_info["account_id"]:
+                status_info["account_id"] = acct_id
+            status_val = status_info["status"]
+            self.account_statuses[acct_id] = status_val
+            if status_val == _xtconst.ACCOUNT_STATUS_INVALID:
                 raw_status = mapper.clean_str(mapper.safe_getattr(account_info, "m_strStatus"))
                 if raw_status:
-                    self.logger.warning(f"unrecognized account status: {raw_status!r}")
+                    self.logger.warning(
+                        f"unrecognized account status account={acct_id}: {raw_status!r}"
+                    )
 
-            if self.account_status == _xtconst.ACCOUNT_STATUS_OK and not self.registry.ready:
-                self._ensure_recovered()
+            reg = self.registries[acct_id]
+            if status_val == _xtconst.ACCOUNT_STATUS_OK and not reg.ready:
+                self._ensure_recovered(acct_id)
 
-            if self._last_status_emitted != self.account_status:
-                self._last_status_emitted = self.account_status
+            if self._last_status_emitted.get(acct_id) != status_val:
+                self._last_status_emitted[acct_id] = status_val
                 self.broadcast_sse("account_status", status_info)
 
             asset = mapper.map_asset(account_info)
+            if not asset["account_id"]:
+                asset["account_id"] = acct_id
             sig = tuple(asset[k] for k in _ASSET_SIG_KEYS)
-            if sig != self._last_asset_sig:
-                self._last_asset_sig = sig
+            if sig != self._last_asset_sigs.get(acct_id):
+                self._last_asset_sigs[acct_id] = sig
                 self.broadcast_sse("stock_asset", asset)
         except Exception as exc:
             self.logger.error(f"on_account_callback error: {exc}")
@@ -2092,13 +2315,17 @@ class KernelServer:
             return
         self.active_ctx = ctx
         try:
-            if not self._matches_account(order_info):
+            acct_id = self._resolve_obj_account(order_info)
+            if acct_id is None:
                 return
             self._last_callback_ts["order"] = self._now_fn()
 
-            mapped = self.registry.map_and_record_order(order_info)
+            reg = self.registries[acct_id]
+            mapped = reg.map_and_record_order(order_info)
             if mapped is None:
                 return
+            if not mapped["account_id"]:
+                mapped["account_id"] = acct_id
 
             order_id: int = mapped["order_id"]
             order_sysid: str = mapped["order_sysid"]
@@ -2106,7 +2333,7 @@ class KernelServer:
 
             # 处理提前撤单队列（避免对终态废单的合成 xt... sysid 发起无效 cancel）
             if order_status in mapper.TERMINAL_ORDER_STATUSES:
-                if (pc := self.registry.pop_pending_cancel(order_id)) is not None:
+                if (pc := reg.pop_pending_cancel(order_id)) is not None:
                     self._emit_cancel_error(
                         pc.account_id,
                         order_id,
@@ -2115,7 +2342,7 @@ class KernelServer:
                         f"order reached terminal status {order_status} before cancel",
                         client_req_id=pc.client_req_id,
                     )
-            elif order_sysid and (pc := self.registry.pop_pending_cancel(order_id)) is not None:
+            elif order_sysid and (pc := reg.pop_pending_cancel(order_id)) is not None:
                 self._invoke_cancel(
                     pc.account_id,
                     order_id,
@@ -2125,24 +2352,27 @@ class KernelServer:
                 )
 
             # 唤醒延迟 HTTP 回包并同步推进幂等状态（含客户端已断连场景）
-            rec = self.registry.orders_by_id.get(order_id)
+            rec = reg.orders_by_id.get(order_id)
             cached_idem = (
-                self.registry.get_idempotency(rec.client_req_id)
+                reg.get_idempotency(rec.client_req_id)
                 if rec is not None and rec.client_req_id
                 else None
             )
-            needs_ack_resolution = order_id in self.pending_http_acks or (
+            order_key = (acct_id, order_id)
+            needs_ack_resolution = order_key in self.pending_http_acks or (
                 cached_idem is not None and cached_idem.state == "waiting"
             )
             if needs_ack_resolution:
                 if order_status == _xtconst.ORDER_JUNK:
                     self._resolve_http_acks_error(
+                        acct_id,
                         order_id,
                         "ORDER_REJECTED",
                         mapped["status_msg"] or "order rejected (ORDER_JUNK)",
                     )
                 elif _is_order_reported(order_status, order_sysid):
                     self._resolve_http_acks_ok(
+                        acct_id,
                         order_id,
                         _order_ack_payload(order_id, order_sysid, order_status),
                     )
@@ -2156,12 +2386,16 @@ class KernelServer:
             return
         self.active_ctx = ctx
         try:
-            if not self._matches_account(deal_info):
+            acct_id = self._resolve_obj_account(deal_info)
+            if acct_id is None:
                 return
             self._last_callback_ts["deal"] = self._now_fn()
-            mapped = self.registry.map_trade(deal_info)
+            reg = self.registries[acct_id]
+            mapped = reg.map_trade(deal_info)
+            if not mapped["account_id"]:
+                mapped["account_id"] = acct_id
             oid = mapped["order_id"]
-            rec = self.registry.orders_by_id.get(oid) if oid > 0 else None
+            rec = reg.orders_by_id.get(oid) if oid > 0 else None
             self.broadcast_sse("stock_trade", _with_client_req_id(mapped, rec))
         except Exception as exc:
             self.logger.error(f"on_deal_callback error: {exc}")
@@ -2171,14 +2405,18 @@ class KernelServer:
             return
         self.active_ctx = ctx
         try:
-            if not self._matches_account(position_info):
+            acct_id = self._resolve_obj_account(position_info)
+            if acct_id is None:
                 return
             self._last_callback_ts["position"] = self._now_fn()
             mapped = mapper.map_position(position_info)
+            if not mapped["account_id"]:
+                mapped["account_id"] = acct_id
             code = mapped["stock_code"]
             sig = tuple(mapped[k] for k in _POSITION_SIG_KEYS)
-            if self._last_position_sigs.get(code) != sig:
-                self._last_position_sigs[code] = sig
+            pos_key = (acct_id, code)
+            if self._last_position_sigs.get(pos_key) != sig:
+                self._last_position_sigs[pos_key] = sig
                 self.broadcast_sse("stock_position", mapped)
         except Exception as exc:
             self.logger.error(f"on_position_callback error: {exc}")
@@ -2188,15 +2426,17 @@ class KernelServer:
             return
         self.active_ctx = ctx
         try:
-            acct_id, parsed_id, remark, stock_code = mapper.extract_order_error_identity(
+            raw_acct_id, parsed_id, remark, stock_code = mapper.extract_order_error_identity(
                 pass_order_info
             )
-            if acct_id and acct_id != self.config.account_id:
+            acct_id = self._resolve_callback_account(raw_acct_id)
+            if acct_id is None:
                 return
             self._last_callback_ts["order_error"] = self._now_fn()
 
+            reg = self.registries[acct_id]
             order_id = parsed_id if parsed_id is not None else -1
-            rec = self.registry.orders_by_id.get(order_id) if order_id > 0 else None
+            rec = reg.orders_by_id.get(order_id) if order_id > 0 else None
             strategy_name = rec.strategy_name if rec is not None else ""
             orig_remark = rec.order_remark if rec is not None else remark
             err_msg = str(msg)
@@ -2206,14 +2446,17 @@ class KernelServer:
                 rec.status_msg = err_msg
                 rec.reported = True
 
-            self.logger.warning(f"orderError id={order_id} code={stock_code} msg={err_msg}")
+            self.logger.warning(
+                f"orderError account={acct_id} id={order_id} code={stock_code} msg={err_msg}"
+            )
 
+            order_key = (acct_id, order_id)
             if order_id > 0 and (
-                order_id in self.pending_http_acks or (rec is not None and bool(rec.client_req_id))
+                order_key in self.pending_http_acks or (rec is not None and bool(rec.client_req_id))
             ):
-                self._resolve_http_acks_error(order_id, "ORDER_REJECTED", err_msg)
+                self._resolve_http_acks_error(acct_id, order_id, "ORDER_REJECTED", err_msg)
 
-            if order_id > 0 and (pc := self.registry.pop_pending_cancel(order_id)) is not None:
+            if order_id > 0 and (pc := reg.pop_pending_cancel(order_id)) is not None:
                 self._emit_cancel_error(
                     pc.account_id,
                     order_id,
@@ -2224,7 +2467,7 @@ class KernelServer:
                 )
 
             err_payload = mapper.map_order_error(
-                account_id=acct_id or self.config.account_id,
+                account_id=acct_id,
                 order_id=order_id,
                 error_msg=err_msg,
                 strategy_name=strategy_name,
@@ -2235,32 +2478,54 @@ class KernelServer:
         except Exception as exc:
             self.logger.error(f"on_order_error_callback error: {exc}")
 
+    def _find_account_for_cancel_error(
+        self,
+        raw_acct_id: str,
+        parsed_id: int | None,
+        order_sysid: str,
+    ) -> str | None:
+        if resolved := self._resolve_callback_account(raw_acct_id):
+            return resolved
+        if order_sysid:
+            for aid, reg in self.registries.items():
+                if reg.get_order_id_by_sysid(order_sysid) > 0:
+                    return aid
+        if parsed_id is not None and parsed_id > 0:
+            for aid, reg in self.registries.items():
+                if parsed_id in reg.orders_by_id:
+                    return aid
+        return None
+
     def on_cancel_error_callback(self, ctx: Any, cancel_info: Any, msg: str = "") -> None:
         if self.closed or not self.has_trader:
             return
         self.active_ctx = ctx
         try:
-            acct_id, parsed_id, order_sysid, market = mapper.extract_cancel_error_identity(
+            raw_acct_id, parsed_id, order_sysid, market = mapper.extract_cancel_error_identity(
                 cancel_info
             )
-            if acct_id and acct_id != self.config.account_id:
+            acct_id = self._find_account_for_cancel_error(raw_acct_id, parsed_id, order_sysid)
+            if acct_id is None:
                 return
             self._last_callback_ts["cancel_error"] = self._now_fn()
 
+            reg = self.registries[acct_id]
             order_id = parsed_id if parsed_id is not None else -1
             if order_id <= 0 and order_sysid:
-                order_id = self.registry.get_order_id_by_sysid(order_sysid)
-            rec = self.registry.orders_by_id.get(order_id) if order_id > 0 else None
+                order_id = reg.get_order_id_by_sysid(order_sysid)
+            rec = reg.orders_by_id.get(order_id) if order_id > 0 else None
             if not order_sysid and rec is not None:
                 order_sysid = rec.order_sysid
             if market < 0 and rec is not None:
                 market = mapper.market_from_stock_code(rec.stock_code)
 
             err_msg = str(msg) or "cancel rejected"
-            client_req_id = self._pop_cancel_req(order_id, order_sysid)
-            self.logger.warning(f"cancelError id={order_id} sysid={order_sysid} msg={err_msg}")
+            client_req_id = self._pop_cancel_req(acct_id, order_id, order_sysid)
+            self.logger.warning(
+                f"cancelError account={acct_id} id={order_id} sysid={order_sysid} msg={err_msg}"
+            )
             self._emit_cancel_error(
-                acct_id or self.config.account_id,
+                acct_id,
                 order_id,
                 market,
                 order_sysid,

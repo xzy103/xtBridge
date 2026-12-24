@@ -23,6 +23,7 @@ from .server import (
     SSE_HEARTBEAT_SEC,
     KernelConfig,
     KernelServer,
+    _normalize_account_ids,
 )
 
 RUNTIMES_ATTR = "_xtbridge_runtimes"
@@ -156,7 +157,7 @@ def _close_server(
 def create_kernel(
     target_globals: dict[str, Any],
     *,
-    account_id: str = "",
+    account_ids: str | Iterable[str] = (),
     port: int = 18766,
     token: str = "",
     allowed_ips: Iterable[str] = (),
@@ -179,10 +180,11 @@ def create_kernel(
     datetime_fn: Callable[[], datetime.datetime] | None = None,
 ) -> KernelServer:
     """直接从策略全局命名空间提取内置 API 并创建 ``KernelServer`` 实例。"""
+    accts = _normalize_account_ids(account_ids)
     ips = frozenset(ip.strip() for ip in allowed_ips if ip and ip.strip())
     blocked = frozenset(code.strip().upper() for code in blocked_codes if code and code.strip())
     config = KernelConfig(
-        account_id=account_id.strip(),
+        account_ids=accts,
         port=port,
         token=token,
         allowed_ips=ips,
@@ -215,7 +217,7 @@ def create_kernel(
 def mount(
     target_globals: dict[str, Any],
     *,
-    account_id: str = "",
+    account_ids: str | Iterable[str] = (),
     version: str = "",
     port: int = 18766,
     token: str = "",
@@ -243,11 +245,11 @@ def mount(
 ) -> None:
     """将 xtbridge 内核生命周期与回调入口挂载到大 QMT 策略全局命名空间。
 
-    ``account_id`` 非空时同时具备交易与按需行情能力；留空 ``""`` 时为独立纯行情实例。
+    ``account_ids`` 非空时同时具备交易与按需行情能力；留空时为独立纯行情实例。
     """
-    acct = account_id.strip()
+    accts = _normalize_account_ids(account_ids)
     kernel_kwargs: dict[str, Any] = {
-        "account_id": acct,
+        "account_ids": accts,
         "port": port,
         "token": token,
         "allowed_ips": tuple(allowed_ips),
@@ -293,9 +295,10 @@ def mount(
 
     def init(ContextInfo: Any) -> None:
         nonlocal active_server
-        if acct:
-            ContextInfo.account_id = acct
-            ContextInfo.set_account(acct)
+        if accts:
+            ContextInfo.account_id = accts[0]
+            for aid in accts:
+                ContextInfo.set_account(aid)
 
         # 仅关闭本策略自身或其目标固定端口上的旧实例，不干扰其他端口运行中的实例
         _close_server(active_server)
@@ -310,7 +313,8 @@ def mount(
         ContextInfo.run_time("poll_io", poll_interval, "2026-01-01 00:00:00", "SH")
         srv.logger.info(
             f"xtbridge kernel v{srv.version} started on http://{srv.bind_host}:{srv.bound_port} "
-            f"capabilities={srv.capabilities} poll={poll_interval} boot_id={srv.boot_id}"
+            f"accounts={list(srv.account_ids)} capabilities={srv.capabilities} "
+            f"poll={poll_interval} boot_id={srv.boot_id}"
         )
 
     def poll_io(ContextInfo: Any) -> None:

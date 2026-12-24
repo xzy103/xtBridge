@@ -890,7 +890,7 @@ def test_unready_account_gate_and_mount_reload() -> None:
         # 账号登录成功后自动完成恢复并放行下单
         kernel.account.m_strStatus = "登录成功"
         kernel.emit_account_callback()
-        assert _wait_until(lambda: kernel.server is not None and kernel.server.registry.ready)
+        assert _wait_until(lambda: kernel.server is not None and kernel.server.ready)
         assert (
             trader.order_stock(
                 DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
@@ -908,7 +908,7 @@ def test_mount_closes_previous_runtime_and_registers_handlers() -> None:
     ctx = MockContextInfo()
     mount(
         ns,
-        account_id="8880001",
+        account_ids=("8880001",),
         version="0.1.0",
         port=0,
         skip_upgrade=True,
@@ -1071,7 +1071,8 @@ def test_wait_ms_disconnect_retry_preserves_rejection_and_acceptance() -> None:
         return _wait_until(
             lambda: (
                 kernel.server is not None
-                and (entry := kernel.server.registry.get_idempotency(req_id)) is not None
+                and (entry := kernel.server.registries["8880001"].get_idempotency(req_id))
+                is not None
                 and entry.state == expected_state
             ),
             timeout=2.0,
@@ -1200,10 +1201,11 @@ def test_cancel_terminal_junk_order_blocked_and_recovery_on_cancel_and_trades() 
 
         def _reset_unready() -> None:
             assert kernel.server is not None
-            kernel.server.registry.ready = False
-            kernel.server.registry.orders_by_id.clear()
-            kernel.server.registry.sysid_to_id.clear()
-            kernel.server.registry.id_to_sysid.clear()
+            reg = kernel.server.registries["8880001"]
+            reg.ready = False
+            reg.orders_by_id.clear()
+            reg.sysid_to_id.clear()
+            reg.id_to_sysid.clear()
             kernel.server._last_recovery_check_mono = time.monotonic() + 60.0
 
         kernel.run_on_poll_thread(_reset_unready)
@@ -1273,12 +1275,12 @@ def test_non_blocking_ip_reject_and_bind_conflict_cleanup() -> None:
         assert time.monotonic() - t0 < 0.5
 
     # 同端口重复绑定必须失败且不泄漏资源
-    cfg1 = KernelConfig(account_id="8880001", port=0, enable_audit_log=False)
+    cfg1 = KernelConfig(account_ids=("8880001",), port=0, enable_audit_log=False)
     with contextlib.closing(
         KernelServer(cfg1, passorder_fn=None, cancel_fn=None, get_trade_detail_data_fn=None)
     ) as srv1:
         cfg2 = KernelConfig(
-            account_id="8880001",
+            account_ids=("8880001",),
             port=srv1.bound_port,
             enable_audit_log=False,
         )
@@ -1472,13 +1474,13 @@ def test_sse_baseline_preserves_state_when_kernel_date_differs_from_local() -> N
                 "boot_id": "boot-tz",
                 "last_seq": 0,
                 "gap": False,
-                "account_id": "8880001",
+                "account_ids": ["8880001"],
                 "ready": False,
                 "trading_date": other_day,
             }
         )
-        consumer.record_submitted_order(1001)
-        assert 1001 in consumer._known_orders
+        consumer.record_submitted_order("8880001", 1001)
+        assert ("8880001", 1001) in consumer._known_orders
 
         # 收到实时委托事件时不得因本地日期不同清空 _known_orders
         consumer._handle_frame(
@@ -1495,8 +1497,8 @@ def test_sse_baseline_preserves_state_when_kernel_date_differs_from_local() -> N
             ),
             "boot-tz-1",
         )
-        assert 1001 in consumer._known_orders
-        assert 1002 in consumer._known_orders
+        assert ("8880001", 1001) in consumer._known_orders
+        assert ("8880001", 1002) in consumer._known_orders
 
 
 def test_async_order_and_cancel_unexpected_error_cleans_pending_sets(
@@ -1582,7 +1584,7 @@ def test_kernel_non_loopback_security_warning_and_audit_logger_threadsafe(
     with contextlib.closing(
         KernelServer(
             KernelConfig(
-                account_id="8880001",
+                account_ids=("8880001",),
                 port=0,
                 allowed_ips=frozenset({"0.0.0.0"}),
                 enable_audit_log=False,

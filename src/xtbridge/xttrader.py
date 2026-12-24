@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -109,6 +109,7 @@ class XtQuantTrader:
         session: int = 0,
         callback: XtQuantTraderCallback | None = None,
         *,
+        account_ids: str | Iterable[str] | None = None,
         sync_wait_ms: int = 0,
         sse_read_timeout: float = DEFAULT_SSE_READ_TIMEOUT,
         reconnect_delays: tuple[float, ...] = DEFAULT_RECONNECT_DELAYS,
@@ -141,6 +142,7 @@ class XtQuantTrader:
         self.sse_consumer = SseEventConsumer(
             self.client,
             self._dispatch_event,
+            account_ids=account_ids,
             read_timeout=sse_read_timeout,
             reconnect_delays=reconnect_delays,
         )
@@ -230,7 +232,7 @@ class XtQuantTrader:
         caps = ping_data.get("capabilities")
         if isinstance(caps, list) and "trader" not in caps:
             logger.error(
-                "connect failed: 目标内核未配置 ACCOUNT_ID，仅提供 xtdata 服务 (capabilities=%s)",
+                "connect failed: 目标内核未配置 ACCOUNT_IDS，仅提供 xtdata 服务 (capabilities=%s)",
                 caps,
             )
             self.connected = False
@@ -239,8 +241,8 @@ class XtQuantTrader:
         self._sync_boot_id(str(ping_data.get("boot_id", "")))
 
         self.connected = True
-        account_id = str(ping_data.get("account_id", ""))
-        self.sse_consumer.start(account_id=account_id)
+        account_ids = ping_data.get("account_ids")
+        self.sse_consumer.start(account_ids=account_ids if isinstance(account_ids, list) else ())
         return 0
 
     def sleep(self, seconds: float) -> None:
@@ -510,7 +512,7 @@ class XtQuantTrader:
 
         order_id = int(data.get("order_id", -1))
         if order_id > 0:
-            self.sse_consumer.record_submitted_order(order_id)
+            self.sse_consumer.record_submitted_order(account.account_id, order_id)
         return order_id
 
     def cancel_order_stock(self, account: StockAccount, order_id: int) -> int:
@@ -604,7 +606,7 @@ class XtQuantTrader:
                 data = self.client.place_order(payload, wait_ms=eff_wait_ms)
                 order_id = int(data.get("order_id", -1))
                 if order_id > 0:
-                    self.sse_consumer.record_submitted_order(order_id)
+                    self.sse_consumer.record_submitted_order(account.account_id, order_id)
                 err_msg = ""
             except BridgeError as exc:
                 logger.warning("order_stock_async rejected/failed seq=%s: %s", seq, exc)

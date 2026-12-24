@@ -753,7 +753,9 @@ def test_fault_drill_kernel_restart_recovery_id_isolation_and_gap_reconcile() ->
         kernel.auto_fill_volume = False
 
         # 3. 本地异常单 C（passorder 抛异常未入柜台委托表，消耗一个 order_id）
-        last_allocated_before_err = kernel.server.registry.next_order_id if kernel.server else 0
+        last_allocated_before_err = (
+            kernel.server.registries["8880001"].next_order_id if kernel.server else 0
+        )
         kernel.passorder_behavior = _raiser(RuntimeError("local boom"))
         assert (
             trader.order_stock(
@@ -842,7 +844,9 @@ def test_fault_drill_start_before_login_recovery_and_silent_baseline() -> None:
             lambda: any(s.status == xtconstant.ACCOUNT_STATUS_OK for s in cb.account_statuses),
             timeout=2.0,
         )
-        assert _wait_until(lambda: trader.sse_consumer._baseline_initialized, timeout=2.0)
+        assert _wait_until(
+            lambda: "8880001" in trader.sse_consumer._initialized_accounts, timeout=2.0
+        )
         # 静默基线不应把登录前的历史单当作新回调推给策略
         assert cb.orders == []
 
@@ -1057,8 +1061,8 @@ def test_fault_drill_cross_day_rollover() -> None:
         assert cb.connected.wait(timeout=3.0)
         assert trader.client.boot_id != boot_day1
         assert kernel.server is not None
-        assert kernel.server.registry.trading_date == datetime.date(2026, 12, 22)
-        assert kernel.server.registry.ready is True
+        assert kernel.server.trading_date == datetime.date(2026, 12, 22)
+        assert kernel.server.ready is True
         assert trader.query_stock_orders(DEFAULT_ACCOUNT) == []
 
         # Day 2 下单使用次日 09:25:00 号段，远小于 Day 1 14:59:55 号段且正常回调

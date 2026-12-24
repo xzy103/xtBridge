@@ -132,14 +132,24 @@ def _print_health_details(
     if isinstance(trader, dict):
         ready = bool(trader.get("ready"))
         status_tag = "OK" if ready else "WARN"
+        account_ids = trader.get("account_ids") or []
         print(
-            f"  [{status_tag:4s}] 交易状态: account={trader.get('account_id')} "
-            f"status={trader.get('account_status')} ready={ready} "
+            f"  [{status_tag:4s}] 交易状态: accounts={account_ids} ready={ready} "
             f"sse_clients={trader.get('sse_clients')} orders={trader.get('tracked_orders')} "
             f"pending_cancels={trader.get('pending_cancels')}"
         )
+        accounts_detail = trader.get("accounts") or {}
+        if isinstance(accounts_detail, dict):
+            for aid, info in accounts_detail.items():
+                a_ready = bool(info.get("ready"))
+                a_tag = "OK" if a_ready else "WARN"
+                print(
+                    f"         [{a_tag:4s}] 账号 {aid}: status={info.get('status')} "
+                    f"ready={a_ready} orders={info.get('tracked_orders', 0)} "
+                    f"pending_cancels={info.get('pending_cancels', 0)}"
+                )
         if not ready:
-            warnings_out.append("交易内核尚未完成恢复就绪 (ready=False)")
+            warnings_out.append("交易内核存在尚未完成恢复就绪的账号 (ready=False)")
         risk = trader.get("risk") or {}
         print(
             f"  [INFO] 风控统计: orders_today={risk.get('orders_today', 0)} "

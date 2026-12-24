@@ -15,7 +15,7 @@ import types
 from collections.abc import Callable
 from typing import Any
 
-from ._config import resolve_native_data_spec
+from ._config import is_force_remote_data, resolve_native_data_spec
 
 _MODULE_META_ATTRS = frozenset(
     {
@@ -73,12 +73,19 @@ class _NativeXtDataProxy(types.ModuleType):
             self._xtbridge_synced_key = cur_key
             return client
 
+    def _xtbridge_remote_module(self) -> types.ModuleType:
+        from . import _xtdata_remote
+
+        return _xtdata_remote
+
     def connect(
         self,
         ip: str = "",
         port: Any = None,
         remember_if_success: bool = True,
     ) -> Any:
+        if is_force_remote_data():
+            return self._xtbridge_remote_module().connect(ip, port, remember_if_success)
         del ip, port, remember_if_success
         return self._xtbridge_sync(force_reconnect=False, return_client=True)
 
@@ -88,15 +95,21 @@ class _NativeXtDataProxy(types.ModuleType):
         port: Any = None,
         remember_if_success: bool = True,
     ) -> Any:
+        if is_force_remote_data():
+            return self._xtbridge_remote_module().reconnect(ip, port, remember_if_success)
         del ip, port, remember_if_success
         return self._xtbridge_sync(force_reconnect=True, return_client=True)
 
     def disconnect(self) -> Any:
+        if is_force_remote_data():
+            return self._xtbridge_remote_module().disconnect()
         with self._xtbridge_lock:
             self._xtbridge_synced_key = None
             return self._xtbridge_native.disconnect()
 
     def __getattr__(self, name: str) -> Any:
+        if is_force_remote_data():
+            return getattr(self._xtbridge_remote_module(), name)
         attr = getattr(self._xtbridge_native, name)
         if (
             not callable(attr)
@@ -121,6 +134,9 @@ class _NativeXtDataProxy(types.ModuleType):
         if name.startswith("_xtbridge_") or name in _MODULE_META_ATTRS:
             object.__setattr__(self, name, value)
             return
+        if is_force_remote_data():
+            setattr(self._xtbridge_remote_module(), name, value)
+            return
         setattr(self._xtbridge_native, name, value)
 
     def __delattr__(self, name: str) -> None:
@@ -134,17 +150,23 @@ if sys.platform == "win32":
     try:
         from xtquant import xtdata as _xtdata  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise ImportError(
-            "Windows 环境下 xtbridge.xtdata 仅支持直通本地原生 xtquant.xtdata，"
-            "请安装 xtquant（或重新执行 pip install xtbridge）。"
-        ) from exc
-    sys.modules[__name__] = _NativeXtDataProxy(
-        _xtdata,
-        name=__name__,
-        spec=__spec__,
-        file=__file__,
-        package=__package__,
-    )
+        if is_force_remote_data():
+            from . import _xtdata_remote as _remote
+
+            sys.modules[__name__] = _remote
+        else:
+            raise ImportError(
+                "Windows 环境下 xtbridge.xtdata 仅支持直通本地原生 xtquant.xtdata，"
+                "请安装 xtquant（或重新执行 pip install xtbridge）。"
+            ) from exc
+    else:
+        sys.modules[__name__] = _NativeXtDataProxy(
+            _xtdata,
+            name=__name__,
+            spec=__spec__,
+            file=__file__,
+            package=__package__,
+        )
 else:
     from . import _xtdata_remote as _remote
 

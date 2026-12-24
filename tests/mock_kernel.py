@@ -513,12 +513,14 @@ class MockPassorderArguments:
 @dataclass
 class MockContextInfo:
     account_id: str = ""
+    set_account_calls: list[str] = field(default_factory=list)
     run_time_calls: list[tuple[str, str, str, str]] = field(default_factory=list)
     full_tick_calls: list[list[str]] = field(default_factory=list)
     instrument_details: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def set_account(self, account_id: str) -> None:
         self.account_id = account_id
+        self.set_account_calls.append(account_id)
 
     def run_time(self, func_name: str, interval: str, start_time: str, market: str) -> None:
         self.run_time_calls.append((func_name, interval, start_time, market))
@@ -552,6 +554,7 @@ class MockQmtKernel:
         self,
         account_id: str = "8880001",
         *,
+        account_ids: tuple[str, ...] | list[str] | None = None,
         port: int = 0,
         token: str = "",
         allowed_ips: tuple[str, ...] = (),
@@ -573,7 +576,14 @@ class MockQmtKernel:
         mock_xtdata: MockXtDataBackend | None = None,
         initial_dt: datetime.datetime | None = None,
     ) -> None:
-        self.account_id = account_id
+        if account_ids is not None:
+            self.account_ids: tuple[str, ...] = tuple(
+                dict.fromkeys(s for a in account_ids if (s := str(a).strip()))
+            )
+        else:
+            cleaned = account_id.strip()
+            self.account_ids = (cleaned,) if cleaned else ()
+        self.account_id = self.account_ids[0] if self.account_ids else ""
         self.host = "127.0.0.1"
         self.requested_port = port
         self.token = token
@@ -594,7 +604,15 @@ class MockQmtKernel:
         self.mock_xtdata = mock_xtdata if mock_xtdata is not None else MockXtDataBackend()
         self._clock_dt: datetime.datetime | None = initial_dt
 
-        self.account = MockQmtAccount(m_strAccountID=account_id, m_strStatus=initial_status)
+        self.accounts: dict[str, MockQmtAccount] = {
+            aid: MockQmtAccount(m_strAccountID=aid, m_strStatus=initial_status)
+            for aid in self.account_ids
+        }
+        self.account = (
+            self.accounts[self.account_ids[0]]
+            if self.account_ids
+            else MockQmtAccount(m_strAccountID="", m_strStatus=initial_status)
+        )
         self.positions: list[MockQmtPosition] = []
         self.orders: list[MockQmtOrder] = []
         self.deals: list[MockQmtDeal] = []
@@ -797,17 +815,18 @@ class MockQmtKernel:
     def _handle_get_trade_detail_data(
         self, account_id: str, account_type: str, data_type: str
     ) -> list[Any]:
-        if account_id != self.account_id:
+        acct = self.accounts.get(account_id)
+        if acct is None:
             return []
         match data_type:
             case "account":
-                return [self.account]
+                return [acct]
             case "position":
-                return list(self.positions)
+                return [p for p in self.positions if p.m_strAccountID == account_id]
             case "order":
-                return list(self.orders)
+                return [o for o in self.orders if o.m_strAccountID == account_id]
             case "deal":
-                return list(self.deals)
+                return [d for d in self.deals if d.m_strAccountID == account_id]
             case _:
                 return []
 
@@ -880,7 +899,7 @@ class MockQmtKernel:
         self._globals = self._build_globals()
         mount(
             self._globals,
-            account_id=self.account_id,
+            account_ids=self.account_ids,
             version="0.1.0",
             port=self.requested_port,
             token=self.token,
@@ -917,8 +936,9 @@ class MockQmtKernel:
         if not self._dispatch_on_poll_thread(self._mount_and_init, wait_timeout=5.0):
             raise RuntimeError("MockQmtKernel restart timed out")
 
-    def emit_account_callback(self) -> None:
-        self.run_on_poll_thread(lambda: self._globals["account_callback"](self.ctx, self.account))
+    def emit_account_callback(self, account_id: str | None = None) -> None:
+        target = self.accounts[account_id] if account_id else self.account
+        self.run_on_poll_thread(lambda: self._globals["account_callback"](self.ctx, target))
 
     def emit_position_callback(self, pos: MockQmtPosition) -> None:
         self.run_on_poll_thread(lambda: self._globals["position_callback"](self.ctx, pos))

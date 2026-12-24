@@ -17,7 +17,7 @@ _INSECURE_WARNED_BOOT_IDS: set[str] = set()
 SHARED_INSTANCE_WARNING_TEMPLATE = (
     "当前远程 xtdata 与 xttrader 共用了同一个大 QMT 策略实例 (boot_id={boot_id})。"
     "批量行情查询/下载或重启升级可能影响交易稳定性，建议在大 QMT 中单独开启一个策略实例"
-    "（留空 ACCOUNT_ID、使用独立端口如 18767）专职承接 xtdata。"
+    "（留空 ACCOUNT_IDS、使用独立端口如 18767）专职承接 xtdata。"
 )
 
 INSECURE_OPEN_WARNING_TEMPLATE = (

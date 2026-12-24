@@ -30,10 +30,11 @@ uv run pytest -v
    C:\QMT\中航证券QMT实盘-交易端\bin.x64\python.exe -m pip install --no-deps -e C:\workspace\xtBridge
    ```
 
-2. 执行 `uv run xtbridge bootstrap`（或在 Python 中调用 `xtbridge.print_bootstrap()`）获取内核引导脚本，粘贴到大 QMT 策略编辑器中，填入 `ACCOUNT_ID`，并将 `XTBRIDGE_VERSION` 设为当前本地版本号（如 `"0.1.0"`，跳过 PyPI 拉取）后启动。若同一大 QMT 进程内同时运行多个 xtBridge 实例，修改本地源码后需先停止全部实例再重启，以触发模块热重载。
+2. 执行 `uv run xtbridge bootstrap`（或在 Python 中调用 `xtbridge.print_bootstrap()`）获取内核引导脚本，粘贴到大 QMT 策略编辑器中，填入 `ACCOUNT_IDS`（支持单账号或多账号列表），并将 `XTBRIDGE_VERSION` 设为当前本地版本号（如 `"0.1.1"`，跳过 PyPI 拉取）后启动。若同一大 QMT 进程内同时运行多个 xtBridge 实例，修改本地源码后需先停止全部实例再重启，以触发模块热重载。
 3. 验证服务与链路：
    - 在策略环境执行 `uv run xtbridge doctor`（或请求 `GET /v1/ping` / `GET /v1/health`），确认版本一致性、安全配置、账号恢复 `ready` 状态与运行指标。
-   - 联调阶段可先将引导脚本中 `READ_ONLY = True` 验证查询与回调，再关闭只读或配置轻量风控限额进行盘中小单报撤单联调，同时查看大 QMT `userdata/logs/xtbridge_YYYYMMDD.log` 审计日志。
+   - 无需真实大 QMT 时，可直接执行 `uv run xtbridge dry-run --port 18766 --account 8880001 --auto-fill` 或在脚本中调用 `xtbridge.dry_run()` 进行离线仿真联调。
+   - 实盘联调阶段可先将引导脚本中 `READ_ONLY = True` 验证查询与回调，再关闭只读或配置轻量风控限额进行盘中小单报撤单联调，同时查看大 QMT `userdata/logs/xtbridge_YYYYMMDD.log` 审计日志。
 
 ## 构建
 
@@ -53,10 +54,10 @@ uv build
 
 ## 未开发的扩展 / 高级功能
 
-这部分功能用户可借助AI自行开发实现，这里仅做提示与参考：
+这部分功能用户可借助 AI 自行开发实现，这里仅做提示与参考：
 
-1. 多账号：内核支持 `ACCOUNT_IDS` 列表并批量 `set_account()`；SSE 支持 `?account_id=...` 过滤。
+1. Windows Named Pipe 传输层：部分券商大 QMT 沙箱若在进程内禁止监听 TCP 端口，可参考基于 `ctypes` 调用 `kernel32.dll` 的 Windows 命名管道方案（`CreateNamedPipeW` / `CreateFileW`）增加可选本地 IPC 传输层，再由本机轻量转发进程对外复用现有 `/v1/*` HTTP/SSE 协议（详见 [protocol.md](protocol.md)）。
 2. 两融/信用账户（`CREDIT`）：扩展 `opType` 与 `query_credit_detail` / `query_stk_compacts` 等查询。
 3. 期货/期权账户（`FUTURE` / `STOCK_OPTION`）：扩展开平今昨 `opType`、`direction` / `offset_flag` 映射与期货持仓统计。
-4. 其它非常用功能：银证转账（bank_transfer_* / query_bank_*）、新股申购查询（query_new_purchase_limit / query_ipo_data）、智能算法单（\*\_smart_algo\*）、约券（smt_\*）
+4. 其它非常用功能：银证转账（`bank_transfer_*` / `query_bank_*`）、新股申购查询（`query_new_purchase_limit` / `query_ipo_data`）、智能算法单（`*_smart_algo*`）、约券（`smt_*`）。
 5. 热重载大 QMT 代码：通过 `exec(compile(...))` 可实现对大 QMT 代码的热重载。

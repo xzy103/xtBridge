@@ -11,7 +11,7 @@ from collections.abc import Sequence
 BOOTSTRAP_SCRIPT = r"""#coding:gbk
 
 # --------------- 配置区 ---------------
-ACCOUNT_ID = "你的资金账号"     # 交易实例必填；单独开纯 xtdata 行情实例时留空 ""
+ACCOUNT_IDS = ["你的资金账号"]  # 股票资金账号列表，支持多账号如 ["8880001", "8880002"]；纯行情实例留空 []
 XTBRIDGE_VERSION = "latest"    # "" 或 "latest" 每次启动拉取最新；指定版本如 "0.1.0" 已匹配则跳过拉取
 PORT = 18766                   # 交易实例默认 18766；独立行情实例建议改为 18767
 API_TOKEN = ""                 # 默认留空不鉴权；跨机实盘建议设为强随机令牌
@@ -45,7 +45,7 @@ except ModuleNotFoundError:
 
 _k.mount(
     globals(),
-    account_id=ACCOUNT_ID,
+    account_ids=ACCOUNT_IDS,
     version=XTBRIDGE_VERSION,
     port=PORT,
     token=API_TOKEN,
@@ -65,7 +65,7 @@ def print_bootstrap() -> None:
     """打印大 QMT 内核引导脚本内容与粘贴指引。"""
     print(
         "请复制以下内容，粘贴到大 QMT 新建的空白 Python 策略中。\n"
-        "填写 ACCOUNT_ID 后保存，在实盘页启动并设为随软件自启。\n"
+        "填写 ACCOUNT_IDS 后保存，在实盘页启动并设为随软件自启。\n"
         "\n"
         "==================== 复制开始 ====================\n"
         f"{BOOTSTRAP_SCRIPT.rstrip()}\n"
@@ -74,7 +74,7 @@ def print_bootstrap() -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI 入口：``xtbridge bootstrap`` / ``xtbridge doctor``。"""
+    """CLI 入口：``xtbridge bootstrap`` / ``xtbridge doctor`` / ``xtbridge dry-run``。"""
     args = list(sys.argv[1:] if argv is None else argv)
     if args in ([], ["bootstrap"]):
         print_bootstrap()
@@ -83,14 +83,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         from ._doctor import run_doctor
 
         return run_doctor(args[1:])
+    if args[0] == "dry-run":
+        from .dry_run import run_dry_run
+
+        return run_dry_run(args[1:])
     if args in (["-h"], ["--help"]):
         print(
             "用法:\n"
             "  xtbridge bootstrap            打印大 QMT 内核引导脚本\n"
-            "  xtbridge doctor [选项]        检查内核连通性、安全配置与运行健康状态"
+            "  xtbridge doctor [选项]        检查内核连通性、安全配置与运行健康状态\n"
+            "  xtbridge dry-run [选项]       启动离线仿真大 QMT 网关"
         )
         return 0
     print(
-        f"未知参数: {' '.join(args)}（用法: xtbridge bootstrap | xtbridge doctor）", file=sys.stderr
+        f"未知参数: {' '.join(args)}（用法: xtbridge bootstrap | xtbridge doctor | xtbridge dry-run）",
+        file=sys.stderr,
     )
     return 2

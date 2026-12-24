@@ -477,5 +477,5 @@ def test_bootstrap_script_has_no_host_and_has_risk_and_read_only() -> None:
     assert "BLOCKED_CODES = []" in script
     # 确认 KernelConfig 已无 host 字段
     assert not hasattr(KernelConfig(), "host")
-    with contextlib.closing(KernelServer(KernelConfig(account_id="8880001", port=0))) as srv:
+    with contextlib.closing(KernelServer(KernelConfig(account_ids=("8880001",), port=0))) as srv:
         assert srv.bind_host == "127.0.0.1"

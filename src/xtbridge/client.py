@@ -128,7 +128,7 @@ class BridgeHttpClient:
         self._lock = threading.Lock()
         self._all_conns: weakref.WeakSet[http.client.HTTPConnection] = weakref.WeakSet()
         self._boot_id: str | None = None
-        self._account_id: str | None = None
+        self._account_ids: tuple[str, ...] = ()
 
     @property
     def boot_id(self) -> str | None:
@@ -140,9 +140,9 @@ class BridgeHttpClient:
             self._boot_id = boot_id
 
     @property
-    def account_id(self) -> str | None:
+    def account_ids(self) -> tuple[str, ...]:
         with self._lock:
-            return self._account_id
+            return self._account_ids
 
     def set_timeout(self, timeout: float) -> None:
         if timeout > 0:
@@ -396,9 +396,15 @@ class BridgeHttpClient:
             raise BridgeError("UNAUTHORIZED", "Token 鉴权失败，内核未返回完整健康信息")
 
         boot_id = str(data["boot_id"])
+        raw_accts = data.get("account_ids")
+        acct_ids = (
+            tuple(str(a).strip() for a in raw_accts if str(a).strip())
+            if isinstance(raw_accts, list)
+            else ()
+        )
         with self._lock:
             self._boot_id = boot_id
-            self._account_id = str(data.get("account_id", ""))
+            self._account_ids = acct_ids
         if warn_insecure and data.get("insecure_open"):
             warn_insecure_open(boot_id, self.base_url)
         return data
@@ -424,12 +430,13 @@ class BridgeHttpClient:
             raise BridgeError("BAD_RESPONSE", "pause response missing data")
         return data
 
-    def cancel_all_orders(self) -> dict[str, Any]:
-        """调用内核 ``POST /v1/admin/cancel_all`` 撤销当前全部可撤委托。"""
+    def cancel_all_orders(self, account_id: str | None = None) -> dict[str, Any]:
+        """调用内核 ``POST /v1/admin/cancel_all`` 撤销全部或指定账号的可撤委托。"""
+        body: dict[str, Any] = {"account_id": account_id} if account_id else {}
         payload = self.request_json(
             "POST",
             "/v1/admin/cancel_all",
-            json_body={},
+            json_body=body,
             timeout=self.order_timeout,
         )
         data = payload.get("data")
