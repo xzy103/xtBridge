@@ -196,6 +196,8 @@ def test_dry_run_cli_subprocess_starts_and_serves_requests() -> None:
     proc = subprocess.Popen(
         [
             sys.executable,
+            "-X",
+            "utf8",
             "-m",
             "xtbridge",
             "dry-run",

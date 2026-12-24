@@ -1,6 +1,6 @@
 [project]
 name = "xtbridge"
-version = "0.1.1"
+version = "0.1.2"
 description = "让原 miniQMT 策略在修改极少代码的情况下，桥接大 QMT 实现执行。"
 readme = "README.md"
 license = "MIT"

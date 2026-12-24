@@ -14,7 +14,7 @@ from ._config import BridgeConfig, connect, get_config
 if TYPE_CHECKING:
     from .dry_run import DryRunEnv, dry_run
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 __all__ = [
     "BridgeConfig",
     "DryRunEnv",

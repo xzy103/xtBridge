@@ -109,7 +109,7 @@ def test_print_bootstrap_and_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert "未知参数" in capsys.readouterr().err
 
     proc = subprocess.run(
-        [sys.executable, "-m", "xtbridge", "bootstrap"],
+        [sys.executable, "-X", "utf8", "-m", "xtbridge", "bootstrap"],
         capture_output=True,
         text=True,
         encoding="utf-8",
