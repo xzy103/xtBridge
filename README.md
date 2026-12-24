@@ -9,7 +9,7 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
 - **不同券商的 QMT 权限不同，QMT 功能也可能随版本更新发生变化，不保证所有券商的 QMT 都能使用该项目。**
 - **本项目仅供学习，使用时须遵守法律法规。**
 
-## 快速开始
+## 01 快速开始
 
 - 安装
 
@@ -30,6 +30,12 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
 
     按提示复制输出的内核引导代码，粘贴到大 QMT (Python 3.12) 新建的空白 Python 策略中，填写资金账号 `ACCOUNT_ID`，保存后在实盘页启动并设置为随软件自启。
 
+- 检查连通性与运行状态（可选）
+
+    ```bash
+    xtbridge doctor
+    ```
+
 - 修改原 miniQMT 代码
 
     ```python
@@ -40,7 +46,7 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
     xtbridge.connect()
     ```
 
-## 相关概念
+## 02 相关概念
 
 - **miniQMT**：启动 QMT 客户端时勾选极简模式，运行的就是 miniQMT，miniQMT 的代码在软件之外运行，自由度较高。
 - **大 QMT**：启动 QMT 客户端时不勾选极简模式，运行的就是大 QMT，大 QMT 的代码只能在软件内运行，且与 miniQMT 代码不互通。
@@ -48,29 +54,37 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
 - **内核**：粘贴到大 QMT 的做为策略启动的引导脚本（及其挂载的运行时），内核会启动一个 HTTP/SSE 服务，接收适配器的指令来执行大 QMT 命令。
 - **适配器**：连接 miniQMT 代码与大 QMT 内核，将原始 miniQMT 的代码“翻译”成大 QMT 指令，交由内核执行，适配器不局限于 Windows 环境。
 
-## 大 QMT 内核引导代码配置说明
+## 03 配置项
+
+### 3.1 大 QMT 内核引导代码配置
 
 大 QMT 内核引导代码通过执行 `xtbridge bootstrap` 或 `xtbridge.print_bootstrap()` 获取，其顶部配置区：
 
 - `ACCOUNT_ID`：资金账号，交易内核必填，数据内核可留空（双内核详见 [跨机运行 - 非 Windows · 双内核](#跨机运行非-windows--双内核)）
 - `XTBRIDGE_VERSION`：配置为 `""` 或 `"latest"` 则每次启动策略都拉取最新版内核；也可指定版本如 `"0.1.0"`
-- `HOST`：限定仅该 ip 的主机可以连接 QMT 内核，默认 `"127.0.0.1"` 表示仅本机可连，`"0.0.0.0"` 表示不限制
-- `PORT`：本内核中启动的 http server 的连接端口，默认 `18766`，该配置在双内核时不能相同
+- `PORT`：本内核中启动的 HTTP/SSE 服务端口，默认 `18766`，该配置在双内核时不能相同
 - `API_TOKEN`：默认留空不做鉴权，跨机建议设为强随机令牌
-- `ALLOWED_IPS`：和 `HOST` 参数同理，允许哪些 ip 连接，默认 `[]` 不限制，填写示例：`["127.0.0.1", "192.168.31.100"]`
+- `ALLOWED_IPS`：允许连接的 IP 白名单；默认 `[]` 表示仅本机可连（等价 `["127.0.0.1"]`），配置 `["0.0.0.0"]` 表示不限制来源 IP
+- `READ_ONLY`：只读模式，默认 `False`；设为 `True` 时只能查询，禁止报单与撤单，适合联调与排查
+- 轻量风控闸门（均默认 `0` 或 `[]` 表示不限制）：
+  - `MAX_ORDER_VALUE`：单笔下单金额上限（元）
+  - `MAX_ORDER_VOLUME`：单笔下单股数上限
+  - `MAX_ORDERS_PER_MINUTE`：每分钟下单次数上限
+  - `MAX_ORDERS_PER_DAY`：当日下单总次数上限
+  - `BLOCKED_CODES`：禁止交易标的黑名单，如 `["600000.SH"]`
 
 不同模式的配置方式见 [常见运行方式](#常见运行方式)。
 
-## miniQMT 代码连接配置
+### 3.2 miniQMT 适配器连接配置
 
 miniQMT 统一通过 `xtbridge.connect(...)` 配置与大 QMT 的连接，参数优先级：显式传参 > 环境变量 > 默认值。
 
 | 参数 | 对应环境变量 | 默认值 | 含义与说明 |
 | --- | --- | --- | --- |
-| ip | XTBRIDGE_IP | `"127.0.0.1"` | 大 QMT 所在主机 IP |
-| trade_port | XTBRIDGE_TRADE_PORT | `18766` | 大 QMT 交易网关端口 |
-| data_port | XTBRIDGE_DATA_PORT | `None` | （见本表格后方） |
-| token | XTBRIDGE_TOKEN | `""` | 大 QMT 中设置的鉴权令牌 |
+| ip | `XTBRIDGE_IP` | `"127.0.0.1"` | 大 QMT 所在主机 IP |
+| trade_port | `XTBRIDGE_TRADE_PORT` | `18766` | 大 QMT 交易网关端口 |
+| data_port | `XTBRIDGE_DATA_PORT` | `None` | （见本表格后方） |
+| token | `XTBRIDGE_TOKEN` | `""` | 大 QMT 中设置的鉴权令牌 |
 
 关于 data_port 参数默认值 `None`：
 
@@ -83,30 +97,28 @@ miniQMT 统一通过 `xtbridge.connect(...)` 配置与大 QMT 的连接，参数
 ```python
 import xtbridge
 xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
+# 代码中原有的 XtQuantTrader() / xtdata.connect() / xtdata.reconnect() 无需修改，不会生效
 ```
 
-> miniQMT 代码中原有的 `XtQuantTrader(...)` / `xtdata.connect(...)` / `xtdata.reconnect(...)` 可继续保留（不会生效）。
-
-## 常见运行方式
+## 04 常见运行方式
 
 根据 `大QMT`（简称QMT） 和 `miniQMT代码运行环境`（简称miniQMT） 所在的位置，分为以下情况：
 
-### 同机运行（推荐）
+### 4.1 同机运行（推荐）
 
 - 描述：QMT 和 miniQMT 都运行在同一台 Windows 主机上
-- [大 QMT 内核配置](#大-qmt-内核引导代码配置说明)：保持默认或者只配置 `API_TOKEN` 即可
-- [miniQMT 配置](#miniqmt-代码连接配置)：不写或空参 `xtbridge.connect)`
+- [大 QMT 内核配置](#大-qmt-内核引导代码配置)：保持默认或者只配置 `API_TOKEN` 即可
+- [miniQMT 配置](#miniqmt-代码连接配置)：不写或空参 `xtbridge.connect()`
 
-### 跨机运行（Windows）
+### 4.2 跨机运行（Windows）
 
 - 描述：QMT 和 miniQMT 运行在不同的 Windows 主机上
 - 大 QMT 内核配置：
-  - HOST：填 `0.0.0.0` 或者 miniQMT 所在 Windows 主机的 ip
+  - ALLOWED_IPS：填 ["0.0.0.0"] 或者 miniQMT 所在 Windows 主机的 ip
   - API_TOKEN：可保持默认，但推荐配置（尤其是涉及公网传输）
-  - ALLOWED_IPS：可保持默认，或者填 miniQMT 所在 Windows 主机的 ip
 - miniQMT 配置：`xtbridge.connect(ip="<QMT所在的主机ip>", token="<your-token>")`
 
-### 跨机运行（非 Windows + 双内核）
+### 4.3 跨机运行（非 Windows + 双内核）
 
 如果 miniQMT 中用到了 xtdata，尤其是用于高频或获取大量数据时，强烈建议使用双内核：将内核引导脚本分别粘贴到两个不同的大 QMT 策略中，分别负责交易和行情获取，这样能减小交易延迟，提升获取数据的性能。
 
@@ -118,7 +130,7 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
   - 其它配置和交易内核相同
 - miniQMT 配置：`xtbridge.connect(ip="<QMT所在的主机ip>", data_port=<数据内核中的PORT>, token="<your-token>")`
 
-### 跨机运行（非 Windows + 单内核）
+### 4.4 跨机运行（非 Windows + 单内核）
 
 单内核模式（不推荐）：
 
@@ -126,20 +138,17 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
 - 大 QMT 内核配置：同 [跨机运行（Windows）](#跨机运行windows)
 - miniQMT 配置：同 [跨机运行（Windows）](#跨机运行windows)
 
-## 理解项目
+## 05 理解项目与开发指南
 
-- **大 QMT 内核（`xtbridge[kernel]`）**：纯主线程非阻塞 `HTTP/1.1 + SSE` 交易引擎 + 专属单工作线程异步 `xtdata` 行情服务，零第三方依赖、零文件读取，支持多实例同进程按端口隔离、鉴权、IP 白名单、下单幂等防重与只写审计日志。
+- **大 QMT 内核（`xtbridge[kernel]`）**：纯主线程非阻塞 `HTTP/1.1 + SSE` 交易引擎 + 专属单工作线程异步 `xtdata` 行情服务，零第三方依赖、零文件读取，支持多实例同进程按端口隔离、鉴权、IP 白名单、防 DNS Rebinding、只读模式、轻量风控闸门、紧急停单/全撤、下单幂等防重与只写审计日志。
 - **外部 Python 适配层（`xtbridge`）**：直接包含交易与行情能力，1:1 对齐 `xtquant.xttrader` / `xttype` / `xtconstant` 接口与回调模型；`xtbridge.xtdata` 在 Windows 上经轻量代理直通本地原生 `xtquant.xtdata`，在 Linux 及其他平台自动切换为远程模式（支持列式二进制帧 `XTB1`、自动分片与独立行情 SSE 订阅）。
 - **执行流**
   - 改造前：miniQMT 代码 -> miniQMT 客户端
   - 改造后：miniQMT 代码 -> xtbridge适配器 -> 大 QMT 内核 -> 大 QMT 交易代码
 - **日志位置**：`<大QMT所在目录>\bin.x64\userdata\logs`
 
-## 开发指南
-
-- 未实现的高级功能、扩展功能，以及如何开发本项目，见 [开发指南](docs/development-guide.md)。
-
-- 项目架构设计文档：[架构设计文档](docs/arch-design.md)。
+- [开发指南](docs/development-guide.md)：未实现的高级功能、扩展功能，以及如何开发本项目。
+- [架构设计文档](docs/arch-design.md)
 
 ## 参考资料
 

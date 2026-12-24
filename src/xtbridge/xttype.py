@@ -1,4 +1,4 @@
-"""数据对象定义，1:1 对齐 ``xtquant.xttype``（V1 股票主路径）。"""
+"""数据对象定义，1:1 对齐 ``xtquant.xttype``（股票交易结构）。"""
 
 from __future__ import annotations
 

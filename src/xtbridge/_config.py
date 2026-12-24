@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import threading
+import warnings
 from dataclasses import dataclass
 
 DEFAULT_IP = "127.0.0.1"
@@ -15,6 +17,9 @@ DEFAULT_TRADE_PORT = 18766
 DEFAULT_NATIVE_DATA_PORT = 58610
 
 _CONFIG_STATE_ATTR = "_xtbridge_config_state"
+_LOOPBACK_IPS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+logger = logging.getLogger("xtbridge")
 
 
 @dataclass(frozen=True)
@@ -117,7 +122,15 @@ def connect(
         data_port=_validate_port(data_port, "data_port"),
         token=_normalize_token(token),
     )
-    return get_config()
+    cfg = get_config()
+    if cfg.ip.lower() not in _LOOPBACK_IPS and not cfg.token:
+        msg = (
+            f"安全警告: xtbridge.connect() 目标为非本机地址 ({cfg.ip}) 且未配置 token，"
+            "跨机实盘强烈建议设置 API_TOKEN 与 token 鉴权。"
+        )
+        logger.warning(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    return cfg
 
 
 def get_config() -> BridgeConfig:

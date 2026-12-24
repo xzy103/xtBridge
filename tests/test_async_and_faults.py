@@ -1,4 +1,4 @@
-"""xtbridge Phase 3 自动化测试套件：异步接口、全量回调、宽松时序与 5 类故障演练。"""
+"""xtbridge 异步接口、全量回调、宽松时序与故障演练测试套件。"""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ def _raiser(exc: Exception) -> Callable[..., Any]:
     return _fn
 
 
-class Phase3Callback(XtQuantTraderCallback):
+class TraderEventCollector(XtQuantTraderCallback):
     """记录全部回调事件、顺序与执行线程名。"""
 
     def __init__(self) -> None:
@@ -169,9 +169,9 @@ def _bridge_session(
     auto_start: bool = True,
     relaxed: bool | None = None,
     **trader_kwargs: Any,
-) -> Generator[tuple[MockQmtKernel, XtQuantTrader, Phase3Callback], None, None]:
+) -> Generator[tuple[MockQmtKernel, XtQuantTrader, TraderEventCollector], None, None]:
     k = kernel if kernel is not None else MockQmtKernel()
-    cb = Phase3Callback()
+    cb = TraderEventCollector()
     k.start()
     xtbridge.connect(ip=k.host, trade_port=k.port)
     trader = XtQuantTrader(session=session, callback=cb, **trader_kwargs)

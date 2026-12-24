@@ -1,4 +1,4 @@
-"""兼容 ``xtquant.xttrader`` 的外部适配层（V1 股票全量同步/异步与回调）。"""
+"""兼容 ``xtquant.xttrader`` 的外部适配层（股票同步/异步与回调）。"""
 
 from __future__ import annotations
 

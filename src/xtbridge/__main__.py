@@ -1,4 +1,4 @@
-"""支持 ``python -m xtbridge bootstrap`` 调用。"""
+"""支持 ``python -m xtbridge bootstrap`` / ``python -m xtbridge doctor`` 调用。"""
 
 from __future__ import annotations
 

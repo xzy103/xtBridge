@@ -35,7 +35,7 @@ def _resolve_qmt_python() -> str:
     return os.path.join(os.path.dirname(sys.executable), "python312", "python.exe")
 
 
-def _get_runtimes() -> dict[tuple[str, int], KernelServer]:
+def _get_runtimes() -> dict[int, KernelServer]:
     runtimes = getattr(sys, RUNTIMES_ATTR, None)
     if not isinstance(runtimes, dict):
         runtimes = {}
@@ -82,11 +82,11 @@ def _sync_version_if_needed(
     *,
     skip_upgrade: bool,
     mirror_url: str,
-    own_key: tuple[str, int],
+    own_port: int,
 ) -> Any:
     """按引导壳指定的版本策略执行重载或 pip 升级，返回目标 ``xtbridge.kernel`` 模块。"""
     runtimes = _get_runtimes()
-    has_other_active = any(k != own_key and not srv.closed for k, srv in runtimes.items())
+    has_other_active = any(p != own_port and not srv.closed for p, srv in runtimes.items())
     want = target_version.strip()
     is_pinned = bool(want and want != "latest")
 
@@ -157,10 +157,15 @@ def create_kernel(
     target_globals: dict[str, Any],
     *,
     account_id: str = "",
-    host: str = "127.0.0.1",
     port: int = 18766,
     token: str = "",
     allowed_ips: Iterable[str] = (),
+    read_only: bool = False,
+    max_order_value: float = 0.0,
+    max_order_volume: int = 0,
+    max_orders_per_minute: int = 0,
+    max_orders_per_day: int = 0,
+    blocked_codes: Iterable[str] = (),
     poll_interval: str = "10nMilliSecond",
     pending_cancel_timeout: float = 10.0,
     sse_heartbeat_sec: float = SSE_HEARTBEAT_SEC,
@@ -175,12 +180,18 @@ def create_kernel(
 ) -> KernelServer:
     """直接从策略全局命名空间提取内置 API 并创建 ``KernelServer`` 实例。"""
     ips = frozenset(ip.strip() for ip in allowed_ips if ip and ip.strip())
+    blocked = frozenset(code.strip().upper() for code in blocked_codes if code and code.strip())
     config = KernelConfig(
         account_id=account_id.strip(),
-        host=host,
         port=port,
         token=token,
         allowed_ips=ips,
+        read_only=bool(read_only),
+        max_order_value=max(0.0, float(max_order_value)),
+        max_order_volume=max(0, int(max_order_volume)),
+        max_orders_per_minute=max(0, int(max_orders_per_minute)),
+        max_orders_per_day=max(0, int(max_orders_per_day)),
+        blocked_codes=blocked,
         poll_interval=poll_interval,
         pending_cancel_timeout=pending_cancel_timeout,
         sse_heartbeat_sec=sse_heartbeat_sec,
@@ -206,10 +217,15 @@ def mount(
     *,
     account_id: str = "",
     version: str = "",
-    host: str = "127.0.0.1",
     port: int = 18766,
     token: str = "",
     allowed_ips: Iterable[str] = (),
+    read_only: bool = False,
+    max_order_value: float = 0.0,
+    max_order_volume: int = 0,
+    max_orders_per_minute: int = 0,
+    max_orders_per_day: int = 0,
+    blocked_codes: Iterable[str] = (),
     poll_interval: str = "10nMilliSecond",
     pending_cancel_timeout: float = 10.0,
     sse_heartbeat_sec: float = SSE_HEARTBEAT_SEC,
@@ -232,10 +248,15 @@ def mount(
     acct = account_id.strip()
     kernel_kwargs: dict[str, Any] = {
         "account_id": acct,
-        "host": host,
         "port": port,
         "token": token,
         "allowed_ips": tuple(allowed_ips),
+        "read_only": read_only,
+        "max_order_value": max_order_value,
+        "max_order_volume": max_order_volume,
+        "max_orders_per_minute": max_orders_per_minute,
+        "max_orders_per_day": max_orders_per_day,
+        "blocked_codes": tuple(blocked_codes),
         "poll_interval": poll_interval,
         "pending_cancel_timeout": pending_cancel_timeout,
         "sse_heartbeat_sec": sse_heartbeat_sec,
@@ -253,7 +274,7 @@ def mount(
             version,
             skip_upgrade=skip_upgrade,
             mirror_url=mirror_url,
-            own_key=(host, port),
+            own_port=port,
         )
         new_kernel.mount(
             target_globals,
@@ -280,15 +301,15 @@ def mount(
         _close_server(active_server)
         active_server = None
         if port > 0:
-            _close_server(_get_runtimes().get((host, port)))
+            _close_server(_get_runtimes().get(port))
 
         srv = create_kernel(target_globals, **kernel_kwargs)
         srv.set_context(ContextInfo)
         active_server = srv
-        _get_runtimes()[(host, srv.bound_port)] = srv
+        _get_runtimes()[srv.bound_port] = srv
         ContextInfo.run_time("poll_io", poll_interval, "2026-01-01 00:00:00", "SH")
         srv.logger.info(
-            f"xtbridge kernel v{srv.version} started on http://{host}:{srv.bound_port} "
+            f"xtbridge kernel v{srv.version} started on http://{srv.bind_host}:{srv.bound_port} "
             f"capabilities={srv.capabilities} poll={poll_interval} boot_id={srv.boot_id}"
         )
 
@@ -332,6 +353,14 @@ def mount(
         if active_server is not None:
             active_server.on_order_error_callback(ContextInfo, passOrderInfo, msg)
 
+    def cancelError_callback(
+        ContextInfo: Any,
+        cancelInfo: Any,
+        msg: str = "",
+    ) -> None:
+        if active_server is not None:
+            active_server.on_cancel_error_callback(ContextInfo, cancelInfo, msg)
+
     target_globals.update(
         {
             "init": init,
@@ -343,6 +372,7 @@ def mount(
             "deal_callback": deal_callback,
             "position_callback": position_callback,
             "orderError_callback": orderError_callback,
+            "cancelError_callback": cancelError_callback,
             "_xtbridge_get_runtime": _get_runtime,
         }
     )

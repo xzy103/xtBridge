@@ -24,6 +24,7 @@ from collections.abc import Callable
 from typing import Any
 
 from . import __version__
+from ._state import warn_insecure_open
 
 logger = logging.getLogger("xtbridge.client")
 
@@ -373,7 +374,7 @@ class BridgeHttpClient:
         _check_response(status, payload, "request failed")
         return payload
 
-    def ping(self) -> dict[str, Any]:
+    def ping(self, *, warn_insecure: bool = True) -> dict[str, Any]:
         payload = self.request_json(
             "GET",
             "/v1/ping",
@@ -394,9 +395,46 @@ class BridgeHttpClient:
         if "boot_id" not in data:
             raise BridgeError("UNAUTHORIZED", "Token 鉴权失败，内核未返回完整健康信息")
 
+        boot_id = str(data["boot_id"])
         with self._lock:
-            self._boot_id = str(data["boot_id"])
+            self._boot_id = boot_id
             self._account_id = str(data.get("account_id", ""))
+        if warn_insecure and data.get("insecure_open"):
+            warn_insecure_open(boot_id, self.base_url)
+        return data
+
+    def health(self) -> dict[str, Any]:
+        """请求内核 ``GET /v1/health`` 诊断快照。"""
+        payload = self.request_json("GET", "/v1/health", timeout=self.query_timeout)
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "health data missing")
+        return data
+
+    def pause_trading(self, paused: bool = True) -> dict[str, Any]:
+        """调用内核 ``POST /v1/admin/pause`` 暂停或恢复新报单。"""
+        payload = self.request_json(
+            "POST",
+            "/v1/admin/pause",
+            json_body={"paused": bool(paused)},
+            timeout=self.order_timeout,
+        )
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "pause response missing data")
+        return data
+
+    def cancel_all_orders(self) -> dict[str, Any]:
+        """调用内核 ``POST /v1/admin/cancel_all`` 撤销当前全部可撤委托。"""
+        payload = self.request_json(
+            "POST",
+            "/v1/admin/cancel_all",
+            json_body={},
+            timeout=self.order_timeout,
+        )
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "cancel_all response missing data")
         return data
 
     def place_order(self, order_payload: dict[str, Any], *, wait_ms: int = 0) -> dict[str, Any]:

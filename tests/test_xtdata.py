@@ -1,4 +1,4 @@
-"""Phase 2 跨平台远程 ``xtdata`` 单元测试与端到端回归测试。"""
+"""跨平台远程 ``xtdata`` 单元测试与端到端回归测试。"""
 
 from __future__ import annotations
 
@@ -285,7 +285,7 @@ def test_shared_instance_warning_both_orders_and_cross_process() -> None:
             assert len(warns_post) == 1
 
 
-# ======================== 4. P0/P1 查询、分片与下载 ========================
+# ======================== 4. 行情/财务查询、分片与下载 ========================
 
 
 def test_remote_xtdata_queries_chunking_and_downloads() -> None:
@@ -357,7 +357,7 @@ def test_remote_xtdata_queries_chunking_and_downloads() -> None:
             divid = remote.get_divid_factors("600000.SH")
             assert isinstance(divid, pd.DataFrame) and divid.shape == (1, 3)
 
-            # 7. P1 财务与扩展元数据
+            # 7. 财务与扩展元数据
             fin = remote.get_financial_data(["600000.SH", "000001.SZ", "EMPTY.SH"], ["Income"])
             assert fin["600000.SH"]["Income"]["net_profit"].iloc[0] == pytest.approx(123.45)
             assert fin["EMPTY.SH"]["Income"].shape == (0, 0)

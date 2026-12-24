@@ -11,9 +11,9 @@ xtBridge 是面向大 QMT 的轻量级 `xtquant` 兼容适配层，目标是在�
 
 | 模块 | 职责 |
 | --- | --- |
-| `src/xtbridge/_bootstrap.py` / `__main__.py` | 内嵌大 QMT 策略引导壳模板与 `xtbridge bootstrap` / `xtbridge.print_bootstrap()` 输出入口 |
-| `src/xtbridge/kernel/__init__.py` | 内核挂载入口：版本同步与模块重载、多实例注册表、内置交易 API 提取与回调注入 |
-| `src/xtbridge/kernel/server.py` | 纯主线程非阻塞 `HTTP/1.1 + SSE` 引擎：路由鉴权、下单/撤单流转、延迟回包、事件广播与维护 |
+| `src/xtbridge/_bootstrap.py` / `_doctor.py` / `__main__.py` | 内嵌大 QMT 策略引导壳模板，以及 `xtbridge bootstrap` / `xtbridge doctor` CLI 入口 |
+| `src/xtbridge/kernel/__init__.py` | 内核挂载入口：版本同步与模块重载、按端口多实例注册表、内置交易 API 提取与 6 类回调注入 |
+| `src/xtbridge/kernel/server.py` | 纯主线程非阻塞 `HTTP/1.1 + SSE` 引擎：准入与风控校验、下单/撤单流转、延迟回包、事件广播、诊断与紧急控制 |
 | `src/xtbridge/kernel/registry.py` | 订单注册表：号段分配、`order_id <-> order_sysid` 双向映射、重启恢复、提前撤单队列与幂等缓存 |
 | `src/xtbridge/kernel/mapper.py` | 大 QMT 原始对象与 miniQMT 结构体/枚举的字段映射、哨兵清洗与券商口径适配 |
 | `src/xtbridge/kernel/data_service.py` | 内核侧异步 `xtdata` 服务：专属单工作线程、查询/下载串行执行与订阅回调合批 |
@@ -41,7 +41,7 @@ flowchart LR
     subgraph QMT["大 QMT 进程 (Windows，共享主线程)"]
         subgraph TradeInst["交易实例 (配置 ACCOUNT_ID，如 :18766)"]
             Loop1["主线程 poll_io (10ms selectors 非阻塞 HTTP/SSE + OrderRegistry/Mapper)"]
-            QmtTrade["大 QMT 内置交易 API (passorder/cancel/get_trade_detail_data + 5 类回调)"]
+            QmtTrade["大 QMT 内置交易 API (passorder/cancel/get_trade_detail_data + 6 类回调)"]
         end
 
         subgraph DataInst["独立行情实例 (ACCOUNT_ID 留空，如 :18767，推荐)"]
@@ -82,8 +82,8 @@ flowchart LR
 大 QMT 内所有运行中的策略共享同一进程、同一 `sys` 模块与同一主线程，且交易 API 必须在主线程调用。
 
 - **主线程事件循环**：内核不额外开启网络线程，而是通过 `ContextInfo.run_time("poll_io", "10nMilliSecond", ...)` 在主线程高频触发 `KernelServer.poll()`，以 `selectors.select(timeout=0)` 非阻塞驱动所有 HTTP/1.1 Keep-Alive 与 SSE 套接字的读写、超时维护及回调广播。
-- **按端口隔离多实例**：内核实例集中注册于 `sys._xtbridge_runtimes[(host, port)]`，不依赖易在帧切换时丢失的 `ContextInfo` 动态属性。`init()` 与 `stop()` 仅关闭本策略自身或目标端口的旧实例，允许交易实例与独立行情实例在同一大 QMT 进程内并行运行。
-- **引导壳职责收敛**：由 `src/xtbridge/_bootstrap.py` 提供的引导壳仅保留用户配置、缺包时调用内置 `python312/python.exe -m pip install --no-deps` 安装以及一次 `mount(globals(), ...)`。`mount()` 负责版本同步、清理 `sys.modules` 重载代码、从策略全局命名空间提取内置函数（`passorder`/`cancel`/`get_trade_detail_data`），并以普通函数形式写回 `init`/`poll_io`/`handlebar`/`stop` 及 5 个交易回调。
+- **按端口隔离多实例**：内核实例集中注册于 `sys._xtbridge_runtimes[port]`，不依赖易在帧切换时丢失的 `ContextInfo` 动态属性。`init()` 与 `stop()` 仅关闭本策略自身或目标端口的旧实例，允许交易实例与独立行情实例在同一大 QMT 进程内并行运行。
+- **引导壳职责收敛**：由 `src/xtbridge/_bootstrap.py` 提供的引导壳仅保留用户配置、缺包时调用内置 `python312/python.exe -m pip install --no-deps` 安装以及一次 `mount(globals(), ...)`。`mount()` 负责版本同步、清理 `sys.modules` 重载代码、从策略全局命名空间提取内置函数（`passorder`/`cancel`/`get_trade_detail_data`），并以普通函数形式写回 `init`/`poll_io`/`handlebar`/`stop` 及 6 个交易回调（含 `cancelError_callback`）。
 
 ### 3.2 订单号映射、重启恢复与撤单闭环
 
@@ -116,10 +116,18 @@ flowchart LR
 - **列式二进制帧 `XTB1` 与自动分片**：行情、财务、除权等 `DataFrame` / `ndarray` 载荷采用自定义 `XTB1` 帧传输（JSON 元数据树 + 连续 C 布局数值字节流 + 可选 `zlib level=1` 压缩），完整保真 `float64`/`int64`/`NaN`/`Inf`、结构化数组、`DatetimeIndex`、pandas 3.x `StringDtype` 与 tick 嵌套列表；普通 JSON 响应超过 4KB 时自动 `gzip`。客户端对大批量请求按固定批次自动分片并合并结果（行情 50 只、tick/合约详情 200 只、财务 20 只）。
 - **独立行情 SSE 与订阅治理**：实时订阅走独立端点 `GET /v1/data/events?client_id=...`。大 QMT 后台 C++ 线程触发的订阅回调仅向 `SimpleQueue` 投递原始载荷，由主线程 `poll_io` 排空并按 `(client_id, sub_id, kind)` 合批推送（K 线按相同 `time` 合并，全推按标的保留最新快照），发送缓冲超限时丢帧或断开慢消费者。SSE 断连超过宽限期（默认 30s）后内核自动退订回收僵尸订阅；客户端重连收到 `hello` 后在独立线程自动重订阅全部活跃标的。
 
-### 3.6 安全准入与只写审计
+### 3.6 安全准入、轻量风控与可观测性
 
-- **三层准入控制**：接受 TCP 连接时校验 `ALLOWED_IPS`（未命中返回 `403 FORBIDDEN_IP`）；除 `/v1/ping` 外全部请求校验 `X-Bridge-Token`（配置非空时恒定时间比对）与 `X-Bridge-Version`（客户端与内核版本强一致，不一致返回 `409 VERSION_MISMATCH`）。`/v1/ping` 未通过 Token 校验时仅返回版本号。
-- **只写审计日志**：内核仅以追加模式写 `userdata/logs/xtbridge_YYYYMMDD.log`，记录实例启停、下单/撤单耗时、拒单与异常、慢行情任务（>= 3000ms）及共用实例告警。
+- **基于 `ALLOWED_IPS` 的监听与白名单收敛**：移除独立的 `HOST` 配置，统一由 `ALLOWED_IPS` 决定绑定地址与来源校验：
+  - 默认 `[]` 等价于 `["127.0.0.1"]`，内核仅绑定 `127.0.0.1` 且只放行回环连接；
+  - 配置具体策略机 IP 列表时绑定 `0.0.0.0`，并在接受 TCP 连接时拦截非白名单来源（返回 `403 FORBIDDEN_IP`）；
+  - 配置包含 `"0.0.0.0"` 表示不限制来源 IP；若同时未设置 `API_TOKEN`，大 QMT 内核启动日志、miniQMT `xtbridge.connect()` / 建连握手与 `xtbridge doctor` 均会发出安全警告（不阻止启动）。
+- **协议与头校验**：统一拒绝携带浏览器 `Origin` 头的跨站请求（`403 FORBIDDEN_ORIGIN`），并在回环监听模式下校验 `Host` 头仅允许 `127.0.0.1` / `localhost` / `::1`（`403 FORBIDDEN_HOST`），防范 DNS Rebinding。除 `/v1/ping` 外全部请求校验 `X-Bridge-Token`（配置非空时恒定时间比对）与 `X-Bridge-Version`（不一致返回 `409 VERSION_MISMATCH`）；`/v1/ping` 未通过 Token 校验时仅返回版本号。
+- **只读开关与轻量风控闸门**：
+  - `READ_ONLY = True` 时放行全部查询，拒绝报单、撤单与一键全撤（`READ_ONLY`）；
+  - 支持配置单笔金额上限（`MAX_ORDER_VALUE`，市价单自动结合最新行情/昨收估算）、单笔股数上限（`MAX_ORDER_VOLUME`）、每分钟/当日下单次数上限（`MAX_ORDERS_PER_MINUTE` / `MAX_ORDERS_PER_DAY`，幂等重试不重复计次）与标的黑名单（`BLOCKED_CODES`），触发时返回 `RISK_REJECTED`；
+  - 提供紧急控制端点 `POST /v1/admin/pause`（暂停/恢复新下单，期间仍允许撤单）与 `POST /v1/admin/cancel_all`（一键撤销当前全部可撤委托并把未落 sysid 订单加入提前撤单队列）。
+- **诊断与只写审计**：提供 `GET /v1/health` 返回主循环耗时、SSE 客户端数、待撤/挂起队列、最近回调时间戳、风控计数与 `xtdata` 队列深度，配合客户端 CLI `xtbridge doctor` 一键体检；内核仅以追加模式写 `userdata/logs/xtbridge_YYYYMMDD.log`。
 
 ## 4. 重要注意点
 

@@ -641,7 +641,7 @@ class RemoteXtData:
                 merged.update(part)
         return merged
 
-    # ======================== P0 行情与基础数据查询 ========================
+    # ======================== 行情与基础数据查询 ========================
 
     def get_full_tick(self, code_list: Sequence[str]) -> dict[str, Any]:
         return self._chunked_dict(
@@ -834,7 +834,7 @@ class RemoteXtData:
             {"stock_code": stock_code, "start_time": start_time, "end_time": end_time},
         )
 
-    # ======================== P1 财务与扩展查询 ========================
+    # ======================== 财务与扩展查询 ========================
 
     def get_financial_data(
         self,

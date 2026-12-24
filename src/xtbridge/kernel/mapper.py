@@ -1,6 +1,6 @@
 """大 QMT 原始对象 <-> miniQMT 字段与枚举映射器。
 
-严格遵循 DESIGN.md 第 5 节与 Phase 0 实盘核准结论：
+关键字段口径约束：
 - 清洗 C++ 极值哨兵（``>= 2147483647`` / ``1.7976931348623157e+308`` / NaN / Inf）
 - ``CAccountDetail.m_strStatus`` 中文状态字符串映射为 ``ACCOUNT_STATUS_*``
 - ``COrderDetail.strategy_name`` 取自 ``m_xtTag.m_strStrategyName``（严禁取 ``m_strOptName``）
@@ -412,6 +412,51 @@ def extract_order_error_identity(pass_order_info: Any) -> tuple[str, int | None,
         if parsed_id is not None:
             order_id, remark = parsed_id, parsed_remark
     return account_id, order_id, remark, stock_code
+
+
+def extract_cancel_error_identity(cancel_info: Any) -> tuple[str, int | None, str, int]:
+    """从 ``cancelError_callback`` 参数提取 ``(account_id, order_id, order_sysid, market)``。"""
+    if isinstance(cancel_info, str):
+        return "", None, cancel_info.strip(), -1
+
+    account_id = clean_str(
+        _first_attr(cancel_info, "m_strAccountID", "accountID", "account_id")
+    ).strip()
+    order_sysid = clean_str(
+        _first_attr(
+            cancel_info,
+            "m_strOrderSysID",
+            "orderSysID",
+            "order_sysid",
+            "orderId",
+        )
+    ).strip()
+
+    raw_remark = clean_str(_first_attr(cancel_info, "m_strRemark", "strategyName"))
+    order_id, _ = decode_remark(raw_remark)
+    if order_id is None and "_&&&_" in raw_remark:
+        _, suffix = raw_remark.rsplit("_&&&_", 1)
+        order_id, _ = decode_remark(suffix)
+    if order_id is None:
+        raw_oid = _first_attr(cancel_info, "m_nOrderID", "order_id")
+        if raw_oid is not None and not isinstance(raw_oid, bool):
+            parsed = clean_int(raw_oid, 0)
+            if parsed > 0:
+                order_id = parsed
+
+    market = -1
+    raw_market = _first_attr(cancel_info, "m_strExchangeID", "exchangeID", "market")
+    if isinstance(raw_market, int) and not isinstance(raw_market, bool):
+        market = raw_market
+    elif isinstance(raw_market, str) and raw_market.strip():
+        market = _xtconst.MARKET_STR_TO_ENUM_MAPPING.get(raw_market.strip().upper(), -1)
+    if market < 0:
+        code = clean_str(_first_attr(cancel_info, "orderCode", "stock_code")).strip()
+        if not code:
+            code = _attr_stock_code(cancel_info)
+        market = market_from_stock_code(code)
+
+    return account_id, order_id, order_sysid, market
 
 
 def map_order_error(

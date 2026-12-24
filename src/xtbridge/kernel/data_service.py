@@ -182,6 +182,14 @@ class XtDataService:
         return self._ready
 
     @property
+    def max_queue_size(self) -> int:
+        return self._req_queue.maxsize
+
+    @property
+    def queue_depth(self) -> int:
+        return self._req_queue.qsize()
+
+    @property
     def subscription_count(self) -> int:
         with self._lock:
             return len(self._subs_by_id)

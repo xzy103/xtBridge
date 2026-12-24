@@ -1,4 +1,4 @@
-"""xtbridge Phase 1 自动化测试套件。"""
+"""xtbridge 交易核心与内核协议自动化测试套件。"""
 
 from __future__ import annotations
 
@@ -385,7 +385,7 @@ def test_print_bootstrap_and_cli(capsys: pytest.CaptureFixture[str]) -> None:
 # ======================== Mapper & Registry 单元测试 ========================
 
 
-def test_mapper_sentinels_status_and_phase0_fields() -> None:
+def test_mapper_sentinels_status_and_qmt_fields() -> None:
     assert mapper.clean_int(2_147_483_647, -1) == -1
     assert mapper.clean_float(1.7976931348623157e308) == 0.0
     assert mapper.clean_float(float("nan")) == 0.0
@@ -910,7 +910,6 @@ def test_mount_closes_previous_runtime_and_registers_handlers() -> None:
         ns,
         account_id="8880001",
         version="0.1.0",
-        host="127.0.0.1",
         port=0,
         skip_upgrade=True,
         enable_audit_log=False,
@@ -926,6 +925,7 @@ def test_mount_closes_previous_runtime_and_registers_handlers() -> None:
         "deal_callback",
         "position_callback",
         "orderError_callback",
+        "cancelError_callback",
     ):
         assert callable(ns[fn_name])
 
@@ -1273,13 +1273,12 @@ def test_non_blocking_ip_reject_and_bind_conflict_cleanup() -> None:
         assert time.monotonic() - t0 < 0.5
 
     # 同端口重复绑定必须失败且不泄漏资源
-    cfg1 = KernelConfig(account_id="8880001", host="127.0.0.1", port=0, enable_audit_log=False)
+    cfg1 = KernelConfig(account_id="8880001", port=0, enable_audit_log=False)
     with contextlib.closing(
         KernelServer(cfg1, passorder_fn=None, cancel_fn=None, get_trade_detail_data_fn=None)
     ) as srv1:
         cfg2 = KernelConfig(
             account_id="8880001",
-            host="127.0.0.1",
             port=srv1.bound_port,
             enable_audit_log=False,
         )
@@ -1582,7 +1581,12 @@ def test_kernel_non_loopback_security_warning_and_audit_logger_threadsafe(
 
     with contextlib.closing(
         KernelServer(
-            KernelConfig(account_id="8880001", host="0.0.0.0", port=0, enable_audit_log=False),
+            KernelConfig(
+                account_id="8880001",
+                port=0,
+                allowed_ips=frozenset({"0.0.0.0"}),
+                enable_audit_log=False,
+            ),
             logger=_CapturingLogger(enabled=False, echo=False),
         )
     ):

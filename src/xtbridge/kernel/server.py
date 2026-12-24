@@ -105,15 +105,24 @@ _POSITION_SIG_KEYS: tuple[str, ...] = (
 )
 
 
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+MAX_CANCEL_REQ_CACHE = 4096
+
+
 @dataclass(frozen=True)
 class KernelConfig:
     """内核运行时配置。"""
 
     account_id: str = ""
-    host: str = "127.0.0.1"
     port: int = 18766
     token: str = ""
     allowed_ips: frozenset[str] = field(default_factory=frozenset)
+    read_only: bool = False
+    max_order_value: float = 0.0
+    max_order_volume: int = 0
+    max_orders_per_minute: int = 0
+    max_orders_per_day: int = 0
+    blocked_codes: frozenset[str] = field(default_factory=frozenset)
     poll_interval: str = "10nMilliSecond"
     pending_cancel_timeout: float = 10.0
     max_body_bytes: int = MAX_BODY_BYTES
@@ -259,6 +268,43 @@ def _with_client_req_id(mapped: dict[str, Any], rec: Any) -> dict[str, Any]:
     return mapped
 
 
+def _resolve_ip_policy(allowed_ips: frozenset[str]) -> tuple[str, frozenset[str], bool]:
+    """根据 ``ALLOWED_IPS`` 解析 ``(bind_host, effective_allowed_ips, allow_all)``。
+
+    - 空集合等价于仅允许 ``127.0.0.1``（仅绑定回环地址）
+    - 包含 ``"0.0.0.0"`` 表示不限制来源 IP（绑定 ``0.0.0.0``）
+    - 仅包含 ``127.0.0.1`` 时绑定 ``127.0.0.1``；含其他 IP 时绑定 ``0.0.0.0`` 并校验白名单
+    """
+    cleaned = frozenset(ip.strip() for ip in allowed_ips if ip and ip.strip())
+    if not cleaned:
+        return "127.0.0.1", frozenset({"127.0.0.1"}), False
+    if "0.0.0.0" in cleaned:
+        return "0.0.0.0", frozenset(), True
+    bind_host = "127.0.0.1" if cleaned == frozenset({"127.0.0.1"}) else "0.0.0.0"
+    return bind_host, cleaned, False
+
+
+def _extract_host_name(raw_host: str) -> str | None:
+    """提取 HTTP ``Host`` 头中的主机名（去除端口与 IPv6 方括号），非法返回 ``None``。"""
+    text = raw_host.strip()
+    if not text or any(ch.isspace() or ch in "/\\@" for ch in text):
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return None
+        rest = text[end + 1 :]
+        if rest and (not rest.startswith(":") or not rest[1:].isdigit()):
+            return None
+        return text[1:end].lower()
+    host, sep, port = text.rpartition(":")
+    if sep:
+        if not port.isdigit() or not host:
+            return None
+        return host.lower()
+    return text.lower()
+
+
 class KernelServer:
     """大 QMT 交易内核主对象（保存于 ``sys._xtbridge_runtime``）。"""
 
@@ -297,7 +343,21 @@ class KernelServer:
         self.version = __version__
         self.started_mono = self._mono_fn()
         self.poll_count = 0
+        self._last_poll_ms = 0.0
+        self._max_poll_ms = 0.0
         self.closed = False
+
+        self.bind_host, self.effective_allowed_ips, self.allow_all_ips = _resolve_ip_policy(
+            config.allowed_ips
+        )
+        self.insecure_open: bool = self.allow_all_ips and not config.token
+        self.trading_paused: bool = False
+        self._order_timestamps_mono: collections.deque[float] = collections.deque()
+        self._orders_today_count: int = 0
+        self._risk_rejected_count: int = 0
+        self._last_callback_ts: dict[str, float] = {}
+        self._cancel_req_by_order: collections.OrderedDict[int, str] = collections.OrderedDict()
+        self._cancel_req_by_sysid: collections.OrderedDict[str, str] = collections.OrderedDict()
 
         self.active_ctx: Any = None
         self.account_status: int = (
@@ -345,7 +405,7 @@ class KernelServer:
         try:
             sock_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
             self.listen_sock.setsockopt(socket.SOL_SOCKET, sock_opt, 1)
-            self.listen_sock.bind((config.host, config.port))
+            self.listen_sock.bind((self.bind_host, config.port))
             self.listen_sock.listen(64)
             self.listen_sock.setblocking(False)
             self.selector.register(self.listen_sock, selectors.EVENT_READ, data=None)
@@ -357,15 +417,14 @@ class KernelServer:
             raise
 
         self.boot_id = f"{int(self._now_fn() * 1000)}-{self.bound_port}"
-        if (
-            config.host not in ("127.0.0.1", "localhost")
-            and not config.token
-            and not config.allowed_ips
-        ):
+        if self.insecure_open:
             self.logger.warning(
-                f"security warning: kernel listening on {config.host}:{self.bound_port} "
-                "without API token or allowed_ips whitelist"
+                f"security warning: ALLOWED_IPS 包含 0.0.0.0 且未配置 API_TOKEN，"
+                f"任意网络主机均可免鉴权访问本内核 ({self.bind_host}:{self.bound_port})，"
+                "跨机实盘强烈建议配置 API_TOKEN 或限定 ALLOWED_IPS。"
             )
+        if config.read_only:
+            self.logger.info(f"kernel running in READ_ONLY mode (port={self.bound_port})")
         if not self.has_trader:
             # 纯行情实例在后台线程预热导入 xtquant.xtdata，避免首条查询等待冷启动
             self.data_service.prewarm()
@@ -404,6 +463,7 @@ class KernelServer:
             return
         self.active_ctx = ctx
         self.poll_count += 1
+        t0 = time.perf_counter()
         now_mono = self._mono_fn()
 
         try:
@@ -423,6 +483,11 @@ class KernelServer:
             self._maintenance(now_mono)
         except Exception as exc:
             self.logger.error(f"poll error: {exc}")
+        finally:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._last_poll_ms = elapsed_ms
+            if elapsed_ms > self._max_poll_ms:
+                self._max_poll_ms = elapsed_ms
 
     def _accept_all(self) -> None:
         while True:
@@ -437,7 +502,7 @@ class KernelServer:
                 client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
             now_mono = self._mono_fn()
-            rejected = bool(self.config.allowed_ips and peer_ip not in self.config.allowed_ips)
+            rejected = not self.allow_all_ips and peer_ip not in self.effective_allowed_ips
             conn = _Conn(
                 sock=client_sock,
                 addr=(peer_ip, int(addr[1])),
@@ -670,6 +735,18 @@ class KernelServer:
                 "建议单独开启一个策略实例（留空 ACCOUNT_ID、使用独立端口如 18767）专职承接 xtdata。"
             )
 
+    def _check_host_and_origin(self, headers: dict[str, str]) -> tuple[str, str] | None:
+        if headers.get("origin", "").strip():
+            return "FORBIDDEN_ORIGIN", "browser cross-origin requests are forbidden"
+        raw_host = headers.get("host", "")
+        if raw_host:
+            hostname = _extract_host_name(raw_host)
+            if hostname is None:
+                return "FORBIDDEN_HOST", f"invalid Host header: {raw_host!r}"
+            if self.bind_host == "127.0.0.1" and hostname not in _LOOPBACK_HOSTS:
+                return "FORBIDDEN_HOST", f"Host header {raw_host!r} is not allowed on loopback"
+        return None
+
     def _dispatch(
         self,
         conn: _Conn,
@@ -680,6 +757,12 @@ class KernelServer:
         *,
         close: bool,
     ) -> None:
+        if host_err := self._check_host_and_origin(headers):
+            code, msg = host_err
+            self.logger.warning(f"rejected request code={code} addr={conn.addr[0]} msg={msg}")
+            self._send_err(conn, 403, code, msg, close=True)
+            return
+
         parsed = urllib.parse.urlsplit(target)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
@@ -702,6 +785,10 @@ class KernelServer:
                 f"version mismatch: kernel={self.version}, client={client_ver or '<missing>'}",
                 close=close,
             )
+            return
+
+        if method == "GET" and path == "/v1/health":
+            self._handle_health(conn, close=close)
             return
 
         if path.startswith("/v1/data/"):
@@ -740,6 +827,10 @@ class KernelServer:
                 self._handle_account_status(conn, close=close)
             case ("POST", "/v1/subscribe"):
                 self._handle_subscribe(conn, body, close=close)
+            case ("POST", "/v1/admin/pause"):
+                self._handle_admin_pause(conn, body, close=close)
+            case ("POST", "/v1/admin/cancel_all"):
+                self._handle_admin_cancel_all(conn, close=close)
             case _:
                 self._send_err(conn, 404, "NOT_FOUND", f"not found: {method} {path}", close=close)
 
@@ -894,6 +985,10 @@ class KernelServer:
                     "boot_id": self.boot_id,
                     "account_id": self.config.account_id,
                     "capabilities": list(self.capabilities),
+                    "bind_host": self.bind_host,
+                    "insecure_open": self.insecure_open,
+                    "read_only": self.config.read_only,
+                    "trading_paused": self.trading_paused,
                     "trader_active": self.trader_active,
                     "ready": self.registry.ready,
                     "data_ready": self.data_service.ready,
@@ -906,6 +1001,68 @@ class KernelServer:
                     "last_seq": self.event_seq,
                 }
             )
+        self._send_ok(conn, data, close=close)
+
+    def _prune_order_minute_window(self, now_mono: float) -> int:
+        cutoff = now_mono - 60.0
+        while self._order_timestamps_mono and self._order_timestamps_mono[0] <= cutoff:
+            self._order_timestamps_mono.popleft()
+        return len(self._order_timestamps_mono)
+
+    def _handle_health(self, conn: _Conn, *, close: bool) -> None:
+        now_mono = self._mono_fn()
+        trader_info: dict[str, Any] | None = None
+        if self.has_trader:
+            orders_last_min = self._prune_order_minute_window(now_mono)
+            trader_info = {
+                "account_id": self.config.account_id,
+                "account_status": self.account_status,
+                "ready": self.registry.ready,
+                "trading_date": self.registry.trading_date.isoformat(),
+                "sse_clients": len(self.sse_conns),
+                "sse_buffer_len": len(self.sse_buffer),
+                "last_seq": self.event_seq,
+                "tracked_orders": len(self.registry.orders_by_id),
+                "pending_http_acks": sum(len(v) for v in self.pending_http_acks.values()),
+                "pending_cancels": len(self.registry.pending_cancels),
+                "last_callbacks": dict(self._last_callback_ts),
+                "risk": {
+                    "max_order_value": self.config.max_order_value,
+                    "max_order_volume": self.config.max_order_volume,
+                    "max_orders_per_minute": self.config.max_orders_per_minute,
+                    "max_orders_per_day": self.config.max_orders_per_day,
+                    "blocked_codes_count": len(self.config.blocked_codes),
+                    "orders_today": self._orders_today_count,
+                    "orders_last_minute": orders_last_min,
+                    "rejected_count": self._risk_rejected_count,
+                },
+            }
+        data = {
+            "version": self.version,
+            "boot_id": self.boot_id,
+            "uptime": round(max(0.0, now_mono - self.started_mono), 3),
+            "capabilities": list(self.capabilities),
+            "bind_host": self.bind_host,
+            "port": self.bound_port,
+            "insecure_open": self.insecure_open,
+            "read_only": self.config.read_only,
+            "trading_paused": self.trading_paused,
+            "shared_warning": self._shared_warned,
+            "poll": {
+                "count": self.poll_count,
+                "last_ms": round(self._last_poll_ms, 3),
+                "max_ms": round(self._max_poll_ms, 3),
+            },
+            "trader": trader_info,
+            "xtdata": {
+                "ready": self.data_service.ready,
+                "queue_depth": self.data_service.queue_depth,
+                "queue_max": self.data_service.max_queue_size,
+                "active_subscriptions": self.data_service.subscription_count,
+                "data_sse_clients": len(self.data_sse_conns),
+                "grace_clients": len(self._data_client_disconnected_at),
+            },
+        }
         self._send_ok(conn, data, close=close)
 
     def _compute_sse_replay(self, last_event_id: str) -> tuple[bool, list[_SseEvent]]:
@@ -1302,27 +1459,88 @@ class KernelServer:
         order_type: int,
         price_type: int,
         price: float,
-    ) -> float:
-        """为大 QMT ``passorder`` 预热市价行情并在沪/北市价单缺省价格时补齐保护限价。"""
+    ) -> tuple[float, float]:
+        """预热市价行情并补齐沪/北市价单保护限价，返回 ``(effective_price, ref_price)``。"""
         if price_type == _xtconst.FIX_PRICE:
-            return price
+            return price, price
 
+        tick_price = 0.0
         get_tick = getattr(self.active_ctx, "get_full_tick", None)
         if callable(get_tick):
             with contextlib.suppress(Exception):
-                get_tick([stock_code])
+                tick_map = get_tick([stock_code])
+                if isinstance(tick_map, dict) and isinstance(tick_map.get(stock_code), dict):
+                    tick_price = mapper.clean_float(tick_map[stock_code].get("lastPrice"))
 
+        detail = self._get_instrument_detail_fast(stock_code)
+        effective = price
         if (
             price <= 0.0
             and price_type in _SH_BJ_PROTECTION_PRICE_TYPES
             and stock_code.endswith((".SH", ".BJ"))
-            and (detail := self._get_instrument_detail_fast(stock_code)) is not None
+            and detail is not None
         ):
             stop_key = "UpStopPrice" if order_type == _xtconst.STOCK_BUY else "DownStopPrice"
             stop_price = mapper.clean_float(detail.get(stop_key))
             if stop_price > 0.0:
-                return round(stop_price, 4)
-        return price
+                effective = round(stop_price, 4)
+
+        ref_price = effective if effective > 0.0 else tick_price
+        if ref_price <= 0.0 and detail is not None:
+            ref_price = mapper.clean_float(detail.get("PreClose"))
+        return effective, ref_price
+
+    def _check_order_risk(
+        self,
+        req: dict[str, Any],
+        ref_price: float,
+        now_mono: float,
+    ) -> tuple[str, str] | None:
+        if self.config.read_only:
+            return "READ_ONLY", "kernel is in read-only mode"
+        if self.trading_paused:
+            return "TRADING_PAUSED", "trading is paused by admin"
+
+        stock_code: str = req["stock_code"]
+        volume: int = req["order_volume"]
+        if stock_code in self.config.blocked_codes:
+            return "RISK_REJECTED", f"stock_code {stock_code} is in blocked_codes"
+        if self.config.max_order_volume > 0 and volume > self.config.max_order_volume:
+            return (
+                "RISK_REJECTED",
+                f"order_volume {volume} exceeds max_order_volume {self.config.max_order_volume}",
+            )
+        if self.config.max_order_value > 0.0:
+            if ref_price <= 0.0:
+                return (
+                    "RISK_REJECTED",
+                    f"unable to estimate order value for {stock_code} under max_order_value",
+                )
+            est_value = ref_price * volume
+            if est_value > self.config.max_order_value:
+                return (
+                    "RISK_REJECTED",
+                    f"estimated order value {est_value:.2f} exceeds "
+                    f"max_order_value {self.config.max_order_value:.2f}",
+                )
+        if self.config.max_orders_per_minute > 0:
+            recent = self._prune_order_minute_window(now_mono)
+            if recent >= self.config.max_orders_per_minute:
+                return (
+                    "RISK_REJECTED",
+                    f"order rate limit exceeded "
+                    f"({recent}/{self.config.max_orders_per_minute} per minute)",
+                )
+        if (
+            self.config.max_orders_per_day > 0
+            and self._orders_today_count >= self.config.max_orders_per_day
+        ):
+            return (
+                "RISK_REJECTED",
+                f"daily order limit exceeded "
+                f"({self._orders_today_count}/{self.config.max_orders_per_day})",
+            )
+        return None
 
     def _handle_order_post(self, conn: _Conn, body: bytes, *, close: bool) -> None:
         req, err_code, err_msg = self._parse_order_request(body)
@@ -1351,12 +1569,24 @@ class KernelServer:
             )
             return
 
-        effective_price = self._resolve_order_price(
+        effective_price, ref_price = self._resolve_order_price(
             req["stock_code"],
             req["order_type"],
             req["price_type"],
             req["price"],
         )
+
+        now_mono = self._mono_fn()
+        if risk_err := self._check_order_risk(req, ref_price, now_mono):
+            r_code, r_msg = risk_err
+            self._risk_rejected_count += 1
+            self.logger.warning(
+                f"order blocked by guard code={r_code} stock={req['stock_code']} "
+                f"vol={req['order_volume']} msg={r_msg}"
+            )
+            self._record_idempotency_rejected(client_req_id, -1, r_code, r_msg)
+            self._send_err(conn, 200, r_code, r_msg, close=close)
+            return
 
         rec = self.registry.allocate_order(
             account_id=req["account_id"],
@@ -1405,6 +1635,8 @@ class KernelServer:
                 self._send_err(conn, 200, "QMT_API_ERROR", str(exc), close=close)
             return
 
+        self._orders_today_count += 1
+        self._order_timestamps_mono.append(now_mono)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         price_note = (
             f"{effective_price} (raw={req['price']})"
@@ -1429,6 +1661,10 @@ class KernelServer:
         self._send_ok(conn, payload, close=close)
 
     def _handle_order_cancel(self, conn: _Conn, body: bytes, *, close: bool) -> None:
+        if self.config.read_only:
+            self._send_err(conn, 200, "READ_ONLY", "kernel is in read-only mode", close=close)
+            return
+
         req, parse_err = _parse_json_object(body)
         if req is None:
             self._send_err(conn, 200, "INVALID_PARAM", parse_err or "", close=close)
@@ -1518,6 +1754,81 @@ class KernelServer:
             close=close,
         )
 
+    def _handle_admin_pause(self, conn: _Conn, body: bytes, *, close: bool) -> None:
+        req, parse_err = _parse_json_object(body, allow_empty=True)
+        if req is None:
+            self._send_err(conn, 200, "INVALID_PARAM", parse_err or "", close=close)
+            return
+        paused = bool(req.get("paused", True))
+        self.trading_paused = paused
+        self.logger.warning(f"admin trading_paused set to {paused}")
+        self._send_ok(conn, {"trading_paused": self.trading_paused}, close=close)
+
+    def _handle_admin_cancel_all(self, conn: _Conn, *, close: bool) -> None:
+        if self.config.read_only:
+            self._send_err(conn, 200, "READ_ONLY", "kernel is in read-only mode", close=close)
+            return
+        if not self.registry.ready:
+            self._ensure_recovered()
+        if (raw_orders := self._query_detail_or_error(conn, "order", close=close)) is None:
+            return
+
+        cancelable = self.registry.merge_orders_with_pending(raw_orders, cancelable_only=True)
+        cancelled: list[int] = []
+        queued: list[int] = []
+        failed: list[dict[str, Any]] = []
+        now_mono = self._mono_fn()
+
+        for item in cancelable:
+            oid = int(item["order_id"])
+            sysid = str(item.get("order_sysid", "")).strip()
+            market = mapper.market_from_stock_code(str(item.get("stock_code", "")))
+            if sysid:
+                ok, err_msg = self._invoke_cancel(self.config.account_id, oid, market, sysid)
+                if ok:
+                    cancelled.append(oid)
+                else:
+                    failed.append({"order_id": oid, "order_sysid": sysid, "msg": err_msg})
+            elif oid > 0 and oid in self.registry.orders_by_id:
+                self.registry.enqueue_pending_cancel(oid, now_mono)
+                queued.append(oid)
+
+        self.logger.warning(
+            f"admin cancel_all executed total={len(cancelable)} cancelled={len(cancelled)} "
+            f"queued={len(queued)} failed={len(failed)}"
+        )
+        self._send_ok(
+            conn,
+            {
+                "total": len(cancelable),
+                "cancelled": cancelled,
+                "queued": queued,
+                "failed": failed,
+            },
+            close=close,
+        )
+
+    def _remember_cancel_req(self, order_id: int, order_sysid: str, client_req_id: str) -> None:
+        if not client_req_id:
+            return
+        if order_id > 0:
+            self._cancel_req_by_order[order_id] = client_req_id
+            self._cancel_req_by_order.move_to_end(order_id)
+            while len(self._cancel_req_by_order) > MAX_CANCEL_REQ_CACHE:
+                self._cancel_req_by_order.popitem(last=False)
+        if order_sysid:
+            self._cancel_req_by_sysid[order_sysid] = client_req_id
+            self._cancel_req_by_sysid.move_to_end(order_sysid)
+            while len(self._cancel_req_by_sysid) > MAX_CANCEL_REQ_CACHE:
+                self._cancel_req_by_sysid.popitem(last=False)
+
+    def _pop_cancel_req(self, order_id: int, order_sysid: str) -> str:
+        cid = self._cancel_req_by_order.pop(order_id, "") if order_id > 0 else ""
+        if order_sysid:
+            cid2 = self._cancel_req_by_sysid.pop(order_sysid, "")
+            cid = cid or cid2
+        return cid
+
     def _invoke_cancel(
         self,
         account_id: str,
@@ -1535,15 +1846,18 @@ class KernelServer:
 
         if self._cancel_fn is None or self.active_ctx is None:
             return _fail("cancel or ContextInfo unavailable")
+        self._remember_cancel_req(order_id, order_sysid, client_req_id)
         t0 = time.perf_counter()
         try:
             ret = self._cancel_fn(order_sysid, account_id, "STOCK", self.active_ctx)
         except Exception as exc:
+            self._pop_cancel_req(order_id, order_sysid)
             msg = f"cancel exception: {exc}"
             self.logger.error(f"cancel failed id={order_id} sysid={order_sysid}: {msg}")
             return _fail(msg)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if ret is False or (isinstance(ret, int) and not isinstance(ret, bool) and ret < 0):
+            self._pop_cancel_req(order_id, order_sysid)
             msg = f"cancel returned {ret!r}"
             self.logger.warning(f"cancel rejected id={order_id} sysid={order_sysid}: {msg}")
             return _fail(msg)
@@ -1643,6 +1957,11 @@ class KernelServer:
         self._last_status_emitted = None
         self._last_position_sigs.clear()
         self._last_recovery_check_mono = 0.0
+        self._orders_today_count = 0
+        self._order_timestamps_mono.clear()
+        self._risk_rejected_count = 0
+        self._cancel_req_by_order.clear()
+        self._cancel_req_by_sysid.clear()
         for order_id in list(self.pending_http_acks):
             self._resolve_http_acks_error(order_id, "BOOT_ID_MISMATCH", "trading day rolled over")
         # 断开旧 SSE 连接，促使客户端带新 boot_id 重连并自动重置本地基线
@@ -1744,6 +2063,7 @@ class KernelServer:
         try:
             if not self._matches_account(account_info):
                 return
+            self._last_callback_ts["account"] = self._now_fn()
 
             status_info = mapper.map_account_status(account_info)
             self.account_status = status_info["status"]
@@ -1774,6 +2094,7 @@ class KernelServer:
         try:
             if not self._matches_account(order_info):
                 return
+            self._last_callback_ts["order"] = self._now_fn()
 
             mapped = self.registry.map_and_record_order(order_info)
             if mapped is None:
@@ -1837,6 +2158,7 @@ class KernelServer:
         try:
             if not self._matches_account(deal_info):
                 return
+            self._last_callback_ts["deal"] = self._now_fn()
             mapped = self.registry.map_trade(deal_info)
             oid = mapped["order_id"]
             rec = self.registry.orders_by_id.get(oid) if oid > 0 else None
@@ -1851,6 +2173,7 @@ class KernelServer:
         try:
             if not self._matches_account(position_info):
                 return
+            self._last_callback_ts["position"] = self._now_fn()
             mapped = mapper.map_position(position_info)
             code = mapped["stock_code"]
             sig = tuple(mapped[k] for k in _POSITION_SIG_KEYS)
@@ -1870,6 +2193,7 @@ class KernelServer:
             )
             if acct_id and acct_id != self.config.account_id:
                 return
+            self._last_callback_ts["order_error"] = self._now_fn()
 
             order_id = parsed_id if parsed_id is not None else -1
             rec = self.registry.orders_by_id.get(order_id) if order_id > 0 else None
@@ -1910,3 +2234,38 @@ class KernelServer:
             self.broadcast_sse("order_error", err_payload)
         except Exception as exc:
             self.logger.error(f"on_order_error_callback error: {exc}")
+
+    def on_cancel_error_callback(self, ctx: Any, cancel_info: Any, msg: str = "") -> None:
+        if self.closed or not self.has_trader:
+            return
+        self.active_ctx = ctx
+        try:
+            acct_id, parsed_id, order_sysid, market = mapper.extract_cancel_error_identity(
+                cancel_info
+            )
+            if acct_id and acct_id != self.config.account_id:
+                return
+            self._last_callback_ts["cancel_error"] = self._now_fn()
+
+            order_id = parsed_id if parsed_id is not None else -1
+            if order_id <= 0 and order_sysid:
+                order_id = self.registry.get_order_id_by_sysid(order_sysid)
+            rec = self.registry.orders_by_id.get(order_id) if order_id > 0 else None
+            if not order_sysid and rec is not None:
+                order_sysid = rec.order_sysid
+            if market < 0 and rec is not None:
+                market = mapper.market_from_stock_code(rec.stock_code)
+
+            err_msg = str(msg) or "cancel rejected"
+            client_req_id = self._pop_cancel_req(order_id, order_sysid)
+            self.logger.warning(f"cancelError id={order_id} sysid={order_sysid} msg={err_msg}")
+            self._emit_cancel_error(
+                acct_id or self.config.account_id,
+                order_id,
+                market,
+                order_sysid,
+                err_msg,
+                client_req_id=client_req_id,
+            )
+        except Exception as exc:
+            self.logger.error(f"on_cancel_error_callback error: {exc}")
