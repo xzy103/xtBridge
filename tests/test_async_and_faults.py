@@ -2,268 +2,43 @@
 
 from __future__ import annotations
 
-import contextlib
 import datetime
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable
 from typing import Any
 
 import pytest
 
-import xtbridge
 from mock_kernel import (
-    MockQmtDeal,
     MockQmtKernel,
-    MockQmtOrder,
-    MockQmtOrderTag,
     MockQmtPosition,
+    bridge_session,
+    make_filled_pair,
+    make_mock_order,
+    raiser,
+    wait_until,
 )
 from xtbridge import xtconstant
-from xtbridge.xttrader import XtQuantTrader, XtQuantTraderCallback
+from xtbridge.xttrader import XtQuantTrader
 from xtbridge.xttype import (
     StockAccount,
     XtAccountInfo,
     XtAccountStatus,
     XtAsset,
-    XtCancelError,
-    XtCancelOrderResponse,
-    XtOrder,
-    XtOrderError,
-    XtOrderResponse,
-    XtPosition,
-    XtTrade,
 )
 
 DEFAULT_ACCOUNT = StockAccount("8880001")
 
 
-def _wait_until(
-    predicate: Callable[[], bool],
-    timeout: float = 3.0,
-    interval: float = 0.01,
-) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return bool(predicate())
-
-
-def _raiser(exc: Exception) -> Callable[..., Any]:
-    def _fn(*_args: Any, **_kwargs: Any) -> Any:
-        raise exc
-
-    return _fn
-
-
-class TraderEventCollector(XtQuantTraderCallback):
-    """记录全部回调事件、顺序与执行线程名。"""
-
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
-        self.connected = threading.Event()
-        self.disconnected = threading.Event()
-        self.connected_count = 0
-        self.disconnected_count = 0
-        self.timeline: list[tuple[str, Any, str]] = []
-        self.orders: list[XtOrder] = []
-        self.trades: list[XtTrade] = []
-        self.assets: list[XtAsset] = []
-        self.positions: list[XtPosition] = []
-        self.account_statuses: list[XtAccountStatus] = []
-        self.order_errors: list[XtOrderError] = []
-        self.cancel_errors: list[XtCancelError] = []
-        self.order_async_resps: list[XtOrderResponse] = []
-        self.cancel_async_resps: list[XtCancelOrderResponse] = []
-        self.block_push_event: threading.Event | None = None
-        self.push_entered = threading.Event()
-
-    def _append(self, target: list[Any], kind: str, obj: Any) -> None:
-        tname = threading.current_thread().name
-        with self.lock:
-            target.append(obj)
-            self.timeline.append((kind, obj, tname))
-
-    def on_connected(self) -> None:
-        tname = threading.current_thread().name
-        with self.lock:
-            self.connected_count += 1
-            self.timeline.append(("connected", None, tname))
-        self.connected.set()
-
-    def on_disconnected(self) -> None:
-        tname = threading.current_thread().name
-        with self.lock:
-            self.disconnected_count += 1
-            self.timeline.append(("disconnected", None, tname))
-        self.disconnected.set()
-
-    def on_account_status(self, status: XtAccountStatus) -> None:
-        self._append(self.account_statuses, "account_status", status)
-
-    def on_stock_asset(self, asset: XtAsset) -> None:
-        if self.block_push_event is not None:
-            self.push_entered.set()
-            self.block_push_event.wait(timeout=3.0)
-        self._append(self.assets, "stock_asset", asset)
-
-    def on_stock_position(self, position: XtPosition) -> None:
-        self._append(self.positions, "stock_position", position)
-
-    def on_stock_order(self, order: XtOrder) -> None:
-        self._append(self.orders, "stock_order", order)
-
-    def on_stock_trade(self, trade: XtTrade) -> None:
-        self._append(self.trades, "stock_trade", trade)
-
-    def on_order_error(self, order_error: XtOrderError) -> None:
-        self._append(self.order_errors, "order_error", order_error)
-
-    def on_cancel_error(self, cancel_error: XtCancelError) -> None:
-        self._append(self.cancel_errors, "cancel_error", cancel_error)
-
-    def on_order_stock_async_response(self, response: XtOrderResponse) -> None:
-        self._append(self.order_async_resps, "order_async_resp", response)
-
-    def on_cancel_order_stock_async_response(self, response: XtCancelOrderResponse) -> None:
-        self._append(self.cancel_async_resps, "cancel_async_resp", response)
-
-    def wait_order(
-        self,
-        order_id: int,
-        *,
-        status: int | None = None,
-        require_sysid: bool = False,
-        timeout: float = 2.0,
-    ) -> bool:
-        def _matched() -> bool:
-            with self.lock:
-                return any(
-                    o.order_id == order_id
-                    and (status is None or o.order_status == status)
-                    and (not require_sysid or bool(o.order_sysid))
-                    for o in self.orders
-                )
-
-        return _wait_until(_matched, timeout=timeout)
-
-    def wait_trade(self, traded_id: str, timeout: float = 2.0) -> bool:
-        def _matched() -> bool:
-            with self.lock:
-                return any(t.traded_id == traded_id for t in self.trades)
-
-        return _wait_until(_matched, timeout=timeout)
-
-    def timeline_kinds(self, *kinds: str) -> list[str]:
-        with self.lock:
-            return [k for k, _, _ in self.timeline if k in kinds]
-
-
-@contextlib.contextmanager
-def _bridge_session(
-    kernel: MockQmtKernel | None = None,
-    *,
-    session: int,
-    auto_start: bool = True,
-    relaxed: bool | None = None,
-    **trader_kwargs: Any,
-) -> Generator[tuple[MockQmtKernel, XtQuantTrader, TraderEventCollector], None, None]:
-    k = kernel if kernel is not None else MockQmtKernel()
-    cb = TraderEventCollector()
-    k.start()
-    xtbridge.connect(ip=k.host, trade_port=k.port)
-    trader = XtQuantTrader(session=session, callback=cb, **trader_kwargs)
-    if relaxed is not None:
-        trader.set_relaxed_response_order_enabled(relaxed)
-    try:
-        if auto_start:
-            trader.start()
-            assert trader.connect() == 0
-            assert cb.connected.wait(timeout=2.0)
-        yield k, trader, cb
-    finally:
-        if cb.block_push_event is not None:
-            cb.block_push_event.set()
-            cb.block_push_event = None
-        trader.stop()
-        k.stop()
-
-
-def _make_order(
-    *,
-    sysid: str,
-    instrument: str = "600000",
-    exchange: str = "SH",
-    price: float = 10.0,
+def _buy_limit(
+    trader: XtQuantTrader,
+    stock_code: str = "601668.SH",
     volume: int = 100,
-    traded: int = 0,
-    traded_price: float = 0.0,
-    status: int = 50,
-    remark: str = "",
-    strategy: str | None = None,
-) -> MockQmtOrder:
-    return MockQmtOrder(
-        m_strAccountID="8880001",
-        m_strInstrumentID=instrument,
-        m_strExchangeID=exchange,
-        m_strOrderSysID=sysid,
-        m_nOpType=23,
-        m_nOffsetFlag=48,
-        m_nDirection=48,
-        m_nOrderPriceType=50,
-        m_dLimitPrice=price,
-        m_nVolumeTotalOriginal=volume,
-        m_nVolumeTraded=traded,
-        m_dTradedPrice=traded_price,
-        m_nOrderStatus=status,
-        m_strRemark=remark,
-        m_xtTag=MockQmtOrderTag(m_strStrategyName=strategy) if strategy is not None else None,
-    )
-
-
-def _make_filled_pair(
-    *,
-    trade_id: str,
-    sysid: str,
-    remark: str,
-    instrument: str = "600000",
-    exchange: str = "SH",
-    price: float = 10.0,
-    volume: int = 100,
-    trade_time: str = "101000",
-    strategy: str | None = None,
-) -> tuple[MockQmtOrder, MockQmtDeal]:
-    return (
-        _make_order(
-            sysid=sysid,
-            instrument=instrument,
-            exchange=exchange,
-            price=price,
-            volume=volume,
-            traded=volume,
-            traded_price=price,
-            status=56,
-            remark=remark,
-            strategy=strategy,
-        ),
-        MockQmtDeal(
-            m_strAccountID="8880001",
-            m_strInstrumentID=instrument,
-            m_strExchangeID=exchange,
-            m_nOpType=23,
-            m_nOffsetFlag=48,
-            m_nDirection=48,
-            m_strTradeID=trade_id,
-            m_strTradeDate="20261221",
-            m_strTradeTime=trade_time,
-            m_dPrice=price,
-            m_nVolume=volume,
-            m_dTradeAmount=price * volume,
-            m_strOrderSysID=sysid,
-            m_strRemark=remark,
-        ),
+    price: float = 4.40,
+) -> int:
+    return trader.order_stock(
+        DEFAULT_ACCOUNT, stock_code, xtconstant.STOCK_BUY, volume, xtconstant.FIX_PRICE, price
     )
 
 
@@ -290,7 +65,7 @@ def test_account_queries_and_all_async_queries() -> None:
             m_dPositionProfit=75.0,
         )
     )
-    with _bridge_session(kernel, session=301, auto_start=False) as (_, trader, cb):
+    with bridge_session(kernel, session=301, auto_start=False) as (_, trader, cb):
         # 未连接时异步查询应返回 -1
         assert trader.query_stock_asset_async(DEFAULT_ACCOUNT, lambda _a: None) == -1
         assert trader.query_account_infos_async(lambda _x: None) == -1
@@ -329,16 +104,12 @@ def test_account_queries_and_all_async_queries() -> None:
         assert statuses[0].status == xtconstant.ACCOUNT_STATUS_OK
 
         # 先下一笔自动成交单，再下一笔挂单（用于检验 cancelable_only）
-        oid_filled = trader.order_stock(
-            DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-        )
+        oid_filled = _buy_limit(trader)
         assert oid_filled > 0
-        assert _wait_until(lambda: len(cb.trades) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb.trades) == 1, timeout=2.0)
 
         kernel.auto_fill_volume = False
-        oid_open = trader.order_stock(
-            DEFAULT_ACCOUNT, "600000.SH", xtconstant.STOCK_BUY, 200, xtconstant.FIX_PRICE, 9.50
-        )
+        oid_open = _buy_limit(trader, "600000.SH", 200, 9.50)
         assert oid_open > 0
         assert cb.wait_order(oid_open, status=xtconstant.ORDER_REPORTED)
 
@@ -401,7 +172,7 @@ def test_account_queries_and_all_async_queries() -> None:
 
 
 def test_async_order_cancel_and_sysid_cancel_lifecycle() -> None:
-    with _bridge_session(
+    with bridge_session(
         MockQmtKernel(order_callback_delay_sec=0.03, cancel_callback_delay_sec=0.02),
         session=302,
     ) as (_kernel, trader, cb):
@@ -417,7 +188,7 @@ def test_async_order_cancel_and_sysid_cancel_lifecycle() -> None:
             order_remark="async_r1",
         )
         assert seq1 == 1
-        assert _wait_until(lambda: len(cb.order_async_resps) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb.order_async_resps) == 1, timeout=2.0)
         resp1 = cb.order_async_resps[0]
         assert resp1.seq == seq1
         assert resp1.order_id > 0
@@ -428,7 +199,7 @@ def test_async_order_cancel_and_sysid_cancel_lifecycle() -> None:
 
         cseq1 = trader.cancel_order_stock_async(DEFAULT_ACCOUNT, resp1.order_id)
         assert cseq1 == 2
-        assert _wait_until(lambda: len(cb.cancel_async_resps) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb.cancel_async_resps) == 1, timeout=2.0)
         cresp1 = cb.cancel_async_resps[0]
         assert cresp1.seq == cseq1
         assert cresp1.cancel_result == 0
@@ -449,14 +220,14 @@ def test_async_order_cancel_and_sysid_cancel_lifecycle() -> None:
             order_remark="async_r2",
         )
         assert seq2 == 3
-        assert _wait_until(lambda: len(cb.order_async_resps) == 2, timeout=2.0)
+        assert wait_until(lambda: len(cb.order_async_resps) == 2, timeout=2.0)
         oid2 = cb.order_async_resps[1].order_id
         assert cb.wait_order(oid2, require_sysid=True)
         sysid2 = next(o.order_sysid for o in cb.orders if o.order_id == oid2 and o.order_sysid)
 
         cseq2 = trader.cancel_order_stock_sysid_async(DEFAULT_ACCOUNT, xtconstant.SH_MARKET, sysid2)
         assert cseq2 == 4
-        assert _wait_until(lambda: len(cb.cancel_async_resps) == 2, timeout=2.0)
+        assert wait_until(lambda: len(cb.cancel_async_resps) == 2, timeout=2.0)
         cresp2 = cb.cancel_async_resps[1]
         assert cresp2.seq == cseq2
         assert cresp2.cancel_result == 0
@@ -469,7 +240,7 @@ def test_async_order_cancel_and_sysid_cancel_lifecycle() -> None:
             DEFAULT_ACCOUNT, "INVALID", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
         )
         assert seq_bad == 5
-        assert _wait_until(lambda: len(cb.order_async_resps) == 3, timeout=2.0)
+        assert wait_until(lambda: len(cb.order_async_resps) == 3, timeout=2.0)
         bad_resp = cb.order_async_resps[2]
         assert bad_resp.seq == seq_bad
         assert bad_resp.order_id == -1
@@ -477,7 +248,7 @@ def test_async_order_cancel_and_sysid_cancel_lifecycle() -> None:
 
 
 def test_position_asset_status_and_cancel_error_callbacks() -> None:
-    with _bridge_session(
+    with bridge_session(
         MockQmtKernel(pending_cancel_timeout=0.15),
         session=303,
     ) as (kernel, trader, cb):
@@ -496,25 +267,25 @@ def test_position_asset_status_and_cancel_error_callbacks() -> None:
         )
         kernel.emit_position_callback(pos)
         kernel.emit_position_callback(pos)
-        assert _wait_until(lambda: len(cb.positions) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb.positions) == 1, timeout=2.0)
         time.sleep(0.08)
         assert len(cb.positions) == 1
 
         pos.m_dFloatProfit = 150.0
         kernel.emit_position_callback(pos)
-        assert _wait_until(lambda: len(cb.positions) == 2, timeout=2.0)
+        assert wait_until(lambda: len(cb.positions) == 2, timeout=2.0)
         assert cb.positions[-1].float_profit == pytest.approx(150.0)
 
         # 2. on_account_status 状态切换与去重 + on_stock_asset 挂单冻结扣减
         kernel.account.m_strStatus = "登录成功"
         kernel.emit_account_callback()
         kernel.emit_account_callback()
-        assert _wait_until(lambda: len(cb.account_statuses) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb.account_statuses) == 1, timeout=2.0)
         assert cb.account_statuses[-1].status == xtconstant.ACCOUNT_STATUS_OK
 
         kernel.account.m_strStatus = "断开"
         kernel.emit_account_callback()
-        assert _wait_until(lambda: len(cb.account_statuses) == 2, timeout=2.0)
+        assert wait_until(lambda: len(cb.account_statuses) == 2, timeout=2.0)
         assert cb.account_statuses[-1].status == xtconstant.ACCOUNT_STATUS_FAIL
 
         kernel.account.m_strStatus = "登录成功"
@@ -522,7 +293,7 @@ def test_position_asset_status_and_cancel_error_callbacks() -> None:
         kernel.account.m_dFrozenCash = 10_000.0
         kernel.account.m_dBalance = 100_000.0
         kernel.emit_account_callback()
-        assert _wait_until(
+        assert wait_until(
             lambda: len(cb.account_statuses) == 3 and len(cb.assets) >= 2,
             timeout=2.0,
         )
@@ -532,12 +303,10 @@ def test_position_asset_status_and_cancel_error_callbacks() -> None:
 
         # 3. on_cancel_error：a) pending_cancel 等待 sysid 超时
         kernel.suppress_order_callback = True
-        oid_stuck = trader.order_stock(
-            DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-        )
+        oid_stuck = _buy_limit(trader)
         assert oid_stuck > 0
         assert trader.cancel_order_stock(DEFAULT_ACCOUNT, oid_stuck) == 0
-        assert _wait_until(
+        assert wait_until(
             lambda: any(
                 e.order_id == oid_stuck and "timed out" in (e.error_msg or "")
                 for e in cb.cancel_errors
@@ -547,19 +316,17 @@ def test_position_asset_status_and_cancel_error_callbacks() -> None:
 
         # 3b) cancel() 返回 False / 抛异常均触发 on_cancel_error
         kernel.suppress_order_callback = False
-        oid_live = trader.order_stock(
-            DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-        )
+        oid_live = _buy_limit(trader)
         assert oid_live > 0
         assert cb.wait_order(oid_live, require_sysid=True)
 
         for behavior, expected_msg in (
             (lambda _sysid: False, "returned False"),
-            (_raiser(RuntimeError("cancel boom")), "cancel boom"),
+            (raiser(RuntimeError("cancel boom")), "cancel boom"),
         ):
             kernel.cancel_behavior = behavior
             assert trader.cancel_order_stock(DEFAULT_ACCOUNT, oid_live) == -1
-            assert _wait_until(
+            assert wait_until(
                 lambda msg=expected_msg: any(msg in (e.error_msg or "") for e in cb.cancel_errors),
                 timeout=2.0,
             )
@@ -569,7 +336,7 @@ def test_position_asset_status_and_cancel_error_callbacks() -> None:
 
 
 def test_relaxed_response_order_enabled_switch() -> None:
-    with _bridge_session(session=304, relaxed=False) as (kernel, trader, cb):
+    with bridge_session(session=304, relaxed=False) as (kernel, trader, cb):
 
         def _trigger_blocked_push(cash: float) -> threading.Event:
             release = threading.Event()
@@ -616,7 +383,7 @@ def test_relaxed_response_order_enabled_switch() -> None:
 
 @pytest.mark.parametrize("relaxed", [False, True])
 def test_async_error_callbacks_strictly_after_async_response(relaxed: bool) -> None:
-    with _bridge_session(session=305, relaxed=relaxed) as (kernel, trader, cb):
+    with bridge_session(session=305, relaxed=relaxed) as (kernel, trader, cb):
         # 1. order_stock_async + sync_wait_ms=500 且立即可拒：
         #    内核在 orderError_callback 中同时唤醒 HTTP 拒单（带真实 order_id）与 SSE order_error，
         #    随后广播 stock_order(ORDER_JUNK)；即便 SSE 先到达，也必须按
@@ -635,7 +402,7 @@ def test_async_error_callbacks_strictly_after_async_response(relaxed: bool) -> N
             sync_wait_ms=500,
         )
         assert seq > 0
-        assert _wait_until(
+        assert wait_until(
             lambda: (
                 len(cb.order_async_resps) == 1 and len(cb.order_errors) == 1 and len(cb.orders) == 1
             ),
@@ -672,7 +439,7 @@ def test_async_error_callbacks_strictly_after_async_response(relaxed: bool) -> N
             sync_wait_ms=500,
         )
         assert seq_ok > 0
-        assert _wait_until(
+        assert wait_until(
             lambda: len(cb.order_async_resps) == 2 and len(cb.trades) == 1,
             timeout=2.0,
         )
@@ -691,7 +458,7 @@ def test_async_error_callbacks_strictly_after_async_response(relaxed: bool) -> N
         #    内核先发 SSE cancel_error 再回 HTTP 错误，客户端必须保序
         cseq = trader.cancel_order_stock_async(DEFAULT_ACCOUNT, 999999)
         assert cseq > 0
-        assert _wait_until(
+        assert wait_until(
             lambda: len(cb.cancel_async_resps) == 1 and len(cb.cancel_errors) == 1,
             timeout=2.0,
         )
@@ -709,7 +476,7 @@ def test_async_error_callbacks_strictly_after_async_response(relaxed: bool) -> N
             DEFAULT_ACCOUNT, xtconstant.SH_MARKET, "NO_SUCH_SYSID"
         )
         assert cseq2 > 0
-        assert _wait_until(
+        assert wait_until(
             lambda: len(cb.cancel_async_resps) == 2 and len(cb.cancel_errors) == 2,
             timeout=2.0,
         )
@@ -726,7 +493,7 @@ def test_async_error_callbacks_strictly_after_async_response(relaxed: bool) -> N
 
 def test_fault_drill_kernel_restart_recovery_id_isolation_and_gap_reconcile() -> None:
     t0 = datetime.datetime(2026, 12, 21, 10, 0, 0)
-    with _bridge_session(
+    with bridge_session(
         MockQmtKernel(
             order_callback_delay_sec=0.02,
             cancel_callback_delay_sec=0.02,
@@ -736,19 +503,15 @@ def test_fault_drill_kernel_restart_recovery_id_isolation_and_gap_reconcile() ->
         reconnect_delays=(0.05, 0.1),
     ) as (kernel, trader, cb):
         # 1. 挂单 A（停机前保持已报，重启后继续用原 order_id 查单与撤单）
-        oid_open = trader.order_stock(
-            DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-        )
+        oid_open = _buy_limit(trader)
         assert oid_open > 0
         assert cb.wait_order(oid_open, status=xtconstant.ORDER_REPORTED)
 
         # 2. 已成交单 B（停机前已收到成交回报，重启后不应重复补发）
         kernel.auto_fill_volume = True
-        oid_filled = trader.order_stock(
-            DEFAULT_ACCOUNT, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
-        )
+        oid_filled = _buy_limit(trader, "600000.SH", 100, 10.0)
         assert oid_filled > 0
-        assert _wait_until(lambda: len(cb.trades) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb.trades) == 1, timeout=2.0)
         first_trade_id = cb.trades[0].traded_id
         kernel.auto_fill_volume = False
 
@@ -756,13 +519,8 @@ def test_fault_drill_kernel_restart_recovery_id_isolation_and_gap_reconcile() ->
         last_allocated_before_err = (
             kernel.server.registries["8880001"].next_order_id if kernel.server else 0
         )
-        kernel.passorder_behavior = _raiser(RuntimeError("local boom"))
-        assert (
-            trader.order_stock(
-                DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-            )
-            == -1
-        )
+        kernel.passorder_behavior = raiser(RuntimeError("local boom"))
+        assert _buy_limit(trader) == -1
         kernel.passorder_behavior = None
 
         # 4. 推进虚拟时钟 2 秒后模拟大 QMT 策略重启，并在停机窗口内注入新成交
@@ -771,7 +529,7 @@ def test_fault_drill_kernel_restart_recovery_id_isolation_and_gap_reconcile() ->
         kernel.advance_clock(seconds=2)
         kernel.restart_kernel(keep_port=True)
 
-        downtime_order, downtime_deal = _make_filled_pair(
+        downtime_order, downtime_deal = make_filled_pair(
             instrument="000001",
             exchange="SZ",
             trade_id="TDOWN001",
@@ -799,9 +557,7 @@ def test_fault_drill_kernel_restart_recovery_id_isolation_and_gap_reconcile() ->
         assert cb.wait_order(oid_open, status=xtconstant.ORDER_CANCELED)
 
         # 重启后新分配的 order_id 严格高于此前本地异常单单号，绝不冲突
-        oid_new = trader.order_stock(
-            DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-        )
+        oid_new = _buy_limit(trader)
         assert oid_new > last_allocated_before_err
         assert oid_new > oid_open + 10
 
@@ -819,32 +575,31 @@ def test_fault_drill_start_before_login_recovery_and_silent_baseline() -> None:
     # 预先在柜台放入一笔当日历史单（号段高于当前 boot_base，测试 max(boot_base, max_own_id)）
     pre_existing_id = 450_000_010
     kernel.orders.append(
-        _make_order(sysid="660001", remark=f"q{pre_existing_id}|pre_login", strategy="pre_strat")
-    )
-    with _bridge_session(kernel, session=312, reconnect_delays=(0.05, 0.1)) as (_, trader, cb):
-        # 未登录前：恢复门控生效，同步与异步下单均被拒绝
-        assert (
-            trader.order_stock(
-                DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-            )
-            == -1
+        make_mock_order(
+            sysid="660001",
+            remark=f"q{pre_existing_id}|pre_login",
+            strategy="pre_strat",
         )
+    )
+    with bridge_session(kernel, session=312, reconnect_delays=(0.05, 0.1)) as (_, trader, cb):
+        # 未登录前：恢复门控生效，同步与异步下单均被拒绝
+        assert _buy_limit(trader) == -1
         seq_blocked = trader.order_stock_async(
             DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
         )
         assert seq_blocked > 0
-        assert _wait_until(lambda: len(cb.order_async_resps) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb.order_async_resps) == 1, timeout=2.0)
         assert cb.order_async_resps[0].order_id == -1
         assert kernel.passorder_calls == []
 
         # 账号登录成功 -> 内核自动恢复映射并广播 ACCOUNT_STATUS_OK -> SSE 静默建立基线
         kernel.account.m_strStatus = "登录成功"
         kernel.emit_account_callback()
-        assert _wait_until(
+        assert wait_until(
             lambda: any(s.status == xtconstant.ACCOUNT_STATUS_OK for s in cb.account_statuses),
             timeout=2.0,
         )
-        assert _wait_until(
+        assert wait_until(
             lambda: "8880001" in trader.sse_consumer._initialized_accounts, timeout=2.0
         )
         # 静默基线不应把登录前的历史单当作新回调推给策略
@@ -853,9 +608,7 @@ def test_fault_drill_start_before_login_recovery_and_silent_baseline() -> None:
         # 历史单映射完整恢复，新单号严格大于历史单号
         hist = trader.query_stock_order(DEFAULT_ACCOUNT, pre_existing_id)
         assert hist is not None and hist.order_sysid == "660001"
-        new_oid = trader.order_stock(
-            DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-        )
+        new_oid = _buy_limit(trader)
         assert new_oid > pre_existing_id
 
         # 后续发生重启（gap=true）时，登录前未变化的历史单不会被误重放
@@ -872,7 +625,7 @@ def test_fault_drill_start_before_login_recovery_and_silent_baseline() -> None:
 
 def test_fault_drill_sse_glitch_replay_heartbeat_timeout_and_buffer_overflow() -> None:
     # 场景 A：主动断连 + Last-Event-ID 无丢单补发
-    with _bridge_session(
+    with bridge_session(
         MockQmtKernel(order_callback_delay_sec=0.02, sse_heartbeat_sec=0.1),
         session=313,
         sse_read_timeout=0.5,
@@ -882,7 +635,7 @@ def test_fault_drill_sse_glitch_replay_heartbeat_timeout_and_buffer_overflow() -
         kernel.account.m_dAvailable = 95_000.0
         kernel.account.m_dBalance = 95_000.0
         kernel.emit_account_callback()
-        assert _wait_until(lambda: len(cb.assets) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb.assets) == 1, timeout=2.0)
 
         # 断开 SSE 连接并在重连退避窗口内产生委托与成交事件
         cb.connected.clear()
@@ -891,7 +644,7 @@ def test_fault_drill_sse_glitch_replay_heartbeat_timeout_and_buffer_overflow() -
         assert cb.disconnected.wait(timeout=2.0)
 
         kernel.emit_order_and_deal(
-            *_make_filled_pair(
+            *make_filled_pair(
                 trade_id="TREPLAY01",
                 sysid="550001",
                 price=10.2,
@@ -907,7 +660,7 @@ def test_fault_drill_sse_glitch_replay_heartbeat_timeout_and_buffer_overflow() -
         assert cb.connected_count >= 2
 
     # 场景 B：心跳静默导致 SSE 读超时断线 + 缓冲溢出触发 gap=true 对账补发
-    with _bridge_session(
+    with bridge_session(
         MockQmtKernel(sse_heartbeat_sec=60.0, sse_buffer_size=3),
         session=314,
         sse_read_timeout=0.2,
@@ -917,7 +670,7 @@ def test_fault_drill_sse_glitch_replay_heartbeat_timeout_and_buffer_overflow() -
         kernel2.account.m_dAvailable = 91_000.0
         kernel2.account.m_dBalance = 91_000.0
         kernel2.emit_account_callback()
-        assert _wait_until(lambda: len(cb2.assets) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb2.assets) == 1, timeout=2.0)
 
         cb2.connected.clear()
         cb2.disconnected.clear()
@@ -925,7 +678,7 @@ def test_fault_drill_sse_glitch_replay_heartbeat_timeout_and_buffer_overflow() -
 
         # 断线期间注入 1 条新成交 + 5 条资金变化冲爆容量为 3 的 SSE 缓冲
         kernel2.emit_order_and_deal(
-            *_make_filled_pair(
+            *make_filled_pair(
                 instrument="601668",
                 trade_id="TOVERFLOW01",
                 sysid="550002",
@@ -955,7 +708,7 @@ def test_fault_drill_real_timeout_retry_and_restart_during_timeout(
 
     # 场景 A：真实服务端慢响应导致首次读超时 -> 同 boot_id 自动重试返回原 order_id，
     #        只调用一次 passorder，且丢弃旧连接避免后续查询串包
-    with _bridge_session(session=315) as (kernel, trader, cb):
+    with bridge_session(session=315) as (kernel, trader, cb):
         trader.client.order_timeout = 0.18
 
         # 仅首次 passorder 阻塞超过读超时，随后恢复正常速度
@@ -963,9 +716,7 @@ def test_fault_drill_real_timeout_retry_and_restart_during_timeout(
             k.passorder_sleep_sec = 0.26 if len(k.passorder_calls) == 1 else 0.0
 
         kernel.on_passorder_hook = _slow_once
-        oid = trader.order_stock(
-            DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-        )
+        oid = _buy_limit(trader)
         assert oid > 0
         assert len(kernel.passorder_calls) == 1
 
@@ -992,12 +743,7 @@ def test_fault_drill_real_timeout_retry_and_restart_during_timeout(
 
         monkeypatch.setattr(trader.client, "_request_once", _timeout_and_restart_kernel)
         calls_before = len(kernel.passorder_calls)
-        assert (
-            trader.order_stock(
-                DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-            )
-            == -1
-        )
+        assert _buy_limit(trader) == -1
         assert len(kernel.passorder_calls) == calls_before
 
         # 异步下单在超时期间遇到内核重启同样返回 order_id=-1 且禁止二次报单
@@ -1006,7 +752,7 @@ def test_fault_drill_real_timeout_retry_and_restart_during_timeout(
             DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
         )
         assert seq > 0
-        assert _wait_until(lambda: len(cb.order_async_resps) == 1, timeout=2.0)
+        assert wait_until(lambda: len(cb.order_async_resps) == 1, timeout=2.0)
         assert cb.order_async_resps[0].order_id == -1
         assert len(kernel.passorder_calls) == calls_before
 
@@ -1022,12 +768,7 @@ def test_fault_drill_real_timeout_retry_and_restart_during_timeout(
             return orig_request_once(*args, **kwargs)
 
         monkeypatch.setattr(trader.client, "_request_once", _timeout_with_boot_changed)
-        assert (
-            trader.order_stock(
-                DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-            )
-            == -1
-        )
+        assert _buy_limit(trader) == -1
         assert sent_count == 1
 
 
@@ -1036,15 +777,13 @@ def test_fault_drill_real_timeout_retry_and_restart_during_timeout(
 
 def test_fault_drill_cross_day_rollover() -> None:
     day1 = datetime.datetime(2026, 12, 21, 14, 59, 55)
-    with _bridge_session(
+    with bridge_session(
         MockQmtKernel(order_callback_delay_sec=0.02, initial_dt=day1),
         session=316,
         reconnect_delays=(0.05, 0.1),
     ) as (kernel, trader, cb):
         # Day 1 正常报单
-        oid_day1 = trader.order_stock(
-            DEFAULT_ACCOUNT, "601668.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 4.40
-        )
+        oid_day1 = _buy_limit(trader)
         assert oid_day1 > 0
         assert cb.wait_order(oid_day1)
         boot_day1 = trader.client.boot_id
@@ -1066,9 +805,7 @@ def test_fault_drill_cross_day_rollover() -> None:
         assert trader.query_stock_orders(DEFAULT_ACCOUNT) == []
 
         # Day 2 下单使用次日 09:25:00 号段，远小于 Day 1 14:59:55 号段且正常回调
-        oid_day2 = trader.order_stock(
-            DEFAULT_ACCOUNT, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
-        )
+        oid_day2 = _buy_limit(trader, "600000.SH", 100, 10.0)
         assert oid_day2 > 0
         assert oid_day2 < oid_day1
         assert cb.wait_order(oid_day2, status=xtconstant.ORDER_REPORTED)

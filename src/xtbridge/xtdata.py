@@ -38,6 +38,12 @@ _LOCAL_NO_CONNECT_FUNCS = frozenset(
 )
 
 
+def _load_remote_module() -> Any:
+    from . import _xtdata_remote
+
+    return _xtdata_remote
+
+
 class _NativeXtDataProxy(types.ModuleType):
     """Windows 本地原生 ``xtquant.xtdata`` 薄代理，统一接入 ``xtbridge.connect`` 配置。"""
 
@@ -73,10 +79,8 @@ class _NativeXtDataProxy(types.ModuleType):
             self._xtbridge_synced_key = cur_key
             return client
 
-    def _xtbridge_remote_module(self) -> types.ModuleType:
-        from . import _xtdata_remote
-
-        return _xtdata_remote
+    def _xtbridge_target(self) -> Any:
+        return _load_remote_module() if is_force_remote_data() else self._xtbridge_native
 
     def connect(
         self,
@@ -85,7 +89,7 @@ class _NativeXtDataProxy(types.ModuleType):
         remember_if_success: bool = True,
     ) -> Any:
         if is_force_remote_data():
-            return self._xtbridge_remote_module().connect(ip, port, remember_if_success)
+            return _load_remote_module().connect(ip, port, remember_if_success)
         del ip, port, remember_if_success
         return self._xtbridge_sync(force_reconnect=False, return_client=True)
 
@@ -96,20 +100,20 @@ class _NativeXtDataProxy(types.ModuleType):
         remember_if_success: bool = True,
     ) -> Any:
         if is_force_remote_data():
-            return self._xtbridge_remote_module().reconnect(ip, port, remember_if_success)
+            return _load_remote_module().reconnect(ip, port, remember_if_success)
         del ip, port, remember_if_success
         return self._xtbridge_sync(force_reconnect=True, return_client=True)
 
     def disconnect(self) -> Any:
         if is_force_remote_data():
-            return self._xtbridge_remote_module().disconnect()
+            return _load_remote_module().disconnect()
         with self._xtbridge_lock:
             self._xtbridge_synced_key = None
             return self._xtbridge_native.disconnect()
 
     def __getattr__(self, name: str) -> Any:
         if is_force_remote_data():
-            return getattr(self._xtbridge_remote_module(), name)
+            return getattr(_load_remote_module(), name)
         attr = getattr(self._xtbridge_native, name)
         if (
             not callable(attr)
@@ -134,35 +138,25 @@ class _NativeXtDataProxy(types.ModuleType):
         if name.startswith("_xtbridge_") or name in _MODULE_META_ATTRS:
             object.__setattr__(self, name, value)
             return
-        if is_force_remote_data():
-            setattr(self._xtbridge_remote_module(), name, value)
-            return
-        setattr(self._xtbridge_native, name, value)
+        setattr(self._xtbridge_target(), name, value)
 
     def __delattr__(self, name: str) -> None:
-        if is_force_remote_data():
-            delattr(self._xtbridge_remote_module(), name)
-            return
-        delattr(self._xtbridge_native, name)
+        delattr(self._xtbridge_target(), name)
 
     def __dir__(self) -> list[str]:
-        target = self._xtbridge_remote_module() if is_force_remote_data() else self._xtbridge_native
-        return sorted(set(dir(target)) | {"connect", "reconnect", "disconnect"})
+        return sorted(set(dir(self._xtbridge_target())) | {"connect", "reconnect", "disconnect"})
 
 
 if sys.platform == "win32":
     try:
         from xtquant import xtdata as _xtdata  # type: ignore[import-not-found]
     except ImportError as exc:
-        if is_force_remote_data():
-            from . import _xtdata_remote as _remote
-
-            sys.modules[__name__] = _remote
-        else:
+        if not is_force_remote_data():
             raise ImportError(
                 "Windows 环境下 xtbridge.xtdata 仅支持直通本地原生 xtquant.xtdata，"
                 "请安装 xtquant（或重新执行 pip install xtbridge）。"
             ) from exc
+        sys.modules[__name__] = _load_remote_module()
     else:
         sys.modules[__name__] = _NativeXtDataProxy(
             _xtdata,
@@ -172,6 +166,4 @@ if sys.platform == "win32":
             package=__package__,
         )
 else:
-    from . import _xtdata_remote as _remote
-
-    sys.modules[__name__] = _remote
+    sys.modules[__name__] = _load_remote_module()

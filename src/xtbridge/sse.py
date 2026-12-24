@@ -15,7 +15,7 @@ from typing import Any
 
 from . import __version__
 from . import xtconstant as _xtconst
-from .client import BridgeError, BridgeHttpClient, open_nodelay_connection
+from .client import BridgeError, BridgeHttpClient, normalize_account_ids, open_nodelay_connection
 from .xttype import (
     XtAccountStatus,
     XtAsset,
@@ -54,13 +54,33 @@ def _order_sig(item: dict[str, Any]) -> OrderStateSig:
     )
 
 
-def _normalize_accounts(account_ids: str | Iterable[str] | None) -> tuple[str, ...]:
-    if account_ids is None:
-        return ()
-    if isinstance(account_ids, str):
-        cleaned = account_ids.strip()
-        return (cleaned,) if cleaned else ()
-    return tuple(dict.fromkeys(s for item in account_ids if (s := str(item).strip())))
+def _is_account_ready(
+    payload: dict[str, Any],
+    account_id: str,
+    *,
+    missing_uses_global: bool = False,
+) -> bool:
+    ready_map = payload.get("accounts_ready")
+    fallback = bool(payload.get("ready", False))
+    if not isinstance(ready_map, dict):
+        return fallback
+    return bool(ready_map.get(account_id, fallback if missing_uses_global else False))
+
+
+def _partition_ready_accounts(
+    targets: tuple[str, ...],
+    payload: dict[str, Any],
+    *,
+    missing_uses_global: bool = False,
+) -> tuple[list[str], list[str]]:
+    ready: list[str] = []
+    unready: list[str] = []
+    for aid in targets:
+        if _is_account_ready(payload, aid, missing_uses_global=missing_uses_global):
+            ready.append(aid)
+        else:
+            unready.append(aid)
+    return ready, unready
 
 
 class SseEventConsumer:
@@ -100,7 +120,7 @@ class SseEventConsumer:
         self._known_orders: dict[tuple[str, int], OrderStateSig] = {}
         self._known_trades: set[tuple[str, str]] = set()
         self._connected = False
-        self._filter_account_ids: tuple[str, ...] = _normalize_accounts(account_ids)
+        self._filter_account_ids: tuple[str, ...] = normalize_account_ids(account_ids)
         self._account_ids: tuple[str, ...] = self._filter_account_ids
 
     @property
@@ -108,7 +128,7 @@ class SseEventConsumer:
         return self._filter_account_ids
 
     def start(self, account_ids: str | Iterable[str] | None = None) -> None:
-        if not self._filter_account_ids and (accts := _normalize_accounts(account_ids)):
+        if not self._filter_account_ids and (accts := normalize_account_ids(account_ids)):
             self._account_ids = accts
         if self._thread is not None and self._thread.is_alive():
             return
@@ -322,13 +342,10 @@ class SseEventConsumer:
             self.client.set_boot_id(boot_id)
         if not self._filter_account_ids:
             raw_sub = payload.get("subscribed_account_ids") or payload.get("account_ids")
-            if isinstance(raw_sub, list) and (accts := _normalize_accounts(raw_sub)):
+            if isinstance(raw_sub, list) and (accts := normalize_account_ids(raw_sub)):
                 self._account_ids = accts
         last_seq = int(payload.get("last_seq", 0))
         gap = bool(payload.get("gap", False))
-        raw_ready_map = payload.get("accounts_ready")
-        accounts_ready = raw_ready_map if isinstance(raw_ready_map, dict) else {}
-        ready = bool(payload.get("ready", False))
         trading_date = str(payload.get("trading_date", "")).strip()
         if trading_date:
             with self._state_lock:
@@ -339,8 +356,11 @@ class SseEventConsumer:
                 self._kernel_trading_date = trading_date
 
         targets = self._target_accounts()
+        ready_targets, unready_targets = _partition_ready_accounts(
+            targets, payload, missing_uses_global=True
+        )
         if gap:
-            if not self._reconcile_gap_on_hello(targets, accounts_ready, ready):
+            if not self._reconcile_gap_on_hello(targets, ready_targets, unready_targets):
                 if self._stop_event.is_set():
                     return False
                 raise BridgeError(
@@ -348,24 +368,7 @@ class SseEventConsumer:
                     "gap reconciliation incomplete, retrying sse connection",
                 )
         else:
-            with self._state_lock:
-                pending_gap = [
-                    aid
-                    for aid in targets
-                    if aid in self._pending_gap_accounts and accounts_ready.get(aid, ready)
-                ]
-                ready_uninit = [
-                    aid
-                    for aid in targets
-                    if aid not in self._initialized_accounts
-                    and aid not in self._pending_gap_accounts
-                    and accounts_ready.get(aid, ready)
-                ]
-            if pending_gap and self._reconcile(emit_missing=True, target_accounts=pending_gap):
-                with self._state_lock:
-                    self._pending_gap_accounts.difference_update(pending_gap)
-            if ready_uninit:
-                self._reconcile(emit_missing=False, target_accounts=ready_uninit)
+            self._reconcile_ready_on_hello(ready_targets)
 
         if boot_id and (gap or not self._last_event_id):
             with self._state_lock:
@@ -374,6 +377,50 @@ class SseEventConsumer:
         self._connected = True
         self._dispatch("connected", None, "")
         return True
+
+    def _handle_order_event(self, payload: dict[str, Any]) -> None:
+        sig = _order_sig(payload)
+        acct_id = str(payload.get("account_id", "")).strip()
+        self._reconcile_pending_gap_account(acct_id)
+        oid = int(payload.get("order_id", -1))
+        key = (acct_id, oid)
+        with self._state_lock:
+            self._maybe_reset_baseline_unlocked()
+            if oid > 0:
+                if self._known_orders.get(key) == sig:
+                    # 对账补发后到达的相同实时事件，跳过重复回调
+                    return
+                self._known_orders[key] = sig
+        client_req_id = str(payload.get("client_req_id", "")).strip()
+        self._dispatch("stock_order", XtOrder.from_dict(payload), client_req_id)
+
+    def _handle_trade_event(self, payload: dict[str, Any]) -> None:
+        acct_id = str(payload.get("account_id", "")).strip()
+        self._reconcile_pending_gap_account(acct_id)
+        tid = str(payload.get("traded_id", ""))
+        tkey = (acct_id, tid)
+        with self._state_lock:
+            self._maybe_reset_baseline_unlocked()
+            if tid:
+                if tkey in self._known_trades:
+                    return
+                self._known_trades.add(tkey)
+        client_req_id = str(payload.get("client_req_id", "")).strip()
+        self._dispatch("stock_trade", XtTrade.from_dict(payload), client_req_id)
+
+    def _handle_account_status_event(self, payload: dict[str, Any]) -> None:
+        status_obj = XtAccountStatus.from_dict(payload)
+        acct_id = status_obj.account_id
+        if status_obj.status == _xtconst.ACCOUNT_STATUS_OK and acct_id:
+            with self._state_lock:
+                needs_gap = acct_id in self._pending_gap_accounts
+                needs_init = acct_id not in self._initialized_accounts
+            if (needs_gap or needs_init) and self._reconcile(
+                emit_missing=needs_gap, target_accounts=(acct_id,)
+            ):
+                with self._state_lock:
+                    self._pending_gap_accounts.discard(acct_id)
+        self._dispatch("account_status", status_obj, "")
 
     def _handle_frame(self, event_name: str, raw_data: str, event_id: str | None) -> bool:
         try:
@@ -392,46 +439,11 @@ class SseEventConsumer:
                 self._last_event_id = event_id
 
         if event_name == "stock_order":
-            sig = _order_sig(payload)
-            acct_id = str(payload.get("account_id", "")).strip()
-            self._reconcile_pending_gap_account(acct_id)
-            oid = int(payload.get("order_id", -1))
-            key = (acct_id, oid)
-            with self._state_lock:
-                self._maybe_reset_baseline_unlocked()
-                if oid > 0 and self._known_orders.get(key) == sig:
-                    # 对账补发后到达的相同实时事件，跳过重复回调
-                    return False
-                if oid > 0:
-                    self._known_orders[key] = sig
-            client_req_id = str(payload.get("client_req_id", "")).strip()
-            self._dispatch("stock_order", XtOrder.from_dict(payload), client_req_id)
+            self._handle_order_event(payload)
         elif event_name == "stock_trade":
-            acct_id = str(payload.get("account_id", "")).strip()
-            self._reconcile_pending_gap_account(acct_id)
-            tid = str(payload.get("traded_id", ""))
-            tkey = (acct_id, tid)
-            with self._state_lock:
-                self._maybe_reset_baseline_unlocked()
-                if tid and tkey in self._known_trades:
-                    return False
-                if tid:
-                    self._known_trades.add(tkey)
-            client_req_id = str(payload.get("client_req_id", "")).strip()
-            self._dispatch("stock_trade", XtTrade.from_dict(payload), client_req_id)
+            self._handle_trade_event(payload)
         elif event_name == "account_status":
-            status_obj = XtAccountStatus.from_dict(payload)
-            acct_id = status_obj.account_id
-            if status_obj.status == _xtconst.ACCOUNT_STATUS_OK and acct_id:
-                with self._state_lock:
-                    needs_gap = acct_id in self._pending_gap_accounts
-                    needs_init = acct_id not in self._initialized_accounts
-                if (needs_gap or needs_init) and self._reconcile(
-                    emit_missing=needs_gap, target_accounts=(acct_id,)
-                ):
-                    with self._state_lock:
-                        self._pending_gap_accounts.discard(acct_id)
-            self._dispatch("account_status", status_obj, "")
+            self._handle_account_status_event(payload)
         elif (err_cls := _ERROR_EVENT_MODELS.get(event_name)) is not None:
             client_req_id = str(payload.get("client_req_id", "")).strip()
             self._dispatch(event_name, err_cls.from_dict(payload), client_req_id)
@@ -449,6 +461,22 @@ class SseEventConsumer:
             with self._state_lock:
                 self._pending_gap_accounts.discard(account_id)
 
+    def _reconcile_ready_on_hello(self, ready_targets: list[str]) -> None:
+        if not ready_targets:
+            return
+        with self._state_lock:
+            pending_gap = [aid for aid in ready_targets if aid in self._pending_gap_accounts]
+            ready_uninit = [
+                aid
+                for aid in ready_targets
+                if aid not in self._initialized_accounts and aid not in self._pending_gap_accounts
+            ]
+        if pending_gap and self._reconcile(emit_missing=True, target_accounts=pending_gap):
+            with self._state_lock:
+                self._pending_gap_accounts.difference_update(pending_gap)
+        if ready_uninit:
+            self._reconcile(emit_missing=False, target_accounts=ready_uninit)
+
     def _wait_any_ready_accounts(
         self,
         targets: tuple[str, ...],
@@ -462,15 +490,9 @@ class SseEventConsumer:
                 logger.warning("gap ready poll failed: %s", exc)
                 return None
             ping_data = ping.get("data") or {}
-            ready_map = ping_data.get("accounts_ready")
-            fallback_ready = bool(ping_data.get("ready", False))
-            if isinstance(ready_map, dict):
-                ready_accts = [aid for aid in targets if bool(ready_map.get(aid, False))]
-            else:
-                ready_accts = list(targets) if fallback_ready else []
+            ready_accts, unready_accts = _partition_ready_accounts(targets, ping_data)
             if ready_accts:
-                ready_set = set(ready_accts)
-                return ready_accts, [aid for aid in targets if aid not in ready_set]
+                return ready_accts, unready_accts
             if attempt + 1 < self.reconcile_max_attempts:
                 self._stop_event.wait(self.reconcile_retry_delay)
         return [], list(targets)
@@ -478,27 +500,22 @@ class SseEventConsumer:
     def _reconcile_gap_on_hello(
         self,
         targets: tuple[str, ...],
-        accounts_ready: dict[str, Any],
-        ready: bool,
+        ready_targets: list[str],
+        unready_targets: list[str],
     ) -> bool:
         if not targets:
             return False
-        ready_targets = [aid for aid in targets if bool(accounts_ready.get(aid, ready))]
-        unready_targets = [aid for aid in targets if not bool(accounts_ready.get(aid, ready))]
         if not ready_targets:
             polled = self._wait_any_ready_accounts(targets)
             if not polled or not polled[0]:
                 return False
             ready_targets, unready_targets = polled
 
-        if ready_targets:
-            if not self._reconcile(emit_missing=True, target_accounts=ready_targets):
-                return False
-            with self._state_lock:
-                self._pending_gap_accounts.difference_update(ready_targets)
-        if unready_targets:
-            with self._state_lock:
-                self._pending_gap_accounts.update(unready_targets)
+        if not self._reconcile(emit_missing=True, target_accounts=ready_targets):
+            return False
+        with self._state_lock:
+            self._pending_gap_accounts.difference_update(ready_targets)
+            self._pending_gap_accounts.update(unready_targets)
         return True
 
     def _fetch_reconcile_snapshot(
@@ -513,13 +530,7 @@ class SseEventConsumer:
             try:
                 ping = self.client.request_json("GET", "/v1/ping")
                 ping_data = ping.get("data") or {}
-                ready_map = ping_data.get("accounts_ready")
-                acct_ready = (
-                    bool(ready_map.get(account_id, False))
-                    if isinstance(ready_map, dict)
-                    else bool(ping_data.get("ready", False))
-                )
-                if require_ready and not acct_ready:
+                if require_ready and not _is_account_ready(ping_data, account_id):
                     self._stop_event.wait(self.reconcile_retry_delay)
                     continue
                 orders_resp = self.client.request_json(
@@ -539,6 +550,55 @@ class SseEventConsumer:
                 return None
         return None
 
+    def _reconcile_account(self, account_id: str, *, emit_missing: bool) -> bool:
+        snapshot = self._fetch_reconcile_snapshot(account_id, require_ready=emit_missing)
+        if snapshot is None:
+            return False
+        orders_data, trades_data = snapshot
+
+        orders_sorted = sorted(
+            orders_data,
+            key=lambda item: (int(item.get("order_time", 0)), int(item.get("order_id", -1))),
+        )
+        trades_sorted = sorted(
+            trades_data,
+            key=lambda item: (int(item.get("traded_time", 0)), str(item.get("traded_id", ""))),
+        )
+
+        orders_to_emit: list[XtOrder] = []
+        trades_to_emit: list[XtTrade] = []
+
+        with self._state_lock:
+            self._maybe_reset_baseline_unlocked()
+            for item in orders_sorted:
+                oid = int(item.get("order_id", -1))
+                if oid <= 0:
+                    continue
+                acct = str(item.get("account_id", "")).strip() or account_id
+                sig = _order_sig(item)
+                key = (acct, oid)
+                if emit_missing and self._known_orders.get(key) != sig:
+                    orders_to_emit.append(XtOrder.from_dict(item))
+                self._known_orders[key] = sig
+
+            for item in trades_sorted:
+                tid = str(item.get("traded_id", ""))
+                if not tid:
+                    continue
+                acct = str(item.get("account_id", "")).strip() or account_id
+                tkey = (acct, tid)
+                if emit_missing and tkey not in self._known_trades:
+                    trades_to_emit.append(XtTrade.from_dict(item))
+                self._known_trades.add(tkey)
+
+            self._initialized_accounts.add(account_id)
+
+        for order in orders_to_emit:
+            self._dispatch("stock_order", order, "")
+        for trade in trades_to_emit:
+            self._dispatch("stock_trade", trade, "")
+        return True
+
     def _reconcile(
         self,
         *,
@@ -546,7 +606,7 @@ class SseEventConsumer:
         target_accounts: Iterable[str] | None = None,
     ) -> bool:
         accounts = (
-            _normalize_accounts(target_accounts)
+            normalize_account_ids(target_accounts)
             if target_accounts is not None
             else self._target_accounts()
         )
@@ -555,56 +615,6 @@ class SseEventConsumer:
 
         all_ok = True
         for account_id in accounts:
-            snapshot = self._fetch_reconcile_snapshot(account_id, require_ready=emit_missing)
-            if snapshot is None:
+            if not self._reconcile_account(account_id, emit_missing=emit_missing):
                 all_ok = False
-                continue
-            orders_data, trades_data = snapshot
-
-            orders_to_emit: list[XtOrder] = []
-            trades_to_emit: list[XtTrade] = []
-
-            with self._state_lock:
-                self._maybe_reset_baseline_unlocked()
-                orders_sorted = sorted(
-                    orders_data,
-                    key=lambda item: (
-                        int(item.get("order_time", 0)),
-                        int(item.get("order_id", -1)),
-                    ),
-                )
-                for item in orders_sorted:
-                    oid = int(item.get("order_id", -1))
-                    if oid <= 0:
-                        continue
-                    acct = str(item.get("account_id", "")).strip() or account_id
-                    sig = _order_sig(item)
-                    key = (acct, oid)
-                    if emit_missing and self._known_orders.get(key) != sig:
-                        orders_to_emit.append(XtOrder.from_dict(item))
-                    self._known_orders[key] = sig
-
-                trades_sorted = sorted(
-                    trades_data,
-                    key=lambda item: (
-                        int(item.get("traded_time", 0)),
-                        str(item.get("traded_id", "")),
-                    ),
-                )
-                for item in trades_sorted:
-                    tid = str(item.get("traded_id", ""))
-                    if not tid:
-                        continue
-                    acct = str(item.get("account_id", "")).strip() or account_id
-                    tkey = (acct, tid)
-                    if emit_missing and tkey not in self._known_trades:
-                        trades_to_emit.append(XtTrade.from_dict(item))
-                    self._known_trades.add(tkey)
-
-                self._initialized_accounts.add(account_id)
-
-            for order in orders_to_emit:
-                self._dispatch("stock_order", order, "")
-            for trade in trades_to_emit:
-                self._dispatch("stock_trade", trade, "")
         return all_ok

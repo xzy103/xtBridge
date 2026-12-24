@@ -28,6 +28,30 @@ DEFAULT_DRY_RUN_CASH = 1_000_000.0
 DEFAULT_DRY_RUN_PRICE = 10.0
 DEFAULT_COMMISSION_RATE = 0.0003
 
+_OP_BUY = 23
+_OFFSET_OPEN = 48
+_OFFSET_CLOSE = 49
+_DIRECTION_LONG = 48
+_ORDER_REPORTED = 50
+_ORDER_PART_CANCEL = 53
+_ORDER_CANCELED = 54
+_ORDER_PART_SUCC = 55
+_ORDER_SUCCEEDED = 56
+_ORDER_JUNK = 57
+_TERMINAL_ORDER_STATUSES = frozenset(
+    {_ORDER_PART_CANCEL, _ORDER_CANCELED, _ORDER_SUCCEEDED, _ORDER_JUNK}
+)
+
+
+def _recent_days(count: int, *, default: int = 5) -> list[datetime.date]:
+    n = count if count > 0 else default
+    today = datetime.date.today()
+    return [today - datetime.timedelta(days=n - 1 - i) for i in range(n)]
+
+
+def _date_to_ms(day: datetime.date) -> int:
+    return int(datetime.datetime.combine(day, datetime.time()).timestamp() * 1000)
+
 
 def _split_code(stock_code: str) -> tuple[str, str]:
     if "." in stock_code:
@@ -121,14 +145,12 @@ class DryRunXtDataBackend:
         import pandas as pd
 
         fields = list(field_list)
-        n = count if count > 0 else 5
-        today = datetime.date.today()
         out: dict[str, Any] = {}
-        for code in stock_list:
-            code_s = str(code)
-            base_price = self.get_price(code_s)
-            if period == "tick":
-                now_ms = int(time.time() * 1000)
+        if period == "tick":
+            now_ms = int(time.time() * 1000)
+            for code in stock_list:
+                code_s = str(code)
+                base_price = self.get_price(code_s)
                 df = pd.DataFrame(
                     {
                         "time": np.array([now_ms - 3000, now_ms], dtype=np.int64),
@@ -136,32 +158,29 @@ class DryRunXtDataBackend:
                         "volume": np.array([100, 200], dtype=np.int64),
                     }
                 )
-            else:
-                days = [today - datetime.timedelta(days=n - 1 - i) for i in range(n)]
-                dates = [d.strftime("%Y%m%d") for d in days]
-                ts = np.array(
-                    [
-                        int(datetime.datetime(d.year, d.month, d.day).timestamp() * 1000)
-                        for d in days
-                    ],
-                    dtype=np.int64,
-                )
-                closes = np.full(n, base_price, dtype=np.float64)
-                df = pd.DataFrame(
-                    {
-                        "time": ts,
-                        "open": closes,
-                        "high": np.round(closes * 1.01, 4),
-                        "low": np.round(closes * 0.99, 4),
-                        "close": closes,
-                        "volume": np.full(n, 1000, dtype=np.int64),
-                        "amount": np.round(closes * 1000, 2),
-                    },
-                    index=dates,
-                )
-            if fields:
-                df = df[[c for c in fields if c in df.columns]]
-            out[code_s] = df
+                out[code_s] = df[[c for c in fields if c in df.columns]] if fields else df
+            return out
+
+        days = _recent_days(count)
+        n = len(days)
+        dates = [d.strftime("%Y%m%d") for d in days]
+        ts = np.array([_date_to_ms(d) for d in days], dtype=np.int64)
+        for code in stock_list:
+            code_s = str(code)
+            closes = np.full(n, self.get_price(code_s), dtype=np.float64)
+            df = pd.DataFrame(
+                {
+                    "time": ts.copy(),
+                    "open": closes,
+                    "high": np.round(closes * 1.01, 4),
+                    "low": np.round(closes * 0.99, 4),
+                    "close": closes,
+                    "volume": np.full(n, 1000, dtype=np.int64),
+                    "amount": np.round(closes * 1000, 2),
+                },
+                index=dates,
+            )
+            out[code_s] = df[[c for c in fields if c in df.columns]] if fields else df
         return out
 
     def get_local_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -190,18 +209,16 @@ class DryRunXtDataBackend:
             return {
                 code: np.array([(now_ms, self.get_price(code), 100)], dtype=dt) for code in stocks
             }
-        n = count if count > 0 else 5
-        today = datetime.date.today()
-        cols = [(today - datetime.timedelta(days=n - 1 - i)).strftime("%Y%m%d") for i in range(n)]
+        days = _recent_days(count)
+        n = len(days)
+        cols = [d.strftime("%Y%m%d") for d in days]
+        prices = [self.get_price(code) for code in stocks]
         res: dict[str, Any] = {}
         for f in fields:
             if f == "volume":
                 data = np.full((len(stocks), n), 1000, dtype=np.int64)
-            elif stocks:
-                data = np.array(
-                    [[self.get_price(code)] * n for code in stocks],
-                    dtype=np.float64,
-                )
+            elif prices:
+                data = np.array([[p] * n for p in prices], dtype=np.float64)
             else:
                 data = np.empty((0, n), dtype=np.float64)
             res[f] = pd.DataFrame(data, index=stocks, columns=cols)
@@ -249,33 +266,20 @@ class DryRunXtDataBackend:
         self, market: str, start_time: str = "", end_time: str = "", count: int = -1
     ) -> list[int]:
         del market, start_time, end_time
-        today = datetime.date.today()
-        n = count if count > 0 else 5
-        dates = [
-            int(
-                datetime.datetime.combine(
-                    today - datetime.timedelta(days=n - 1 - i), datetime.time()
-                ).timestamp()
-                * 1000
-            )
-            for i in range(n)
-        ]
-        return dates
+        return [_date_to_ms(d) for d in _recent_days(count)]
 
     def get_trading_calendar(
         self, market: str, start_time: str = "", end_time: str = ""
     ) -> list[str]:
         del market, start_time, end_time
-        today = datetime.date.today()
-        return [(today - datetime.timedelta(days=4 - i)).strftime("%Y%m%d") for i in range(5)]
+        return [d.strftime("%Y%m%d") for d in _recent_days(5)]
 
     def get_holidays(self) -> list[str]:
         return []
 
     def get_market_last_trade_date(self, market: str) -> int:
         del market
-        today = datetime.date.today()
-        return int(datetime.datetime.combine(today, datetime.time()).timestamp() * 1000)
+        return _date_to_ms(datetime.date.today())
 
     def get_divid_factors(self, stock_code: str, start_time: str = "", end_time: str = "") -> Any:
         del stock_code, start_time, end_time
@@ -489,7 +493,7 @@ class _SimOrder:
     m_nVolumeTotalOriginal: int
     m_nVolumeTraded: int = 0
     m_dTradedPrice: float = 0.0
-    m_nOrderStatus: int = 50
+    m_nOrderStatus: int = _ORDER_REPORTED
     m_strInsertDate: str = ""
     m_strInsertTime: str = ""
     m_strCancelInfo: str = ""
@@ -501,6 +505,10 @@ class _SimOrder:
     _frozen_cash_remaining: float = 0.0
     _exec_price: float = 0.0
 
+    @property
+    def stock_code(self) -> str:
+        return f"{self.m_strInstrumentID}.{self.m_strExchangeID}"
+
 
 @dataclass
 class _SimPosition:
@@ -510,12 +518,12 @@ class _SimPosition:
     m_nVolume: int
     m_nCanUseVolume: int
     m_dOpenPrice: float
-    m_dMarketValue: float
+    m_dMarketValue: float = 0.0
     m_nFrozenVolume: int = 0
     m_nOnRoadVolume: int = 0
     m_nYesterdayVolume: int = 0
     m_dAvgOpenPrice: float = 0.0
-    m_nDirection: int = 48
+    m_nDirection: int = _DIRECTION_LONG
     m_dLastPrice: float = 0.0
     m_dProfitRate: float = 0.0
     m_strStockHolder: str = "A000000001"
@@ -684,49 +692,40 @@ class DryRunEnv:
             self._orders[aid] = []
             self._deals[aid] = []
 
-            pos_items: Sequence[Mapping[str, Any]] = ()
             if isinstance(positions, Mapping):
-                pos_items = positions.get(aid, ())
+                pos_items: Sequence[Mapping[str, Any]] = positions.get(aid, ())
             elif positions is not None and idx == 0:
                 pos_items = positions
+            else:
+                pos_items = ()
 
             for item in pos_items:
-                code = str(item.get("stock_code", "")).strip().upper()
-                if not code:
-                    continue
-                inst, exch = _split_code(code)
-                vol = int(item.get("volume", 0))
-                can_use = int(item.get("can_use_volume", vol))
-                has_explicit_price = self.xtdata_backend.has_price(code)
-                avg_price = float(item.get("avg_price", self.xtdata_backend.get_price(code)))
-                if "last_price" in item:
-                    last_price = float(item["last_price"])
-                    self.xtdata_backend.set_price(code, last_price)
-                elif has_explicit_price:
-                    last_price = self.xtdata_backend.get_price(code)
-                else:
-                    last_price = avg_price
-                    self.xtdata_backend.set_price(code, last_price)
-                mkt_val = round(vol * last_price, 2)
-                profit = round((last_price - avg_price) * vol, 2)
-                rate = ((last_price - avg_price) / avg_price) if avg_price > 0 else 0.0
-                self._positions[aid][code] = _SimPosition(
-                    m_strAccountID=aid,
-                    m_strInstrumentID=inst,
-                    m_strExchangeID=exch,
-                    m_nVolume=vol,
-                    m_nCanUseVolume=can_use,
-                    m_dOpenPrice=avg_price,
-                    m_dAvgOpenPrice=avg_price,
-                    m_dMarketValue=mkt_val,
-                    m_nYesterdayVolume=can_use,
-                    m_dLastPrice=last_price,
-                    m_dProfitRate=round(rate, 6),
-                    m_strInstrumentName=f"仿真_{code}",
-                    m_dFloatProfit=profit,
-                    m_dPositionProfit=profit,
-                )
+                self._add_initial_position(aid, item)
             self._recalc_account(aid)
+
+    def _add_initial_position(self, account_id: str, item: Mapping[str, Any]) -> None:
+        code = str(item.get("stock_code", "")).strip().upper()
+        if not code:
+            return
+        inst, exch = _split_code(code)
+        vol = int(item.get("volume", 0))
+        can_use = int(item.get("can_use_volume", vol))
+        avg_price = float(item.get("avg_price", self.xtdata_backend.get_price(code)))
+        if "last_price" in item:
+            self.xtdata_backend.set_price(code, float(item["last_price"]))
+        elif not self.xtdata_backend.has_price(code):
+            self.xtdata_backend.set_price(code, avg_price)
+        self._positions[account_id][code] = _SimPosition(
+            m_strAccountID=account_id,
+            m_strInstrumentID=inst,
+            m_strExchangeID=exch,
+            m_nVolume=vol,
+            m_nCanUseVolume=can_use,
+            m_dOpenPrice=avg_price,
+            m_dAvgOpenPrice=avg_price,
+            m_nYesterdayVolume=can_use,
+            m_strInstrumentName=f"仿真_{code}",
+        )
 
     def _recalc_account(self, account_id: str) -> None:
         acct = self._accounts[account_id]
@@ -787,8 +786,59 @@ class DryRunEnv:
             raise err_box[0]
         return box[0] if box else None
 
+    def _find_order(self, account_id: str, order_sysid: str) -> _SimOrder | None:
+        return next(
+            (o for o in self._orders.get(account_id, ()) if o.m_strOrderSysID == order_sysid),
+            None,
+        )
+
+    def _new_order(
+        self,
+        *,
+        account_id: str,
+        stock_code: str,
+        order_sysid: str,
+        op_type: int,
+        broker_pt: int,
+        limit_price: float,
+        volume: int,
+        status: int,
+        strategy_name: str,
+        user_order_id: str,
+        error_msg: str = "",
+        frozen_cash: float = 0.0,
+        exec_price: float = 0.0,
+    ) -> _SimOrder:
+        inst, exch = _split_code(stock_code)
+        now_dt = self._now_dt()
+        is_buy = op_type == _OP_BUY
+        return _SimOrder(
+            m_strAccountID=account_id,
+            m_strInstrumentID=inst,
+            m_strExchangeID=exch,
+            m_strOrderSysID=order_sysid,
+            m_nOpType=op_type,
+            m_nOffsetFlag=_OFFSET_OPEN if is_buy else _OFFSET_CLOSE,
+            m_nDirection=_DIRECTION_LONG,
+            m_nOrderPriceType=broker_pt,
+            m_dLimitPrice=limit_price,
+            m_nVolumeTotalOriginal=volume,
+            m_nOrderStatus=status,
+            m_strInsertDate=now_dt.strftime("%Y%m%d"),
+            m_strInsertTime=now_dt.strftime("%H%M%S"),
+            m_strCancelInfo=error_msg,
+            m_strErrorMsg=error_msg,
+            m_strOptName="限价买入" if is_buy else "限价卖出",
+            m_strRemark=user_order_id,
+            m_strInstrumentName=f"仿真_{stock_code}",
+            m_xtTag=_SimOrderTag(m_strStrategyName=strategy_name, m_strRemark=user_order_id),
+            _frozen_cash_remaining=frozen_cash,
+            _exec_price=exec_price,
+        )
+
     def _emit_reject(
         self,
+        *,
         account_id: str,
         stock_code: str,
         op_type: int,
@@ -800,8 +850,6 @@ class DryRunEnv:
         msg: str,
         ctx: Any,
     ) -> None:
-        inst, exch = _split_code(stock_code)
-        now_dt = self._now_dt()
         pass_args = _SimPassorderArguments(
             accountID=account_id,
             orderCode=stock_code,
@@ -811,34 +859,102 @@ class DryRunEnv:
             modelVolume=float(volume),
             strategyName=user_order_id,
         )
-        junk = _SimOrder(
-            m_strAccountID=account_id,
-            m_strInstrumentID=inst,
-            m_strExchangeID=exch,
-            m_strOrderSysID=f"xt{self._next_sysid()}",
-            m_nOpType=op_type,
-            m_nOffsetFlag=48 if op_type == 23 else 49,
-            m_nDirection=48,
-            m_nOrderPriceType=broker_pt,
-            m_dLimitPrice=price,
-            m_nVolumeTotalOriginal=volume,
-            m_nOrderStatus=57,
-            m_strInsertDate=now_dt.strftime("%Y%m%d"),
-            m_strInsertTime=now_dt.strftime("%H%M%S"),
-            m_strCancelInfo=msg,
-            m_strErrorMsg=msg,
-            m_strOptName="限价买入" if op_type == 23 else "限价卖出",
-            m_strRemark=user_order_id,
-            m_strInstrumentName=f"仿真_{stock_code}",
-            m_xtTag=_SimOrderTag(m_strStrategyName=strategy_name, m_strRemark=user_order_id),
+        junk = self._new_order(
+            account_id=account_id,
+            stock_code=stock_code,
+            order_sysid=f"xt{self._next_sysid()}",
+            op_type=op_type,
+            broker_pt=broker_pt,
+            limit_price=price,
+            volume=volume,
+            status=_ORDER_JUNK,
+            strategy_name=strategy_name,
+            user_order_id=user_order_id,
+            error_msg=msg,
         )
 
         def _fire() -> None:
             self._globals["orderError_callback"](ctx, pass_args, msg)
-            self._orders[account_id].append(junk)
+            if (acct_orders := self._orders.get(account_id)) is not None:
+                acct_orders.append(junk)
             self._globals["order_callback"](ctx, junk)
 
         self._schedule_on_poll(self.order_delay_sec, _fire)
+
+    def _settle_buy_fill(
+        self,
+        order: _SimOrder,
+        acct: _SimAccount,
+        code: str,
+        qty: int,
+        remaining: int,
+        price: float,
+        amount: float,
+        commission: float,
+        is_complete: bool,
+    ) -> None:
+        actual_cost = amount + commission
+        if is_complete:
+            released = order._frozen_cash_remaining
+            order._frozen_cash_remaining = 0.0
+        else:
+            released = round(order._frozen_cash_remaining * (qty / remaining), 2)
+            order._frozen_cash_remaining = max(
+                0.0, round(order._frozen_cash_remaining - released, 2)
+            )
+        acct.m_dFrozenCash = max(0.0, round(acct.m_dFrozenCash - released, 2))
+        acct.m_dAvailable = round(acct.m_dAvailable + released - actual_cost, 2)
+
+        account_id = order.m_strAccountID
+        pos_map = self._positions[account_id]
+        pos = pos_map.get(code)
+        if pos is None:
+            pos_map[code] = _SimPosition(
+                m_strAccountID=account_id,
+                m_strInstrumentID=order.m_strInstrumentID,
+                m_strExchangeID=order.m_strExchangeID,
+                m_nVolume=qty,
+                m_nCanUseVolume=0 if self.t_plus_one else qty,
+                m_dOpenPrice=price,
+                m_dAvgOpenPrice=price,
+                m_dMarketValue=amount,
+                m_nYesterdayVolume=0,
+                m_dLastPrice=price,
+                m_strInstrumentName=f"仿真_{code}",
+            )
+            return
+        total_vol = pos.m_nVolume + qty
+        new_avg = round((pos.m_dOpenPrice * pos.m_nVolume + price * qty) / total_vol, 4)
+        pos.m_nVolume = total_vol
+        if not self.t_plus_one:
+            pos.m_nCanUseVolume += qty
+        pos.m_dOpenPrice = new_avg
+        pos.m_dAvgOpenPrice = new_avg
+
+    def _settle_sell_fill(
+        self,
+        acct: _SimAccount,
+        account_id: str,
+        code: str,
+        qty: int,
+        amount: float,
+        commission: float,
+    ) -> _SimPosition | None:
+        closed_pos: _SimPosition | None = None
+        pos_map = self._positions[account_id]
+        pos = pos_map.get(code)
+        if pos is not None:
+            pos.m_nFrozenVolume = max(0, pos.m_nFrozenVolume - qty)
+            pos.m_nVolume = max(0, pos.m_nVolume - qty)
+            if pos.m_nVolume == 0:
+                pos.m_nCanUseVolume = 0
+                pos.m_dMarketValue = 0.0
+                pos.m_dFloatProfit = 0.0
+                pos.m_dPositionProfit = 0.0
+                pos.m_dProfitRate = 0.0
+                closed_pos = pos_map.pop(code, None)
+        acct.m_dAvailable = round(acct.m_dAvailable + amount - commission, 2)
+        return closed_pos
 
     def _apply_fill_on_poll(
         self,
@@ -847,7 +963,7 @@ class DryRunEnv:
         fill_price: float,
         ctx: Any,
     ) -> bool:
-        if order.m_nOrderStatus in (53, 54, 56, 57):
+        if order.m_nOrderStatus in _TERMINAL_ORDER_STATUSES:
             return False
         remaining = order.m_nVolumeTotalOriginal - order.m_nVolumeTraded
         if remaining <= 0:
@@ -855,7 +971,7 @@ class DryRunEnv:
         qty = min(remaining, max(1, int(fill_volume)))
         price = float(fill_price) if fill_price > 0 else order._exec_price
         account_id = order.m_strAccountID
-        code = f"{order.m_strInstrumentID}.{order.m_strExchangeID}"
+        code = order.stock_code
         acct = self._accounts[account_id]
         amount = round(price * qty, 2)
         commission = round(amount * self.commission_rate, 2)
@@ -867,64 +983,15 @@ class DryRunEnv:
         )
         order.m_nVolumeTraded = new_traded
         is_complete = new_traded >= order.m_nVolumeTotalOriginal
-        order.m_nOrderStatus = 56 if is_complete else 55
+        order.m_nOrderStatus = _ORDER_SUCCEEDED if is_complete else _ORDER_PART_SUCC
 
         closed_pos: _SimPosition | None = None
-        if order.m_nOpType == 23:
-            # 买入：释放对应冻结资金并按实际成交扣款，增加持仓
-            actual_cost = amount + commission
-            if is_complete:
-                released = order._frozen_cash_remaining
-                order._frozen_cash_remaining = 0.0
-            else:
-                ratio = qty / remaining
-                released = round(order._frozen_cash_remaining * ratio, 2)
-                order._frozen_cash_remaining = max(
-                    0.0, round(order._frozen_cash_remaining - released, 2)
-                )
-            acct.m_dFrozenCash = max(0.0, round(acct.m_dFrozenCash - released, 2))
-            acct.m_dAvailable = round(acct.m_dAvailable + released - actual_cost, 2)
-
-            pos_map = self._positions[account_id]
-            pos = pos_map.get(code)
-            if pos is None:
-                pos = _SimPosition(
-                    m_strAccountID=account_id,
-                    m_strInstrumentID=order.m_strInstrumentID,
-                    m_strExchangeID=order.m_strExchangeID,
-                    m_nVolume=qty,
-                    m_nCanUseVolume=0 if self.t_plus_one else qty,
-                    m_dOpenPrice=price,
-                    m_dAvgOpenPrice=price,
-                    m_dMarketValue=amount,
-                    m_nYesterdayVolume=0,
-                    m_dLastPrice=price,
-                    m_strInstrumentName=f"仿真_{code}",
-                )
-                pos_map[code] = pos
-            else:
-                total_vol = pos.m_nVolume + qty
-                new_avg = round((pos.m_dOpenPrice * pos.m_nVolume + price * qty) / total_vol, 4)
-                pos.m_nVolume = total_vol
-                if not self.t_plus_one:
-                    pos.m_nCanUseVolume += qty
-                pos.m_dOpenPrice = new_avg
-                pos.m_dAvgOpenPrice = new_avg
+        if order.m_nOpType == _OP_BUY:
+            self._settle_buy_fill(
+                order, acct, code, qty, remaining, price, amount, commission, is_complete
+            )
         else:
-            # 卖出：扣减冻结持仓，回笼资金
-            pos_map = self._positions[account_id]
-            pos = pos_map.get(code)
-            if pos is not None:
-                pos.m_nFrozenVolume = max(0, pos.m_nFrozenVolume - qty)
-                pos.m_nVolume = max(0, pos.m_nVolume - qty)
-                if pos.m_nVolume == 0:
-                    pos.m_nCanUseVolume = 0
-                    pos.m_dMarketValue = 0.0
-                    pos.m_dFloatProfit = 0.0
-                    pos.m_dPositionProfit = 0.0
-                    pos.m_dProfitRate = 0.0
-                    closed_pos = pos_map.pop(code, None)
-            acct.m_dAvailable = round(acct.m_dAvailable + amount - commission, 2)
+            closed_pos = self._settle_sell_fill(acct, account_id, code, qty, amount, commission)
 
         self._recalc_account(account_id)
         now_dt = self._now_dt()
@@ -934,7 +1001,7 @@ class DryRunEnv:
             m_strExchangeID=order.m_strExchangeID,
             m_nOpType=order.m_nOpType,
             m_nOffsetFlag=order.m_nOffsetFlag,
-            m_nDirection=48,
+            m_nDirection=_DIRECTION_LONG,
             m_strTradeID=self._next_trade_id(),
             m_strTradeDate=now_dt.strftime("%Y%m%d"),
             m_strTradeTime=now_dt.strftime("%H%M%S"),
@@ -976,57 +1043,36 @@ class DryRunEnv:
         broker_pt = _mini_to_broker_price_type(pr_type)
         exec_price = float(price) if price > 0 else self.xtdata_backend.get_price(code)
 
+        def _reject(msg: str) -> int:
+            self._emit_reject(
+                account_id=account_id,
+                stock_code=code,
+                op_type=op_type,
+                broker_pt=broker_pt,
+                price=exec_price,
+                volume=volume,
+                strategy_name=strategy_name,
+                user_order_id=user_order_id,
+                msg=msg,
+                ctx=ctx,
+            )
+            return 0
+
         reject_reason = self._reject_once_msg or self._reject_msg
         if self._reject_once_msg is not None:
             self._reject_once_msg = None
         if reject_reason is not None:
-            self._emit_reject(
-                account_id,
-                code,
-                op_type,
-                broker_pt,
-                exec_price,
-                volume,
-                strategy_name,
-                user_order_id,
-                reject_reason,
-                ctx,
-            )
-            return 0
+            return _reject(reject_reason)
 
         acct = self._accounts.get(account_id)
         if acct is None:
-            self._emit_reject(
-                account_id,
-                code,
-                op_type,
-                broker_pt,
-                exec_price,
-                volume,
-                strategy_name,
-                user_order_id,
-                f"未知账号: {account_id}",
-                ctx,
-            )
-            return 0
+            return _reject(f"未知账号: {account_id}")
 
         frozen_cash = 0.0
-        if op_type == 23:
+        if op_type == _OP_BUY:
             need = round(exec_price * volume * (1.0 + self.commission_rate), 2)
             if acct.m_dAvailable + 1e-6 < need:
-                self._emit_reject(
-                    account_id,
-                    code,
-                    op_type,
-                    broker_pt,
-                    exec_price,
-                    volume,
-                    strategy_name,
-                    user_order_id,
-                    f"可用资金不足: 需要 {need:.2f}, 可用 {acct.m_dAvailable:.2f}",
-                    ctx,
-                )
-                return 0
+                return _reject(f"可用资金不足: 需要 {need:.2f}, 可用 {acct.m_dAvailable:.2f}")
             acct.m_dAvailable = round(acct.m_dAvailable - need, 2)
             acct.m_dFrozenCash = round(acct.m_dFrozenCash + need, 2)
             frozen_cash = need
@@ -1035,45 +1081,23 @@ class DryRunEnv:
             pos = self._positions[account_id].get(code)
             if pos is None or pos.m_nCanUseVolume < volume:
                 avail_vol = pos.m_nCanUseVolume if pos is not None else 0
-                self._emit_reject(
-                    account_id,
-                    code,
-                    op_type,
-                    broker_pt,
-                    exec_price,
-                    volume,
-                    strategy_name,
-                    user_order_id,
-                    f"可用持仓不足: 卖出 {volume}, 可用 {avail_vol}",
-                    ctx,
-                )
-                return 0
+                return _reject(f"可用持仓不足: 卖出 {volume}, 可用 {avail_vol}")
             pos.m_nCanUseVolume -= volume
             pos.m_nFrozenVolume += volume
 
-        inst, exch = _split_code(code)
-        now_dt = self._now_dt()
-        sysid = self._next_sysid()
-        order = _SimOrder(
-            m_strAccountID=account_id,
-            m_strInstrumentID=inst,
-            m_strExchangeID=exch,
-            m_strOrderSysID=sysid,
-            m_nOpType=op_type,
-            m_nOffsetFlag=48 if op_type == 23 else 49,
-            m_nDirection=48,
-            m_nOrderPriceType=broker_pt,
-            m_dLimitPrice=float(price) if price > 0 else exec_price,
-            m_nVolumeTotalOriginal=volume,
-            m_nOrderStatus=50,
-            m_strInsertDate=now_dt.strftime("%Y%m%d"),
-            m_strInsertTime=now_dt.strftime("%H%M%S"),
-            m_strOptName="限价买入" if op_type == 23 else "限价卖出",
-            m_strRemark=user_order_id,
-            m_strInstrumentName=f"仿真_{code}",
-            m_xtTag=_SimOrderTag(m_strStrategyName=strategy_name, m_strRemark=user_order_id),
-            _frozen_cash_remaining=frozen_cash,
-            _exec_price=exec_price,
+        order = self._new_order(
+            account_id=account_id,
+            stock_code=code,
+            order_sysid=self._next_sysid(),
+            op_type=op_type,
+            broker_pt=broker_pt,
+            limit_price=exec_price,
+            volume=volume,
+            status=_ORDER_REPORTED,
+            strategy_name=strategy_name,
+            user_order_id=user_order_id,
+            frozen_cash=frozen_cash,
+            exec_price=exec_price,
         )
 
         def _emit_report() -> None:
@@ -1088,30 +1112,29 @@ class DryRunEnv:
 
     def _handle_cancel(self, order_sysid: str, account_id: str, account_type: str, ctx: Any) -> Any:
         del account_type
-        orders = self._orders.get(account_id, ())
-        target = next((o for o in orders if o.m_strOrderSysID == order_sysid), None)
-        if target is None or target.m_nOrderStatus in (53, 54, 56, 57):
+        target = self._find_order(account_id, order_sysid)
+        if target is None or target.m_nOrderStatus in _TERMINAL_ORDER_STATUSES:
             return False
 
         def _emit_cancel() -> None:
-            if target.m_nOrderStatus in (53, 54, 56, 57):
+            if target.m_nOrderStatus in _TERMINAL_ORDER_STATUSES:
                 return
             rem_vol = target.m_nVolumeTotalOriginal - target.m_nVolumeTraded
-            target.m_nOrderStatus = 53 if target.m_nVolumeTraded > 0 else 54
+            target.m_nOrderStatus = (
+                _ORDER_PART_CANCEL if target.m_nVolumeTraded > 0 else _ORDER_CANCELED
+            )
             acct = self._accounts[account_id]
-            code = f"{target.m_strInstrumentID}.{target.m_strExchangeID}"
-            if target.m_nOpType == 23:
+            if target.m_nOpType == _OP_BUY:
                 released = target._frozen_cash_remaining
                 target._frozen_cash_remaining = 0.0
                 acct.m_dFrozenCash = max(0.0, round(acct.m_dFrozenCash - released, 2))
                 acct.m_dAvailable = round(acct.m_dAvailable + released, 2)
                 self._recalc_account(account_id)
-            else:
-                if (pos := self._positions[account_id].get(code)) is not None:
-                    release_qty = min(pos.m_nFrozenVolume, rem_vol)
-                    pos.m_nFrozenVolume -= release_qty
-                    pos.m_nCanUseVolume += release_qty
-                    self._globals["position_callback"](ctx, pos)
+            elif (pos := self._positions[account_id].get(target.stock_code)) is not None:
+                release_qty = min(pos.m_nFrozenVolume, rem_vol)
+                pos.m_nFrozenVolume -= release_qty
+                pos.m_nCanUseVolume += release_qty
+                self._globals["position_callback"](ctx, pos)
             self._globals["order_callback"](ctx, target)
             self._globals["account_callback"](ctx, acct)
 
@@ -1302,18 +1325,12 @@ class DryRunEnv:
         def _do() -> bool:
             if self.server is None:
                 return False
-            target_accts = [account_id] if account_id else list(self.account_ids)
+            target_accts = (account_id,) if account_id else self.account_ids
             for aid in target_accts:
                 reg = self.server.registries.get(aid)
-                if reg is None:
+                if reg is None or not (sysid := reg.get_sysid(order_id)):
                     continue
-                sysid = reg.get_sysid(order_id)
-                if not sysid:
-                    continue
-                order = next(
-                    (o for o in self._orders.get(aid, ()) if o.m_strOrderSysID == sysid),
-                    None,
-                )
+                order = self._find_order(aid, sysid)
                 if order is None:
                     continue
                 rem = order.m_nVolumeTotalOriginal - order.m_nVolumeTraded

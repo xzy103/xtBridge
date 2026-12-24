@@ -2,8 +2,8 @@
 
 提供 ``create_kernel`` 与 ``mount(globals(), ...)``：
 - 零第三方依赖、零文件读取（兼容大 QMT 受限环境）
-- 使用 ``sys._xtbridge_runtimes`` 按监听地址隔离多策略实例，支持同一大 QMT 进程内并跑
-  交易实例（填 ``account_id``，如 18766）与独立行情实例（``account_id=""``，如 18767）
+- 使用 ``sys._xtbridge_runtimes`` 按监听端口隔离多策略实例，支持同一大 QMT 进程内并跑
+  交易实例（填 ``account_ids``，如 18766）与独立行情实例（``account_ids=()``，如 18767）
 - 升级/安装 ``xtbridge[kernel]`` 时使用 ``<dirname(sys.executable)>/python312/python.exe``，
   严禁直接调用 ``sys.executable``（其在大 QMT 中指向 ``XtItClient.exe``）
 """

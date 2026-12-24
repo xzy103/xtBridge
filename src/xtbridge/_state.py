@@ -1,4 +1,4 @@
-"""客户端进程内实例连接表，用于检测远程 ``xtdata`` 与 ``xttrader`` 共用同一大 QMT 策略实例。"""
+"""客户端进程内实例连接与告警去重表，用于检测共用实例及全开放无鉴权风险。"""
 
 from __future__ import annotations
 
@@ -26,13 +26,20 @@ INSECURE_OPEN_WARNING_TEMPLATE = (
 )
 
 
-def _emit_shared_warning_unlocked(boot_id: str) -> None:
-    if not boot_id or boot_id in _WARNED_BOOT_IDS:
-        return
-    _WARNED_BOOT_IDS.add(boot_id)
-    msg = SHARED_INSTANCE_WARNING_TEMPLATE.format(boot_id=boot_id)
+def _claim_warning_unlocked(warned: set[str], key: str) -> bool:
+    if not key or key in warned:
+        return False
+    warned.add(key)
+    return True
+
+
+def _emit_warning(msg: str, *, stacklevel: int) -> None:
     logger.warning(msg)
-    warnings.warn(msg, RuntimeWarning, stacklevel=3)
+    warnings.warn(msg, RuntimeWarning, stacklevel=stacklevel)
+
+
+def _emit_shared_warning(boot_id: str) -> None:
+    _emit_warning(SHARED_INSTANCE_WARNING_TEMPLATE.format(boot_id=boot_id), stacklevel=4)
 
 
 def warn_insecure_open(boot_id: str, base_url: str) -> None:
@@ -41,12 +48,10 @@ def warn_insecure_open(boot_id: str, base_url: str) -> None:
     if not key:
         return
     with _LOCK:
-        if key in _INSECURE_WARNED_BOOT_IDS:
+        if not _claim_warning_unlocked(_INSECURE_WARNED_BOOT_IDS, key):
             return
-        _INSECURE_WARNED_BOOT_IDS.add(key)
     msg = INSECURE_OPEN_WARNING_TEMPLATE.format(base_url=base_url, boot_id=boot_id or "<unknown>")
-    logger.warning(msg)
-    warnings.warn(msg, RuntimeWarning, stacklevel=3)
+    _emit_warning(msg, stacklevel=4)
 
 
 def register_trader_instance(boot_id: str) -> None:
@@ -55,8 +60,11 @@ def register_trader_instance(boot_id: str) -> None:
         return
     with _LOCK:
         _TRADER_BOOT_IDS[boot_id] = _TRADER_BOOT_IDS.get(boot_id, 0) + 1
-        if _DATA_BOOT_IDS.get(boot_id, 0) > 0:
-            _emit_shared_warning_unlocked(boot_id)
+        should_warn = _DATA_BOOT_IDS.get(boot_id, 0) > 0 and _claim_warning_unlocked(
+            _WARNED_BOOT_IDS, boot_id
+        )
+    if should_warn:
+        _emit_shared_warning(boot_id)
 
 
 def _dec_count(counts: dict[str, int], boot_id: str | None) -> None:
@@ -80,8 +88,11 @@ def register_data_instance(boot_id: str, *, trader_active: bool = False) -> None
         return
     with _LOCK:
         _DATA_BOOT_IDS[boot_id] = _DATA_BOOT_IDS.get(boot_id, 0) + 1
-        if trader_active or _TRADER_BOOT_IDS.get(boot_id, 0) > 0:
-            _emit_shared_warning_unlocked(boot_id)
+        should_warn = (
+            trader_active or _TRADER_BOOT_IDS.get(boot_id, 0) > 0
+        ) and _claim_warning_unlocked(_WARNED_BOOT_IDS, boot_id)
+    if should_warn:
+        _emit_shared_warning(boot_id)
 
 
 def notify_data_trader_active(boot_id: str) -> None:
@@ -89,8 +100,11 @@ def notify_data_trader_active(boot_id: str) -> None:
     if not boot_id:
         return
     with _LOCK:
-        if _DATA_BOOT_IDS.get(boot_id, 0) > 0:
-            _emit_shared_warning_unlocked(boot_id)
+        should_warn = _DATA_BOOT_IDS.get(boot_id, 0) > 0 and _claim_warning_unlocked(
+            _WARNED_BOOT_IDS, boot_id
+        )
+    if should_warn:
+        _emit_shared_warning(boot_id)
 
 
 def unregister_data_instance(boot_id: str | None) -> None:

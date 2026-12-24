@@ -19,7 +19,14 @@ DEFAULT_NATIVE_DATA_PORT = 58610
 _CONFIG_STATE_ATTR = "_xtbridge_config_state"
 _LOOPBACK_IPS = frozenset({"127.0.0.1", "localhost", "::1"})
 
+type ExplicitConfigSnapshot = tuple[str | None, int | None, int | None, str | None, bool]
+
 logger = logging.getLogger("xtbridge")
+
+
+def is_loopback_ip(ip: str) -> bool:
+    """判断给定主机地址是否为本机回环地址。"""
+    return ip.lower() in _LOOPBACK_IPS
 
 
 @dataclass(frozen=True)
@@ -106,7 +113,7 @@ def _set_explicit(
         state.generation += 1
 
 
-def snapshot_explicit_config() -> tuple[str | None, int | None, int | None, str | None, bool]:
+def snapshot_explicit_config() -> ExplicitConfigSnapshot:
     """保存当前显式连接配置快照（供 ``dry_run`` 退出时还原）。"""
     state = _get_state()
     with state.lock:
@@ -119,9 +126,7 @@ def snapshot_explicit_config() -> tuple[str | None, int | None, int | None, str 
         )
 
 
-def restore_explicit_config(
-    snapshot: tuple[str | None, int | None, int | None, str | None, bool],
-) -> None:
+def restore_explicit_config(snapshot: ExplicitConfigSnapshot) -> None:
     """还原先前保存的显式连接配置快照。"""
     ip, trade_port, data_port, token, force_remote = snapshot
     _set_explicit(
@@ -170,7 +175,7 @@ def connect(
         token=_normalize_token(token),
     )
     cfg = get_config()
-    if cfg.ip.lower() not in _LOOPBACK_IPS and not cfg.token:
+    if not is_loopback_ip(cfg.ip) and not cfg.token:
         msg = (
             f"安全警告: xtbridge.connect() 目标为非本机地址 ({cfg.ip}) 且未配置 token，"
             "跨机实盘强烈建议设置 API_TOKEN 与 token 鉴权。"

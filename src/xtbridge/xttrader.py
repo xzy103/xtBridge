@@ -13,7 +13,7 @@ from typing import Any
 
 from ._config import resolve_trade_endpoint
 from ._state import register_trader_instance, unregister_trader_instance
-from .client import BridgeError, BridgeHttpClient
+from .client import BridgeError, BridgeHttpClient, normalize_account_ids
 from .sse import DEFAULT_RECONNECT_DELAYS, DEFAULT_SSE_READ_TIMEOUT, SseEventConsumer
 from .xttype import (
     StockAccount,
@@ -240,9 +240,7 @@ class XtQuantTrader:
 
         kernel_accounts = ping_data.get("account_ids")
         kernel_account_ids = (
-            tuple(str(a).strip() for a in kernel_accounts if str(a).strip())
-            if isinstance(kernel_accounts, list)
-            else ()
+            normalize_account_ids(kernel_accounts) if isinstance(kernel_accounts, list) else ()
         )
         if filter_ids := self.sse_consumer.filter_account_ids:
             missing = [aid for aid in filter_ids if aid not in kernel_account_ids]

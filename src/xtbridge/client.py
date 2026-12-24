@@ -20,7 +20,7 @@ import threading
 import urllib.parse
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from . import __version__
@@ -54,6 +54,22 @@ def _check_response(status: int, payload: dict[str, Any], default_prefix: str) -
         code = str(payload.get("code", f"HTTP_{status}"))
         msg = str(payload.get("msg", f"{default_prefix} (status={status})"))
         raise BridgeError(code, msg, status=status, data=payload.get("data"))
+
+
+def _require_dict_data(payload: dict[str, Any], message: str) -> dict[str, Any]:
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise BridgeError("BAD_RESPONSE", message)
+    return data
+
+
+def normalize_account_ids(account_ids: str | Iterable[str] | None) -> tuple[str, ...]:
+    if account_ids is None:
+        return ()
+    if isinstance(account_ids, str):
+        cleaned = account_ids.strip()
+        return (cleaned,) if cleaned else ()
+    return tuple(dict.fromkeys(s for item in account_ids if (s := str(item).strip())))
 
 
 def _decode_json_bytes(raw: bytes, status: int) -> Any:
@@ -381,9 +397,7 @@ class BridgeHttpClient:
             timeout=self.query_timeout,
             include_version=False,
         )
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "ping data missing")
+        data = _require_dict_data(payload, "ping data missing")
 
         kernel_ver = str(data.get("version", ""))
         if kernel_ver != self.version:
@@ -397,11 +411,7 @@ class BridgeHttpClient:
 
         boot_id = str(data["boot_id"])
         raw_accts = data.get("account_ids")
-        acct_ids = (
-            tuple(str(a).strip() for a in raw_accts if str(a).strip())
-            if isinstance(raw_accts, list)
-            else ()
-        )
+        acct_ids = normalize_account_ids(raw_accts) if isinstance(raw_accts, list) else ()
         with self._lock:
             self._boot_id = boot_id
             self._account_ids = acct_ids
@@ -412,10 +422,7 @@ class BridgeHttpClient:
     def health(self) -> dict[str, Any]:
         """请求内核 ``GET /v1/health`` 诊断快照。"""
         payload = self.request_json("GET", "/v1/health", timeout=self.query_timeout)
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "health data missing")
-        return data
+        return _require_dict_data(payload, "health data missing")
 
     def pause_trading(self, paused: bool = True) -> dict[str, Any]:
         """调用内核 ``POST /v1/admin/pause`` 暂停或恢复新报单。"""
@@ -425,10 +432,7 @@ class BridgeHttpClient:
             json_body={"paused": bool(paused)},
             timeout=self.order_timeout,
         )
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "pause response missing data")
-        return data
+        return _require_dict_data(payload, "pause response missing data")
 
     def cancel_all_orders(self, account_id: str | None = None) -> dict[str, Any]:
         """调用内核 ``POST /v1/admin/cancel_all`` 撤销全部或指定账号的可撤委托。"""
@@ -439,10 +443,7 @@ class BridgeHttpClient:
             json_body=body,
             timeout=self.order_timeout,
         )
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "cancel_all response missing data")
-        return data
+        return _require_dict_data(payload, "cancel_all response missing data")
 
     def place_order(self, order_payload: dict[str, Any], *, wait_ms: int = 0) -> dict[str, Any]:
         """发送报单请求，支持同 ``boot_id`` 超时/断连自动幂等重发一次。"""
@@ -508,7 +509,4 @@ class BridgeHttpClient:
                 )
             raise
 
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "order response missing data")
-        return data
+        return _require_dict_data(payload, "order response missing data")

@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import http.client
+import json
 import queue
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import Any
 
+import xtbridge
 from xtbridge.kernel import RUNTIMES_ATTR, KernelServer, mount
+from xtbridge.xttrader import XtQuantTrader, XtQuantTraderCallback
+from xtbridge.xttype import (
+    XtAccountStatus,
+    XtAsset,
+    XtCancelError,
+    XtCancelOrderResponse,
+    XtOrder,
+    XtOrderError,
+    XtOrderResponse,
+    XtPosition,
+    XtTrade,
+)
 
 
 class MockXtDataBackend:
@@ -495,6 +511,14 @@ class MockQmtDeal:
     m_dCommission: float = 0.0
     m_strInstrumentName: str = "测试股票"
     m_xtTag: MockQmtOrderTag | None = None
+
+
+@dataclass
+class MockQmtCancelError:
+    m_strAccountID: str = ""
+    m_strOrderSysID: str = ""
+    m_strExchangeID: str = "SH"
+    m_strRemark: str = ""
 
 
 @dataclass
@@ -984,3 +1008,295 @@ class MockQmtKernel:
             if isinstance(runtimes, dict):
                 for k in [k for k, v in runtimes.items() if v is self.server]:
                     runtimes.pop(k, None)
+
+
+def wait_until(
+    predicate: Callable[[], object],
+    timeout: float = 3.0,
+    interval: float = 0.01,
+) -> bool:
+    """轮询等待条件成立，超时返回当前求值结果。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return bool(predicate())
+
+
+def raiser(exc: Exception) -> Callable[..., Any]:
+    """构造调用即抛出指定异常的测试桩函数。"""
+
+    def _fn(*_args: Any, **_kwargs: Any) -> Any:
+        raise exc
+
+    return _fn
+
+
+def raw_http(
+    kernel: MockQmtKernel,
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """向仿真内核发送原始 HTTP 请求并解析 JSON 响应。"""
+    with contextlib.closing(http.client.HTTPConnection(kernel.host, kernel.port, timeout=3.0)) as c:
+        c.request(method, path, body=body, headers=headers or {})
+        resp = c.getresponse()
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def make_mock_order(
+    *,
+    sysid: str,
+    account_id: str = "8880001",
+    instrument: str = "600000",
+    exchange: str = "SH",
+    price: float = 10.0,
+    volume: int = 100,
+    traded: int = 0,
+    traded_price: float = 0.0,
+    status: int = 50,
+    remark: str = "",
+    strategy: str | None = None,
+    op_type: int = 23,
+    cancel_info: str = "",
+    error_msg: str = "",
+    opt_name: str = "限价买入",
+) -> MockQmtOrder:
+    return MockQmtOrder(
+        m_strAccountID=account_id,
+        m_strInstrumentID=instrument,
+        m_strExchangeID=exchange,
+        m_strOrderSysID=sysid,
+        m_nOpType=op_type,
+        m_nOffsetFlag=48,
+        m_nDirection=48,
+        m_nOrderPriceType=50,
+        m_dLimitPrice=price,
+        m_nVolumeTotalOriginal=volume,
+        m_nVolumeTraded=traded,
+        m_dTradedPrice=traded_price,
+        m_nOrderStatus=status,
+        m_strCancelInfo=cancel_info,
+        m_strErrorMsg=error_msg,
+        m_strOptName=opt_name,
+        m_strRemark=remark,
+        m_xtTag=MockQmtOrderTag(m_strStrategyName=strategy) if strategy is not None else None,
+    )
+
+
+def make_mock_deal(
+    *,
+    trade_id: str,
+    sysid: str,
+    account_id: str = "8880001",
+    instrument: str = "600000",
+    exchange: str = "SH",
+    price: float = 10.0,
+    volume: int = 100,
+    trade_date: str = "20261221",
+    trade_time: str = "103000",
+    remark: str = "",
+) -> MockQmtDeal:
+    return MockQmtDeal(
+        m_strAccountID=account_id,
+        m_strInstrumentID=instrument,
+        m_strExchangeID=exchange,
+        m_nOpType=23,
+        m_nOffsetFlag=48,
+        m_nDirection=48,
+        m_strTradeID=trade_id,
+        m_strTradeDate=trade_date,
+        m_strTradeTime=trade_time,
+        m_dPrice=price,
+        m_nVolume=volume,
+        m_dTradeAmount=price * volume,
+        m_strOrderSysID=sysid,
+        m_strRemark=remark,
+    )
+
+
+def make_filled_pair(
+    *,
+    trade_id: str,
+    sysid: str,
+    account_id: str = "8880001",
+    remark: str = "",
+    instrument: str = "600000",
+    exchange: str = "SH",
+    price: float = 10.0,
+    volume: int = 100,
+    trade_date: str = "20261221",
+    trade_time: str = "103000",
+    strategy: str | None = None,
+) -> tuple[MockQmtOrder, MockQmtDeal]:
+    return (
+        make_mock_order(
+            sysid=sysid,
+            account_id=account_id,
+            instrument=instrument,
+            exchange=exchange,
+            price=price,
+            volume=volume,
+            traded=volume,
+            traded_price=price,
+            status=56,
+            remark=remark,
+            strategy=strategy,
+        ),
+        make_mock_deal(
+            trade_id=trade_id,
+            sysid=sysid,
+            account_id=account_id,
+            instrument=instrument,
+            exchange=exchange,
+            price=price,
+            volume=volume,
+            trade_date=trade_date,
+            trade_time=trade_time,
+            remark=remark,
+        ),
+    )
+
+
+class TraderEventCollector(XtQuantTraderCallback):
+    """记录全部回调事件、顺序与执行线程名。"""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.connected = threading.Event()
+        self.disconnected = threading.Event()
+        self.connected_count = 0
+        self.disconnected_count = 0
+        self.timeline: list[tuple[str, Any, str]] = []
+        self.orders: list[XtOrder] = []
+        self.trades: list[XtTrade] = []
+        self.assets: list[XtAsset] = []
+        self.positions: list[XtPosition] = []
+        self.account_statuses: list[XtAccountStatus] = []
+        self.order_errors: list[XtOrderError] = []
+        self.cancel_errors: list[XtCancelError] = []
+        self.order_async_resps: list[XtOrderResponse] = []
+        self.cancel_async_resps: list[XtCancelOrderResponse] = []
+        self.block_push_event: threading.Event | None = None
+        self.push_entered = threading.Event()
+
+    def _append(self, target: list[Any], kind: str, obj: Any) -> None:
+        tname = threading.current_thread().name
+        with self.lock:
+            target.append(obj)
+            self.timeline.append((kind, obj, tname))
+
+    def on_connected(self) -> None:
+        tname = threading.current_thread().name
+        with self.lock:
+            self.connected_count += 1
+            self.timeline.append(("connected", None, tname))
+        self.connected.set()
+
+    def on_disconnected(self) -> None:
+        tname = threading.current_thread().name
+        with self.lock:
+            self.disconnected_count += 1
+            self.timeline.append(("disconnected", None, tname))
+        self.disconnected.set()
+
+    def on_account_status(self, status: XtAccountStatus) -> None:
+        self._append(self.account_statuses, "account_status", status)
+
+    def on_stock_asset(self, asset: XtAsset) -> None:
+        if self.block_push_event is not None:
+            self.push_entered.set()
+            self.block_push_event.wait(timeout=3.0)
+        self._append(self.assets, "stock_asset", asset)
+
+    def on_stock_position(self, position: XtPosition) -> None:
+        self._append(self.positions, "stock_position", position)
+
+    def on_stock_order(self, order: XtOrder) -> None:
+        self._append(self.orders, "stock_order", order)
+
+    def on_stock_trade(self, trade: XtTrade) -> None:
+        self._append(self.trades, "stock_trade", trade)
+
+    def on_order_error(self, order_error: XtOrderError) -> None:
+        self._append(self.order_errors, "order_error", order_error)
+
+    def on_cancel_error(self, cancel_error: XtCancelError) -> None:
+        self._append(self.cancel_errors, "cancel_error", cancel_error)
+
+    def on_order_stock_async_response(self, response: XtOrderResponse) -> None:
+        self._append(self.order_async_resps, "order_async_resp", response)
+
+    def on_cancel_order_stock_async_response(self, response: XtCancelOrderResponse) -> None:
+        self._append(self.cancel_async_resps, "cancel_async_resp", response)
+
+    def wait_order(
+        self,
+        order_id: int,
+        *,
+        status: int | None = None,
+        require_sysid: bool = False,
+        timeout: float = 2.0,
+    ) -> bool:
+        def _matched() -> bool:
+            with self.lock:
+                return any(
+                    o.order_id == order_id
+                    and (status is None or o.order_status == status)
+                    and (not require_sysid or bool(o.order_sysid))
+                    for o in self.orders
+                )
+
+        return wait_until(_matched, timeout=timeout)
+
+    def wait_trade(self, traded_id: str, timeout: float = 2.0) -> bool:
+        def _matched() -> bool:
+            with self.lock:
+                return any(t.traded_id == traded_id for t in self.trades)
+
+        return wait_until(_matched, timeout=timeout)
+
+    def timeline_kinds(self, *kinds: str) -> list[str]:
+        with self.lock:
+            return [k for k, _, _ in self.timeline if k in kinds]
+
+
+@contextlib.contextmanager
+def bridge_session(
+    kernel: MockQmtKernel | None = None,
+    *,
+    session: int = 0,
+    auto_start: bool = True,
+    attach_callback: bool = True,
+    relaxed: bool | None = None,
+    connect_timeout: float = 3.0,
+    **trader_kwargs: Any,
+) -> Generator[tuple[MockQmtKernel, XtQuantTrader, TraderEventCollector], None, None]:
+    """启动仿真内核并连接 ``XtQuantTrader``，退出时自动释放资源。"""
+    k = kernel if kernel is not None else MockQmtKernel()
+    cb = TraderEventCollector()
+    with k:
+        xtbridge.connect(ip=k.host, trade_port=k.port)
+        trader = XtQuantTrader(
+            session=session,
+            callback=cb if attach_callback else None,
+            **trader_kwargs,
+        )
+        if relaxed is not None:
+            trader.set_relaxed_response_order_enabled(relaxed)
+        try:
+            if auto_start:
+                trader.start()
+                assert trader.connect() == 0
+                if attach_callback:
+                    assert cb.connected.wait(timeout=connect_timeout)
+            yield k, trader, cb
+        finally:
+            if cb.block_push_event is not None:
+                cb.block_push_event.set()
+                cb.block_push_event = None
+            trader.stop()

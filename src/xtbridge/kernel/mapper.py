@@ -172,6 +172,14 @@ def market_from_stock_code(stock_code: str) -> int:
     return _xtconst.MARKET_STR_TO_ENUM_MAPPING.get(stock_code.rsplit(".", 1)[1].upper(), -1)
 
 
+def parse_market(raw_market: Any) -> int:
+    if isinstance(raw_market, int) and not isinstance(raw_market, bool):
+        return raw_market
+    if isinstance(raw_market, str) and (cleaned := raw_market.strip()):
+        return _xtconst.MARKET_STR_TO_ENUM_MAPPING.get(cleaned.upper(), -1)
+    return -1
+
+
 def parse_qmt_timestamp(date_val: Any, time_val: Any) -> int:
     """将 YYYYMMDD + HHMMSS 解析为本地时区 Unix 秒级时间戳，失败回退 0。"""
     d = clean_str(date_val).strip()
@@ -395,6 +403,16 @@ def map_trade(
     }
 
 
+def _decode_tagged_remark(raw: str) -> tuple[int | None, str]:
+    order_id, remark = decode_remark(raw)
+    if order_id is None and "_&&&_" in raw:
+        _, suffix = raw.rsplit("_&&&_", 1)
+        parsed_id, parsed_remark = decode_remark(suffix)
+        if parsed_id is not None:
+            return parsed_id, parsed_remark
+    return order_id, remark
+
+
 def extract_order_error_identity(pass_order_info: Any) -> tuple[str, int | None, str, str]:
     """从 ``orderError_callback`` 的 ``PassorderArguments`` 提取标识信息。
 
@@ -405,12 +423,7 @@ def extract_order_error_identity(pass_order_info: Any) -> tuple[str, int | None,
     account_id = _attr_str(pass_order_info, "accountID")
     raw_user_order_id = _attr_str(pass_order_info, "strategyName")
     stock_code = _attr_str(pass_order_info, "orderCode")
-    order_id, remark = decode_remark(raw_user_order_id)
-    if order_id is None and "_&&&_" in raw_user_order_id:
-        _, suffix = raw_user_order_id.rsplit("_&&&_", 1)
-        parsed_id, parsed_remark = decode_remark(suffix)
-        if parsed_id is not None:
-            order_id, remark = parsed_id, parsed_remark
+    order_id, remark = _decode_tagged_remark(raw_user_order_id)
     return account_id, order_id, remark, stock_code
 
 
@@ -433,28 +446,16 @@ def extract_cancel_error_identity(cancel_info: Any) -> tuple[str, int | None, st
     ).strip()
 
     raw_remark = clean_str(_first_attr(cancel_info, "m_strRemark", "strategyName"))
-    order_id, _ = decode_remark(raw_remark)
-    if order_id is None and "_&&&_" in raw_remark:
-        _, suffix = raw_remark.rsplit("_&&&_", 1)
-        order_id, _ = decode_remark(suffix)
+    order_id, _ = _decode_tagged_remark(raw_remark)
     if order_id is None:
-        raw_oid = _first_attr(cancel_info, "m_nOrderID", "order_id")
-        if raw_oid is not None and not isinstance(raw_oid, bool):
-            parsed = clean_int(raw_oid, 0)
-            if parsed > 0:
-                order_id = parsed
+        parsed = clean_int(_first_attr(cancel_info, "m_nOrderID", "order_id"), 0)
+        if parsed > 0:
+            order_id = parsed
 
-    market = -1
-    raw_market = _first_attr(cancel_info, "m_strExchangeID", "exchangeID", "market")
-    if isinstance(raw_market, int) and not isinstance(raw_market, bool):
-        market = raw_market
-    elif isinstance(raw_market, str) and raw_market.strip():
-        market = _xtconst.MARKET_STR_TO_ENUM_MAPPING.get(raw_market.strip().upper(), -1)
+    market = parse_market(_first_attr(cancel_info, "m_strExchangeID", "exchangeID", "market"))
     if market < 0:
         code = clean_str(_first_attr(cancel_info, "orderCode", "stock_code")).strip()
-        if not code:
-            code = _attr_stock_code(cancel_info)
-        market = market_from_stock_code(code)
+        market = market_from_stock_code(code or _attr_stock_code(cancel_info))
 
     return account_id, order_id, order_sysid, market
 

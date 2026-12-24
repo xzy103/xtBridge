@@ -9,7 +9,7 @@ import threading
 import time
 import types
 import warnings
-from collections.abc import Callable, Generator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
@@ -18,7 +18,7 @@ import pandas as pd
 import pytest
 
 import xtbridge
-from mock_kernel import MockQmtKernel, MockXtDataBackend
+from mock_kernel import MockQmtKernel, MockXtDataBackend, raiser, wait_until
 from xtbridge import _state, _xtdata_remote, codec
 from xtbridge._xtdata_remote import RemoteXtData
 from xtbridge.client import BridgeError
@@ -26,17 +26,6 @@ from xtbridge.kernel.audit import AuditLogger
 from xtbridge.kernel.data_service import DataTask, XtDataService
 from xtbridge.xttrader import XtQuantTrader
 from xtbridge.xttype import StockAccount
-
-
-def _wait_until(
-    predicate: Callable[[], object], timeout: float = 3.0, interval: float = 0.02
-) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return bool(predicate())
 
 
 @contextmanager
@@ -451,17 +440,17 @@ def test_realtime_subscribe_coalesce_resubscribe_and_unsubscribe() -> None:
             backend.push_to_all("quote", {"600000.SH": [{"time": 1000, "close": 10.1}]})
             backend.push_to_all("whole_quote", {"600000.SH": {"time": 1000, "lastPrice": 10.2}})
 
-            assert _wait_until(lambda: len(quote_events) >= 1 and len(whole_events) >= 1)
+            assert wait_until(lambda: len(quote_events) >= 1 and len(whole_events) >= 1)
             assert quote_events[0]["600000.SH"][0]["close"] == pytest.approx(10.1)
             assert whole_events[0]["600000.SH"]["lastPrice"] == pytest.approx(10.2)
 
             # 内核重启（新 boot_id）：行情 SSE 自动重连并重订阅，原 client_seq 保持不变
             kernel.restart_kernel(keep_port=True)
-            assert _wait_until(lambda: len(backend.active_subs) == 2, timeout=4.0)
+            assert wait_until(lambda: len(backend.active_subs) == 2, timeout=4.0)
 
             before_q = len(quote_events)
             backend.push_to_all("quote", {"600000.SH": [{"time": 2000, "close": 10.8}]})
-            assert _wait_until(lambda: len(quote_events) > before_q, timeout=3.0)
+            assert wait_until(lambda: len(quote_events) > before_q, timeout=3.0)
             assert quote_events[-1]["600000.SH"][0]["close"] == pytest.approx(10.8)
 
             # 退订后远端订阅清空，行情 SSE 自动停止
@@ -487,7 +476,7 @@ def test_zombie_subscription_reaped_after_grace_period() -> None:
                 remote._sse = None
 
                 # 超过宽限期 0.15s 后内核应自动调用 unsubscribe_quote 回收僵尸订阅
-                assert _wait_until(lambda: len(backend.active_subs) == 0, timeout=2.0)
+                assert wait_until(lambda: len(backend.active_subs) == 0, timeout=2.0)
                 assert len(backend.unsubscribed_seqs) >= 1
             finally:
                 # 避免 disconnect 再次请求已回收订阅报错
@@ -520,7 +509,7 @@ def test_subscribe_without_callback_not_reaped_and_same_boot_resub_dedups() -> N
 
             assert remote_cb._sse is not None
             remote_cb._sse.abort_connection()
-            assert _wait_until(
+            assert wait_until(
                 lambda: (
                     len(backend.active_subs) == 1 and set(backend.active_subs.keys()) != old_seqs
                 ),
@@ -639,7 +628,7 @@ def test_xtdata_read_timeout_does_not_duplicate_retry_and_skips_cancelled() -> N
             assert len(tick_calls) == 0
 
 
-# ======================== 7. 审查修复回归测试 ========================
+# ======================== 7. 队列关闭、退订清理与分片边界测试 ========================
 
 
 def test_data_service_close_drains_full_queue_and_cleans_subs() -> None:
@@ -658,7 +647,7 @@ def test_data_service_close_drains_full_queue_and_cleans_subs() -> None:
                 params={"client_id": "c1", "kind": "quote", "stock_code": "600000.SH"},
             )
         )
-        assert _wait_until(lambda: len(backend.active_subs) == 1, timeout=2.0)
+        assert wait_until(lambda: len(backend.active_subs) == 1, timeout=2.0)
 
         # 注入阻塞任务并塞满有界队列
         gate = threading.Event()
@@ -706,10 +695,11 @@ def test_unsubscribe_quote_stops_sse_even_when_rpc_fails(monkeypatch: pytest.Mon
 
             assert remote.client is not None
 
-            def _boom(*_args: Any, **_kwargs: Any) -> Any:
-                raise BridgeError("NETWORK_ERROR", "simulated disconnect")
-
-            monkeypatch.setattr(remote.client, "request_json", _boom)
+            monkeypatch.setattr(
+                remote.client,
+                "request_json",
+                raiser(BridgeError("NETWORK_ERROR", "simulated disconnect")),
+            )
             with pytest.raises(BridgeError, match="simulated disconnect"):
                 remote.unsubscribe_quote(seq)
 
@@ -734,7 +724,7 @@ def test_sse_hello_same_boot_does_not_leak_data_refcount() -> None:
                 assert seq > 0
                 assert remote._sse is not None
                 remote._sse.abort_connection()
-                assert _wait_until(lambda: len(backend.unsubscribed_seqs) >= 1, timeout=3.0)
+                assert wait_until(lambda: len(backend.unsubscribed_seqs) >= 1, timeout=3.0)
 
             boot_id = remote.boot_id
             assert boot_id is not None
@@ -779,7 +769,7 @@ def test_zombie_subscription_reaped_when_sse_drops_during_subscribe() -> None:
                 assert sub_result and sub_result[0] > 0
 
                 # 宽限期过后必须仍能回收该僵尸订阅
-                assert _wait_until(lambda: len(backend.active_subs) == 0, timeout=2.0)
+                assert wait_until(lambda: len(backend.active_subs) == 0, timeout=2.0)
                 assert len(backend.unsubscribed_seqs) >= 1
             finally:
                 remote._subs.clear()

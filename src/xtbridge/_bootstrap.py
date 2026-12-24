@@ -71,30 +71,36 @@ def print_bootstrap() -> None:
     )
 
 
+_CLI_USAGE = (
+    "用法:\n"
+    "  xtbridge bootstrap            打印大 QMT 内核引导脚本\n"
+    "  xtbridge doctor [选项]        检查内核连通性、安全配置与运行健康状态\n"
+    "  xtbridge dry-run [选项]       启动离线仿真大 QMT 网关"
+)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI 入口：``xtbridge bootstrap`` / ``xtbridge doctor`` / ``xtbridge dry-run``。"""
     args = list(sys.argv[1:] if argv is None else argv)
-    if args in ([], ["bootstrap"]):
-        print_bootstrap()
-        return 0
-    if args[0] == "doctor":
-        from ._doctor import run_doctor
+    match args:
+        case [] | ["bootstrap"]:
+            print_bootstrap()
+            return 0
+        case ["doctor", *rest]:
+            from ._doctor import run_doctor
 
-        return run_doctor(args[1:])
-    if args[0] == "dry-run":
-        from .dry_run import run_dry_run
+            return run_doctor(rest)
+        case ["dry-run", *rest]:
+            from .dry_run import run_dry_run
 
-        return run_dry_run(args[1:])
-    if args in (["-h"], ["--help"]):
-        print(
-            "用法:\n"
-            "  xtbridge bootstrap            打印大 QMT 内核引导脚本\n"
-            "  xtbridge doctor [选项]        检查内核连通性、安全配置与运行健康状态\n"
-            "  xtbridge dry-run [选项]       启动离线仿真大 QMT 网关"
-        )
-        return 0
-    print(
-        f"未知参数: {' '.join(args)}（用法: xtbridge bootstrap | xtbridge doctor | xtbridge dry-run）",
-        file=sys.stderr,
-    )
-    return 2
+            return run_dry_run(rest)
+        case ["-h" | "--help"]:
+            print(_CLI_USAGE)
+            return 0
+        case _:
+            print(
+                f"未知参数: {' '.join(args)}"
+                "（用法: xtbridge bootstrap | xtbridge doctor | xtbridge dry-run）",
+                file=sys.stderr,
+            )
+            return 2
