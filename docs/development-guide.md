@@ -52,6 +52,58 @@ uv build
 - 包内源码统一 UTF-8；内核引导脚本模板内嵌于 `src/xtbridge/_bootstrap.py`，内容保留 `#coding:gbk` 且全部字符须可无损编码为 GBK。
 - 账号、Token、白名单 IP 等敏感配置仅留在引导壳或环境变量中，严禁硬编码进包内。
 
+## 离线仿真模式（dry-run）
+
+xtBridge 内置离线仿真模式（`dry-run`），无需安装或连接真实大 QMT 客户端、不触碰真实资金，直接在本地后台驱动 `xtbridge.kernel` 运行，适合：
+
+- 在 Linux / macOS 或无 QMT 环境下开发、联调原有 miniQMT 策略
+- 在自动化测试或 Jupyter 中验证策略逻辑、资金持仓变化与委托回调顺序
+- 演练大 QMT 重启断线重连、拒单处理、部分成交撤单与跨日切换等异常场景
+- 为跨语言客户端提供可本地复现的 `/v1/*` HTTP/SSE 调试服务
+
+### Python 内嵌用法
+
+```python
+import xtbridge
+from xtbridge import xxx
+
+# 方式一：上下文用法（推荐）
+with xtbridge.dry_run(account_id="8880001", cash=1_000_000, auto_fill=True) as env:
+    ...  # 直接跑原有 miniQMT 策略
+
+# 方式二：单行启动用法
+xtbridge.dry_run(account_id="8880001", auto_fill=True)
+...  # 直接跑原有 miniQMT 策略
+```
+
+### 命令行独立运行
+
+如需在独立进程中启动仿真网关，可直接运行：
+
+```bash
+# 启动默认端口 18766、账号 8880001、自动成交的仿真网关
+xtbridge dry-run --port 18766 --account 8880001 --auto-fill
+
+# 多账号 + 自定义资金 + 风控示例
+xtbridge dry-run --port 18766 --account 8880001 --account 8880002 --cash 500000 --max-order-value 50000 --auto-fill
+```
+
+运行期间可使用 `xtbridge doctor --port 18766` 检查仿真内核健康状态，按 `Ctrl+C` 停止服务。
+
+### 参数说明
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `account_id` | `"8880001"` | 模拟资金账号，支持单账号字符串或多账号列表如 `["8880001", "8880002"]` |
+| `cash` | `1_000_000.0` | 初始可用资金，可传统一数值或按账号字典 `{"8880001": 500_000}` |
+| `positions` | `None` | 初始持仓列表，如 `[{"stock_code": "600000.SH", "volume": 1000, "avg_price": 10.0}]` |
+| `prices` | `None` | 自定义标的参考价字典，如 `{"600000.SH": 12.5}`，未指定默认 `10.0` |
+| `auto_fill` | `False` | `True` 时报单自动按委托价/参考价全部成交；`False` 时保持已报状态待撤单 |
+| `t_plus_one` | `False` | 是否启用 T+1 卖出限制 |
+| `commission_rate` | `0.0003` | 仿真佣金费率 |
+| `read_only` | `False` | 与 [内核参数](../README.md#31-大-qmt-内核引导代码配置) 一致 |
+| `<风控参数>` | `0` | 与 [内核参数](../README.md#31-大-qmt-内核引导代码配置) 一致 |
+
 ## 未开发的扩展 / 高级功能
 
 这部分功能用户可借助 AI 自行开发实现，这里仅做提示与参考：

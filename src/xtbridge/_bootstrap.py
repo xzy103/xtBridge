@@ -15,14 +15,13 @@ ACCOUNT_IDS = ["你的资金账号"]  # 股票资金账号列表，支持多账�
 XTBRIDGE_VERSION = "latest"    # "" 或 "latest" 每次启动拉取最新；指定版本如 "0.1.0" 已匹配则跳过拉取
 PORT = 18766                   # 交易实例默认 18766；独立行情实例建议改为 18767
 API_TOKEN = ""                 # 默认留空不鉴权；跨机实盘建议设为强随机令牌
-ALLOWED_IPS = []               # 允许连接的 IP 列表；[] 仅本机（等价 ["127.0.0.1"]），["0.0.0.0"] 不限制
-READ_ONLY = False              # 只读模式：True 时禁止报单与撤单，适合联调与排查
-# 轻量风控闸门（均为 0 或空列表表示不限制）
+ALLOWED_IPS = []               # 允许连接的 IP 列表；[] 仅本机，["0.0.0.0"] 不限制
+READ_ONLY = False              # 只读模式：True 时禁止报单与撤单
+# 轻量风控闸门（0 表示不限制）
 MAX_ORDER_VALUE = 0.0          # 单笔下单金额上限（元），如 50000.0
 MAX_ORDER_VOLUME = 0           # 单笔下单股数上限，如 10000
 MAX_ORDERS_PER_MINUTE = 0      # 每分钟下单次数上限，如 30
 MAX_ORDERS_PER_DAY = 0         # 当日下单总次数上限，如 500
-BLOCKED_CODES = []             # 禁止交易标的黑名单，如 ["600000.SH"]
 # -------------------------------------
 
 try:
@@ -55,7 +54,6 @@ _k.mount(
     max_order_volume=MAX_ORDER_VOLUME,
     max_orders_per_minute=MAX_ORDERS_PER_MINUTE,
     max_orders_per_day=MAX_ORDERS_PER_DAY,
-    blocked_codes=BLOCKED_CODES,
     skip_upgrade=_just_installed,
 )
 """

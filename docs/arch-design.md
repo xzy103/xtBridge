@@ -128,7 +128,7 @@ flowchart LR
 - **协议与头校验**：统一拒绝携带浏览器 `Origin` 头的跨站请求（`403 FORBIDDEN_ORIGIN`），并在回环监听模式下校验 `Host` 头仅允许 `127.0.0.1` / `localhost` / `::1`（`403 FORBIDDEN_HOST`），防范 DNS Rebinding。除 `/v1/ping` 外全部请求校验 `X-Bridge-Token`（配置非空时恒定时间比对）与 `X-Bridge-Version`（不一致返回 `409 VERSION_MISMATCH`）；`/v1/ping` 未通过 Token 校验时仅返回版本号。
 - **只读开关与轻量风控闸门**：
   - `READ_ONLY = True` 时放行全部查询，拒绝报单、撤单与一键全撤（`READ_ONLY`）；
-  - 支持配置单笔金额上限（`MAX_ORDER_VALUE`，市价单自动结合最新行情/昨收估算）、单笔股数上限（`MAX_ORDER_VOLUME`）、每分钟/当日下单次数上限（`MAX_ORDERS_PER_MINUTE` / `MAX_ORDERS_PER_DAY`，幂等重试不重复计次）与标的黑名单（`BLOCKED_CODES`），触发时返回 `RISK_REJECTED`；
+  - 支持配置单笔金额上限（`MAX_ORDER_VALUE`，市价单自动结合最新行情/昨收估算）、单笔股数上限（`MAX_ORDER_VOLUME`）与每分钟/当日下单次数上限（`MAX_ORDERS_PER_MINUTE` / `MAX_ORDERS_PER_DAY`，幂等重试不重复计次），触发时返回 `RISK_REJECTED`；
   - 提供紧急控制端点 `POST /v1/admin/pause`（暂停/恢复新下单，期间仍允许撤单）与 `POST /v1/admin/cancel_all`（一键撤销当前全部可撤委托并把未落 sysid 订单加入提前撤单队列）。
 - **诊断与只写审计**：提供 `GET /v1/health` 返回主循环耗时、SSE 客户端数、按账号明细、待撤/挂起队列、最近回调时间戳、风控计数与 `xtdata` 队列深度，配合客户端 CLI `xtbridge doctor` 一键体检；内核仅以追加模式写 `userdata/logs/xtbridge_YYYYMMDD.log`。完整 HTTP/SSE 端点与 `XTB1` 帧格式见 [protocol.md](protocol.md)。
 

@@ -166,7 +166,6 @@ def create_kernel(
     max_order_volume: int = 0,
     max_orders_per_minute: int = 0,
     max_orders_per_day: int = 0,
-    blocked_codes: Iterable[str] = (),
     poll_interval: str = "10nMilliSecond",
     pending_cancel_timeout: float = 10.0,
     sse_heartbeat_sec: float = SSE_HEARTBEAT_SEC,
@@ -182,7 +181,6 @@ def create_kernel(
     """直接从策略全局命名空间提取内置 API 并创建 ``KernelServer`` 实例。"""
     accts = _normalize_account_ids(account_ids)
     ips = frozenset(ip.strip() for ip in allowed_ips if ip and ip.strip())
-    blocked = frozenset(code.strip().upper() for code in blocked_codes if code and code.strip())
     config = KernelConfig(
         account_ids=accts,
         port=port,
@@ -193,7 +191,6 @@ def create_kernel(
         max_order_volume=max(0, int(max_order_volume)),
         max_orders_per_minute=max(0, int(max_orders_per_minute)),
         max_orders_per_day=max(0, int(max_orders_per_day)),
-        blocked_codes=blocked,
         poll_interval=poll_interval,
         pending_cancel_timeout=pending_cancel_timeout,
         sse_heartbeat_sec=sse_heartbeat_sec,
@@ -227,7 +224,6 @@ def mount(
     max_order_volume: int = 0,
     max_orders_per_minute: int = 0,
     max_orders_per_day: int = 0,
-    blocked_codes: Iterable[str] = (),
     poll_interval: str = "10nMilliSecond",
     pending_cancel_timeout: float = 10.0,
     sse_heartbeat_sec: float = SSE_HEARTBEAT_SEC,
@@ -258,7 +254,6 @@ def mount(
         "max_order_volume": max_order_volume,
         "max_orders_per_minute": max_orders_per_minute,
         "max_orders_per_day": max_orders_per_day,
-        "blocked_codes": tuple(blocked_codes),
         "poll_interval": poll_interval,
         "pending_cancel_timeout": pending_cancel_timeout,
         "sse_heartbeat_sec": sse_heartbeat_sec,

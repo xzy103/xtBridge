@@ -156,8 +156,7 @@ def _print_health_details(
             f"orders_1m={risk.get('orders_last_minute', 0)} "
             f"rejected={risk.get('rejected_count', 0)} "
             f"limits=(val={risk.get('max_order_value', 0)}, vol={risk.get('max_order_volume', 0)}, "
-            f"1m={risk.get('max_orders_per_minute', 0)}, day={risk.get('max_orders_per_day', 0)}, "
-            f"blocked={risk.get('blocked_codes_count', 0)})"
+            f"1m={risk.get('max_orders_per_minute', 0)}, day={risk.get('max_orders_per_day', 0)})"
         )
 
     xtdata_info = health.get("xtdata")

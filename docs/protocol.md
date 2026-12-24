@@ -11,7 +11,7 @@
 - **公共请求头**：
 
 | 请求头 | 是否必填 | 说明 |
-| --- | :---: | --- |
+| --- | --- | --- |
 | `X-Bridge-Version` | 除 `/v1/ping` 外必填 | 客户端版本号，须与内核版本完全一致，不一致返回 `409 VERSION_MISMATCH` |
 | `X-Bridge-Token` | 内核配置 `API_TOKEN` 时必填 | 鉴权令牌，采用恒定时间比对，失败返回 `401 UNAUTHORIZED` |
 | `Content-Type` | `POST` 携带请求体时必填 | `application/json; charset=utf-8` |
@@ -66,7 +66,7 @@
 | `BOOT_ID_MISMATCH` | 200 | 幂等重试时内核已重启或跨日（`expected_boot_id` 不匹配），拒绝重发 |
 | `READ_ONLY` | 200 | 内核处于 `READ_ONLY=True` 只读模式，禁止报单、撤单与全撤 |
 | `TRADING_PAUSED` | 200 | 管理员已通过 `/v1/admin/pause` 暂停新下单 |
-| `RISK_REJECTED` | 200 | 触发单笔金额/股数、频次上限或标的黑名单风控 |
+| `RISK_REJECTED` | 200 | 触发单笔金额、股数或频次上限风控 |
 | `ORDER_REJECTED` | 200 | 柜台或大 QMT 本地拒单（若已分配单号，`data` 携带 `{"order_id": ...}`） |
 | `QMT_API_ERROR` | 200 | 调用大 QMT 内置交易函数失败或异常 |
 | `XTDATA_UNAVAILABLE` | 200 | 大 QMT 内置 `xtquant.xtdata` 加载失败 |

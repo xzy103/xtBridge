@@ -600,7 +600,6 @@ class DryRunEnv:
         max_order_volume: int = 0,
         max_orders_per_minute: int = 0,
         max_orders_per_day: int = 0,
-        blocked_codes: Sequence[str] = (),
         poll_interval_sec: float = 0.01,
         order_delay_sec: float = 0.02,
         cancel_delay_sec: float = 0.02,
@@ -616,7 +615,6 @@ class DryRunEnv:
         self.max_order_volume = int(max_order_volume)
         self.max_orders_per_minute = int(max_orders_per_minute)
         self.max_orders_per_day = int(max_orders_per_day)
-        self.blocked_codes = tuple(blocked_codes)
         self.auto_fill = bool(auto_fill)
         self.commission_rate = max(0.0, float(commission_rate))
         self.t_plus_one = bool(t_plus_one)
@@ -1137,7 +1135,6 @@ class DryRunEnv:
             max_order_volume=self.max_order_volume,
             max_orders_per_minute=self.max_orders_per_minute,
             max_orders_per_day=self.max_orders_per_day,
-            blocked_codes=self.blocked_codes,
             skip_upgrade=True,
             enable_audit_log=False,
             audit_echo=False,
@@ -1359,7 +1356,6 @@ def dry_run(
     max_order_volume: int = 0,
     max_orders_per_minute: int = 0,
     max_orders_per_day: int = 0,
-    blocked_codes: Sequence[str] = (),
     auto_connect: bool = True,
 ) -> DryRunEnv:
     """启动本地离线 ``dry-run`` 仿真大 QMT 内核并返回控制句柄。
@@ -1383,7 +1379,6 @@ def dry_run(
         max_order_volume=max_order_volume,
         max_orders_per_minute=max_orders_per_minute,
         max_orders_per_day=max_orders_per_day,
-        blocked_codes=blocked_codes,
         auto_connect=auto_connect,
     )
     return env.start()
@@ -1454,12 +1449,6 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-order-volume", type=int, default=0, help="单笔股数上限")
     parser.add_argument("--max-orders-per-minute", type=int, default=0, help="每分钟下单上限")
     parser.add_argument("--max-orders-per-day", type=int, default=0, help="当日下单总上限")
-    parser.add_argument(
-        "--blocked-code",
-        action="append",
-        default=None,
-        help="禁止交易标的黑名单，可重复传入",
-    )
     return parser
 
 
@@ -1497,7 +1486,6 @@ def run_dry_run(argv: Sequence[str] | None = None) -> int:
         max_order_volume=ns.max_order_volume,
         max_orders_per_minute=ns.max_orders_per_minute,
         max_orders_per_day=ns.max_orders_per_day,
-        blocked_codes=tuple(ns.blocked_code or ()),
         auto_connect=False,
     )
 

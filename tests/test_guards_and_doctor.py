@@ -316,7 +316,6 @@ def test_risk_limits_and_admin_pause_and_cancel_all() -> None:
         max_order_volume=300,
         max_orders_per_minute=2,
         max_orders_per_day=3,
-        blocked_codes=("600519.SH",),
         order_callback_delay_sec=0.02,
     )
     with kernel, contextlib.closing(BridgeHttpClient(kernel.url)) as client:
@@ -340,43 +339,38 @@ def test_risk_limits_and_admin_pause_and_cancel_all() -> None:
                 payload["client_req_id"] = req_id
             return client.place_order(payload)
 
-        # 1. 黑名单拦截
+        # 1. 单笔股数上限拦截
         with pytest.raises(BridgeError) as e1:
-            _order(code="600519.SH", vol=100, price=10.0)
+            _order(vol=400, price=1.0)
         assert e1.value.code == "RISK_REJECTED"
 
-        # 2. 单笔股数上限拦截
+        # 2. 单笔金额上限拦截（300 * 10 = 3000 > 2000）
         with pytest.raises(BridgeError) as e2:
-            _order(vol=400, price=1.0)
+            _order(vol=300, price=10.0)
         assert e2.value.code == "RISK_REJECTED"
 
-        # 3. 单笔金额上限拦截（300 * 10 = 3000 > 2000）
-        with pytest.raises(BridgeError) as e3:
-            _order(vol=300, price=10.0)
-        assert e3.value.code == "RISK_REJECTED"
-
-        # 4. 正常报单 1（带幂等键）与幂等重复重试不应重复计次
+        # 3. 正常报单 1（带幂等键）与幂等重复重试不应重复计次
         ack1 = _order(vol=100, price=10.0, req_id="req-risk-1")
         oid1 = ack1["order_id"]
         ack1_dup = _order(vol=100, price=10.0, req_id="req-risk-1")
         assert ack1_dup["duplicated"] is True and ack1_dup["order_id"] == oid1
 
-        # 5. 正常报单 2 -> 触及每分钟 2 笔上限，第 3 笔被拦截
+        # 4. 正常报单 2 -> 触及每分钟 2 笔上限，第 3 笔被拦截
         ack2 = _order(vol=100, price=10.0, req_id="req-risk-2")
         assert ack2["order_id"] > oid1
-        with pytest.raises(BridgeError) as e4:
+        with pytest.raises(BridgeError) as e3:
             _order(vol=100, price=10.0, req_id="req-risk-3")
-        assert e4.value.code == "RISK_REJECTED"
+        assert e3.value.code == "RISK_REJECTED"
 
         # 等待回报入账以便测试 pause + cancel_all
         time.sleep(0.08)
 
-        # 6. 紧急暂停下单：新下单返回 TRADING_PAUSED，但允许一键全撤
+        # 5. 紧急暂停下单：新下单返回 TRADING_PAUSED，但允许一键全撤
         pause_res = client.pause_trading(True)
         assert pause_res["trading_paused"] is True
-        with pytest.raises(BridgeError) as e5:
+        with pytest.raises(BridgeError) as e4:
             _order(vol=100, price=10.0, req_id="req-paused")
-        assert e5.value.code == "TRADING_PAUSED"
+        assert e4.value.code == "TRADING_PAUSED"
 
         cancel_res = client.cancel_all_orders()
         assert cancel_res["total"] == 2
@@ -389,8 +383,7 @@ def test_risk_limits_and_admin_pause_and_cancel_all() -> None:
         risk = health["trader"]["risk"]
         assert risk["orders_today"] == 2
         assert risk["orders_last_minute"] == 2
-        assert risk["rejected_count"] == 5
-        assert risk["blocked_codes_count"] == 1
+        assert risk["rejected_count"] == 4
         assert health["poll"]["count"] >= 1
 
 
@@ -474,7 +467,6 @@ def test_bootstrap_script_has_no_host_and_has_risk_and_read_only() -> None:
     assert "READ_ONLY = False" in script
     assert "MAX_ORDER_VALUE = 0.0" in script
     assert "MAX_ORDERS_PER_MINUTE = 0" in script
-    assert "BLOCKED_CODES = []" in script
     # 确认 KernelConfig 已无 host 字段
     assert not hasattr(KernelConfig(), "host")
     with contextlib.closing(KernelServer(KernelConfig(account_ids=("8880001",), port=0))) as srv:

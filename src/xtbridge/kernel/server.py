@@ -129,7 +129,6 @@ class KernelConfig:
     max_order_volume: int = 0
     max_orders_per_minute: int = 0
     max_orders_per_day: int = 0
-    blocked_codes: frozenset[str] = field(default_factory=frozenset)
     poll_interval: str = "10nMilliSecond"
     pending_cancel_timeout: float = 10.0
     max_body_bytes: int = MAX_BODY_BYTES
@@ -1069,7 +1068,6 @@ class KernelServer:
                     "max_order_volume": self.config.max_order_volume,
                     "max_orders_per_minute": self.config.max_orders_per_minute,
                     "max_orders_per_day": self.config.max_orders_per_day,
-                    "blocked_codes_count": len(self.config.blocked_codes),
                     "orders_today": self._orders_today_count,
                     "orders_last_minute": orders_last_min,
                     "rejected_count": self._risk_rejected_count,
@@ -1627,8 +1625,6 @@ class KernelServer:
 
         stock_code: str = req["stock_code"]
         volume: int = req["order_volume"]
-        if stock_code in self.config.blocked_codes:
-            return "RISK_REJECTED", f"stock_code {stock_code} is in blocked_codes"
         if self.config.max_order_volume > 0 and volume > self.config.max_order_volume:
             return (
                 "RISK_REJECTED",
