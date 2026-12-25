@@ -1,6 +1,9 @@
 # xtBridge
 
-xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 脚本仅需修改极少量代码，实现通过大 QMT 执行交易与获取行情。
+**核心能力**
+
+- 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 脚本仅需修改极少量代码，实现通过大 QMT 执行交易与获取行情。
+- 支持独立的 native 模式，在外部编辑器（例如 vscode）中编辑代码推送到大 QMT 内核执行，实现策略热重载。
 
 ## 重要提示（必读）
 
@@ -11,7 +14,9 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
 
 ## 01 快速开始
 
-- 安装（在需要执行 miniQMT 代码的环境）
+### 1.1 安装
+
+    在需要执行 miniQMT 代码的环境安装。
 
     ```bash
     pip install xtbridge
@@ -27,13 +32,13 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
     xtbridge.print_bootstrap()
     ```
 
-    复制输出的内核引导代码，粘贴到大 QMT (Python 3.12) 新建的空白策略中，填写资金账号 `ACCOUNT_IDS`，保存后在实盘页启动并设置为随软件自启。
+    复制输出的内核引导代码，粘贴到大 QMT (Python 3.12) 新建的空白策略中，保存。
 
-- 检查运行状态[（详情）](./docs/development-guide.md#诊断工具doctor)
+### 1.2 miniQMT 桥接模式
 
-    ```bash
-    xtbridge doctor
-    ```
+- 大 QMT 内核引导代码填写资金账号 `ACCOUNT_IDS` 配置，保存后在实盘页启动并设置为随软件自启。
+
+
 
 - 修改原 miniQMT 代码[（跨主机配置）](#32-miniqmt-适配器连接配置)
 
@@ -41,6 +46,19 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
     # 将原 miniQMT 代码中的 xtquant 替换为 xtbridge，其余业务代码不变
     from xtbridge import xxx
     ```
+
+### 1.3 大 QMT 热重载模式
+
+- 大 QMT 内核引导代码设置 `ENABLE_NATIVE = True` 保存后在实盘页启动并设置为随软件自启。
+
+- 在 vscode 等外部编辑器编写大 QMT 代码
+
+```python
+from xtbridge.native import ContextInfo, passorder
+
+def init(ContextInfo: ContextInfo) -> None:
+    ...
+```
 
 ## 02 相关概念
 
@@ -51,6 +69,7 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
   - 获取行情数据的 `xtdata` 两部分，在大 QMT 和 miniQMT 模式下均能使用
 - **内核**：粘贴到大 QMT 的作为策略启动的引导脚本（及其挂载的运行时），内核会启动一个 HTTP/SSE 服务，接收适配器的指令来执行大 QMT 命令。
 - **适配器**：连接 miniQMT 代码与大 QMT 内核，将原始 miniQMT 的代码“翻译”成大 QMT 指令，交由内核执行，适配器不局限于 Windows 环境。
+- **Native 模式**：独立于 miniQMT 适配层的原生大 QMT 开发模式。在 VS Code 等外部编辑器编写标准大 QMT 策略（`ContextInfo`），通过 `xtbridge.native` 推送至大 QMT 内核进程内原生执行与热重载，零 RPC 交易延迟并完整保留大 QMT 全部原生能力。
 
 ## 03 配置项
 
@@ -58,12 +77,13 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
 
 大 QMT 内核引导代码通过执行 `xtbridge bootstrap` 或 `xtbridge.print_bootstrap()` 获取，其顶部配置区：
 
-- `ACCOUNT_IDS`：股票资金账号列表，支持单账号或多账号；独立纯行情内核留空 `[]`（[关于双内核](#43-跨机运行非-windows--双内核)）
+- `ACCOUNT_IDS`：股票资金账号列表，支持单账号或多账号；独立纯行情或原生热重载内核可留空 `[]`（[关于双内核](#43-跨机运行非-windows--双内核)）
 - `XTBRIDGE_VERSION`：配置为 `""` 或 `"latest"` 则每次启动策略都拉取最新版内核；也可指定版本如 `"0.1.0"`
-- `PORT`：本内核中启动的 HTTP/SSE 服务端口，默认 `18766`，该配置在双内核时不能相同
+- `PORT`：本内核中启动的 HTTP/SSE 服务端口，同时启动多个内核不能相同
 - `API_TOKEN`：默认留空不做鉴权，跨机建议设为强随机令牌
 - `ALLOWED_IPS`：允许连接的 IP 白名单；默认 `[]` 表示仅本机可连（等价 `["127.0.0.1"]`），配置 `["0.0.0.0"]` 表示不限制来源 IP
-- `READ_ONLY`：只读模式，默认 `False`；设为 `True` 时只能查询，无法报单与撤单
+- `READ_ONLY`：只读模式，默认 `False`；设为 `True` 时只能查询，无法报单与撤单（native模式也适用）
+- `ENABLE_NATIVE`：大 QMT 原生代码热重载模式开关，默认 `False` （[原生热重载模式](docs/native-guide.md)）
 - 轻量风控闸门（默认 `0` 表示不限制）：
   - `MAX_ORDER_VALUE`：单笔下单金额上限（元）
   - `MAX_ORDER_VOLUME`：单笔下单股数上限
@@ -139,7 +159,59 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
 - 大 QMT 内核配置：同 [跨机运行（Windows）](#42-跨机运行windows)
 - miniQMT 配置：同 [跨机运行（Windows）](#42-跨机运行windows)
 
-## 05 同类项目对比
+## 05 Native 模式（大 QMT 原生代码热重载）
+
+如果你本身编写的是**大 QMT 原生策略**（使用 `ContextInfo`、`init`、`handlebar`、`passorder` 等），但希望在 VS Code / PyCharm 中开发并保存即热重载，可使用独立的 `xtbridge.native` 模式（不依赖也不影响 miniQMT 适配层）。
+
+### 快速上手
+
+1. **在大 QMT 中启动独立 Native 内核**：通过 `xtbridge bootstrap` 获取引导脚本，粘贴到大 QMT 新建空白策略中并修改配置区（建议与交易/行情内核分端口隔离）：
+
+    ```python
+    ACCOUNT_IDS = []  # 留空即可，由远程策略代码在 init(ContextInfo) 中自行 set_account
+    PORT = 18768  # 建议使用独立端口，避免与交易(18766)/行情(18767)冲突
+    ENABLE_NATIVE = True  # 显式开启 Native 模式（允许非本机访问时必须设置 API_TOKEN）
+    ```
+
+2. **在外部编辑器编写大 QMT 策略**：直接从 `xtbridge.native` 导入 `ContextInfo` 与常用大 QMT 内置函数（免 `TYPE_CHECKING` 写法，IDE 自动获得完整方法补全，推送到大 QMT 后自动绑定为真实内置函数）：
+
+    ```python
+    from xtbridge.native import ContextInfo, passorder
+
+
+    def init(ContextInfo: ContextInfo) -> None:
+        ContextInfo.stock = "000001.SZ"
+        print("初始化完成:", ContextInfo.get_stock_name(ContextInfo.stock))
+
+
+    def handlebar(ContextInfo: ContextInfo) -> None:
+        print("bar:", ContextInfo.barpos)
+    ```
+
+3. **启动热重载监听或通过 Python API 推送**：
+
+    ```bash
+    # 监听单文件或项目目录：保存即热重载，终端实时显示大 QMT print() 与可跳转堆栈
+    xtbridge native watch strategy.py --port 18768
+
+    # 单次推送 / 交互式 REPL 探查 ContextInfo
+    xtbridge native push strategy.py --port 18768
+    xtbridge native shell --port 18768
+    ```
+
+    Python API 调用：
+
+    ```python
+    from xtbridge import native
+
+    with native.connect(ip="127.0.0.1", port=18768) as client:
+        client.push("strategy.py")
+        print(client.eval("ContextInfo.get_stock_name('000001.SZ')").result)
+    ```
+
+完整配置、多文件项目热重载、定时器托管、`READ_ONLY` 防护与全部 CLI/API 用法见 [Native 模式详情指南](docs/native-guide.md)。
+
+## 06 同类项目对比
 
 对比日期 2026-12-25，详情见：[对比详情文档](./docs/project-comparison.md)。
 
@@ -183,14 +255,16 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
 - 想基于 AI 二次开发、增加功能
 - 只做股票交易，只希望把大 QMT 变成一个干净、无侵入的执行通道。
 
-## 06 项目开发指南
+## 07 项目开发指南
 
 - **执行流**
   - 原生 xtquant 模式：miniQMT 代码 -> miniQMT 客户端
-  - 改用 xtbridge 后：miniQMT 代码 -> xtbridge适配器 -> 大 QMT 内核 -> 大 QMT 交易代码
+  - miniQMT 适配模式：miniQMT 代码 -> xtbridge 适配器 -> 大 QMT 内核 -> 大 QMT 交易代码
+  - Native 热重载模式：外部编辑器原生大 QMT 代码 -> `xtbridge.native` -> 大 QMT 内核进程内原生执行
 - **日志目录**：`<大QMT所在目录>\bin.x64\userdata\logs`
 
 - [架构设计文档](docs/arch-design.md)
+- [Native 模式详情指南](docs/native-guide.md)：在 VS Code 等外部编辑器编写大 QMT 原生 `ContextInfo` 策略并自动热重载（支持 CLI 与 Python API）。
 - [开发指南](docs/development-guide.md)：未实现的扩展功能、dry-run调试，以及如何开发本项目。
 - [HTTP/SSE 协议](docs/protocol.md)：可供其它语言（Go、Rust、Node.js 等）实现 miniQMT 适配器。
 - [同类项目对比详情](docs/project-comparison.md)：与常见 QMT 桥接开源项目的属性、功能对比与选择建议。

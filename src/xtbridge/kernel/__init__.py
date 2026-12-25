@@ -162,6 +162,7 @@ def create_kernel(
     token: str = "",
     allowed_ips: Iterable[str] = (),
     read_only: bool = False,
+    enable_native: bool = False,
     max_order_value: float = 0.0,
     max_order_volume: int = 0,
     max_orders_per_minute: int = 0,
@@ -177,6 +178,7 @@ def create_kernel(
     xtdata_provider: Callable[[], Any] | None = None,
     now_fn: Callable[[], float] | None = None,
     datetime_fn: Callable[[], datetime.datetime] | None = None,
+    qmt_globals_snapshot: dict[str, Any] | None = None,
 ) -> KernelServer:
     """直接从策略全局命名空间提取内置 API 并创建 ``KernelServer`` 实例。"""
     accts = _normalize_account_ids(account_ids)
@@ -187,6 +189,7 @@ def create_kernel(
         token=token,
         allowed_ips=ips,
         read_only=bool(read_only),
+        enable_native=bool(enable_native),
         max_order_value=max(0.0, float(max_order_value)),
         max_order_volume=max(0, int(max_order_volume)),
         max_orders_per_minute=max(0, int(max_orders_per_minute)),
@@ -200,14 +203,17 @@ def create_kernel(
         audit_log_dir=audit_log_dir,
         audit_echo=audit_echo,
     )
+    snapshot = dict(target_globals) if qmt_globals_snapshot is None else qmt_globals_snapshot
     return KernelServer(
         config,
-        passorder_fn=target_globals.get("passorder"),
-        cancel_fn=target_globals.get("cancel"),
-        get_trade_detail_data_fn=target_globals.get("get_trade_detail_data"),
+        passorder_fn=snapshot.get("passorder"),
+        cancel_fn=snapshot.get("cancel"),
+        get_trade_detail_data_fn=snapshot.get("get_trade_detail_data"),
         xtdata_provider=xtdata_provider,
         now_fn=now_fn,
         datetime_fn=datetime_fn,
+        target_globals=target_globals,
+        qmt_globals_snapshot=snapshot,
     )
 
 
@@ -220,6 +226,7 @@ def mount(
     token: str = "",
     allowed_ips: Iterable[str] = (),
     read_only: bool = False,
+    enable_native: bool = False,
     max_order_value: float = 0.0,
     max_order_volume: int = 0,
     max_orders_per_minute: int = 0,
@@ -241,7 +248,7 @@ def mount(
 ) -> None:
     """将 xtbridge 内核生命周期与回调入口挂载到大 QMT 策略全局命名空间。
 
-    ``account_ids`` 非空时同时具备交易与按需行情能力；留空时为独立纯行情实例。
+    ``account_ids`` 非空时同时具备交易与按需行情能力；留空时为独立纯行情或原生热重载实例。
     """
     accts = _normalize_account_ids(account_ids)
     kernel_kwargs: dict[str, Any] = {
@@ -250,6 +257,7 @@ def mount(
         "token": token,
         "allowed_ips": tuple(allowed_ips),
         "read_only": read_only,
+        "enable_native": enable_native,
         "max_order_value": max_order_value,
         "max_order_volume": max_order_volume,
         "max_orders_per_minute": max_orders_per_minute,
@@ -283,6 +291,8 @@ def mount(
         )
         return
 
+    # 在覆写生命周期回调前保留大 QMT 原始预注入符号快照，供原生热重载策略使用
+    qmt_globals_snapshot = dict(target_globals)
     active_server: KernelServer | None = None
 
     def _get_runtime() -> KernelServer | None:
@@ -301,7 +311,11 @@ def mount(
         if port > 0:
             _close_server(_get_runtimes().get(port))
 
-        srv = create_kernel(target_globals, **kernel_kwargs)
+        srv = create_kernel(
+            target_globals,
+            qmt_globals_snapshot=qmt_globals_snapshot,
+            **kernel_kwargs,
+        )
         srv.set_context(ContextInfo)
         active_server = srv
         _get_runtimes()[srv.bound_port] = srv
@@ -312,6 +326,10 @@ def mount(
             f"poll={poll_interval} boot_id={srv.boot_id}"
         )
 
+    def after_init(ContextInfo: Any) -> None:
+        if active_server is not None:
+            active_server.on_after_init(ContextInfo)
+
     def poll_io(ContextInfo: Any) -> None:
         if (srv := active_server) is None:
             return
@@ -321,7 +339,8 @@ def mount(
             srv.logger.error(f"poll_io error: {exc}")
 
     def handlebar(ContextInfo: Any) -> None:
-        pass
+        if active_server is not None:
+            active_server.on_handlebar(ContextInfo)
 
     def stop(ContextInfo: Any) -> None:
         nonlocal active_server
@@ -363,6 +382,7 @@ def mount(
     target_globals.update(
         {
             "init": init,
+            "after_init": after_init,
             "poll_io": poll_io,
             "handlebar": handlebar,
             "stop": stop,

@@ -12,6 +12,7 @@ import selectors
 import socket
 import sys
 import time
+import traceback
 import urllib.parse
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -22,15 +23,18 @@ from .. import xtconstant as _xtconst
 from . import mapper
 from .audit import AuditLogger
 from .data_service import DEFAULT_DATA_QUEUE_SIZE, DataResult, DataTask, XtDataService
+from .native_runner import DEFAULT_LOG_BUFFER_SIZE, NativeRunner
 from .registry import IdempotencyEntry, OrderRegistry
 
 MAX_BODY_BYTES = 256 * 1024
+NATIVE_MAX_BODY_BYTES = 4 * 1024 * 1024
 MAX_HEADER_BYTES = 32 * 1024
 HTTP_IDLE_TIMEOUT = 60.0
 SSE_HEARTBEAT_SEC = 10.0
 SSE_BUFFER_MAX_EVENTS = 2000
 SSE_MAX_SEND_BUF_BYTES = 512 * 1024
 DATA_SSE_MAX_SEND_BUF_BYTES = 1024 * 1024
+NATIVE_SSE_MAX_SEND_BUF_BYTES = 1024 * 1024
 DATA_SUB_GRACE_SEC = 30.0
 MAX_WAIT_MS = 5000
 RECOVERY_CHECK_INTERVAL = 0.5
@@ -125,6 +129,7 @@ class KernelConfig:
     token: str = ""
     allowed_ips: frozenset[str] = field(default_factory=frozenset)
     read_only: bool = False
+    enable_native: bool = False
     max_order_value: float = 0.0
     max_order_volume: int = 0
     max_orders_per_minute: int = 0
@@ -132,6 +137,8 @@ class KernelConfig:
     poll_interval: str = "10nMilliSecond"
     pending_cancel_timeout: float = 10.0
     max_body_bytes: int = MAX_BODY_BYTES
+    native_max_body_bytes: int = NATIVE_MAX_BODY_BYTES
+    native_log_buffer_size: int = DEFAULT_LOG_BUFFER_SIZE
     http_idle_timeout: float = HTTP_IDLE_TIMEOUT
     sse_heartbeat_sec: float = SSE_HEARTBEAT_SEC
     sse_buffer_size: int = SSE_BUFFER_MAX_EVENTS
@@ -355,6 +362,8 @@ class KernelServer:
         now_fn: Callable[[], float] | None = None,
         mono_fn: Callable[[], float] | None = None,
         datetime_fn: Callable[[], datetime.datetime] | None = None,
+        target_globals: dict[str, Any] | None = None,
+        qmt_globals_snapshot: dict[str, Any] | None = None,
     ) -> None:
         self.config = config
         self.account_ids: tuple[str, ...] = _normalize_account_ids(config.account_ids)
@@ -388,6 +397,18 @@ class KernelServer:
             config.allowed_ips
         )
         self.insecure_open: bool = self.allow_all_ips and not config.token
+        self.native_enabled: bool = False
+        self.native_disabled_reason: str = ""
+        if config.enable_native:
+            if self.bind_host != "127.0.0.1" and not config.token:
+                self.native_disabled_reason = (
+                    "ALLOWED_IPS 允许非本机访问且未配置 API_TOKEN，已拒绝启用 ENABLE_NATIVE"
+                )
+            else:
+                self.native_enabled = True
+                self.capabilities.append("native")
+        self.native_sse_conns: set[_Conn] = set()
+        self.native_runner: NativeRunner | None = None
         self.trading_paused: bool = False
         self._order_timestamps_mono: collections.deque[float] = collections.deque()
         self._orders_today_count: int = 0
@@ -461,6 +482,25 @@ class KernelServer:
             raise
 
         self.boot_id = f"{int(self._now_fn() * 1000)}-{self.bound_port}"
+        if self.native_disabled_reason:
+            self.logger.error(f"security reject: {self.native_disabled_reason}")
+        elif self.native_enabled:
+            self.native_runner = NativeRunner(
+                boot_id=self.boot_id,
+                instance_tag=str(self.bound_port),
+                target_globals=target_globals if target_globals is not None else {},
+                qmt_globals_snapshot=(
+                    qmt_globals_snapshot if qmt_globals_snapshot is not None else {}
+                ),
+                read_only=config.read_only,
+                logger=self.logger,
+                log_buffer_size=config.native_log_buffer_size,
+                now_fn=self._now_fn,
+                on_log=self._broadcast_native_sse,
+            )
+            self.logger.info(
+                f"native hot-reload enabled on port={self.bound_port} read_only={config.read_only}"
+            )
         if self.insecure_open:
             self.logger.warning(
                 f"security warning: ALLOWED_IPS 包含 0.0.0.0 且未配置 API_TOKEN，"
@@ -469,7 +509,7 @@ class KernelServer:
             )
         if config.read_only:
             self.logger.info(f"kernel running in READ_ONLY mode (port={self.bound_port})")
-        if not self.has_trader:
+        if not self.has_trader and not self.native_enabled:
             # 纯行情实例在后台线程预热导入 xtquant.xtdata，避免首条查询等待冷启动
             self.data_service.prewarm()
 
@@ -485,11 +525,16 @@ class KernelServer:
 
     def set_context(self, ctx: Any) -> None:
         self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.set_context(ctx)
 
     def close(self) -> None:
         if self.closed:
             return
         self.closed = True
+        if self.native_runner is not None:
+            self.native_runner.close()
+        self.native_sse_conns.clear()
         self.pending_http_acks.clear()
         self.pending_data_conns.clear()
         self._pending_sub_clients.clear()
@@ -512,6 +557,8 @@ class KernelServer:
         if self.closed:
             return
         self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.set_context(ctx)
         self.poll_count += 1
         t0 = time.perf_counter()
         now_mono = self._mono_fn()
@@ -572,6 +619,7 @@ class KernelServer:
 
     def _close_conn(self, conn: _Conn) -> None:
         self.sse_conns.discard(conn)
+        self.native_sse_conns.discard(conn)
         if (
             conn.mode == "data_sse"
             and (cid := conn.data_client_id)
@@ -655,11 +703,16 @@ class KernelServer:
             return
 
         conn.last_active = self._mono_fn()
-        if conn.mode in ("sse", "data_sse", "reject", "reject_drain"):
+        if conn.mode in ("sse", "data_sse", "native_sse", "reject", "reject_drain"):
             return
 
         conn.recv_buf.extend(chunk)
-        if len(conn.recv_buf) > self.config.max_body_bytes + MAX_HEADER_BYTES:
+        max_buf_body = (
+            max(self.config.max_body_bytes, self.config.native_max_body_bytes)
+            if self.native_enabled
+            else self.config.max_body_bytes
+        )
+        if len(conn.recv_buf) > max_buf_body + MAX_HEADER_BYTES:
             self._send_err(conn, 413, "BODY_TOO_LARGE", "request body exceeds limit", close=True)
             return
 
@@ -693,13 +746,19 @@ class KernelServer:
                     headers[k.strip().lower()] = v.strip()
 
             content_length = 0
+            req_path = urllib.parse.urlsplit(target).path
+            body_limit = (
+                self.config.native_max_body_bytes
+                if (self.native_enabled and req_path.startswith("/v1/native/"))
+                else self.config.max_body_bytes
+            )
             if "content-length" in headers:
                 try:
                     content_length = int(headers["content-length"])
                 except ValueError:
                     self._send_err(conn, 400, "INVALID_PARAM", "invalid content-length", close=True)
                     return
-                if content_length < 0 or content_length > self.config.max_body_bytes:
+                if content_length < 0 or content_length > body_limit:
                     self._send_err(
                         conn, 413, "BODY_TOO_LARGE", "request body exceeds limit", close=True
                     )
@@ -869,6 +928,10 @@ class KernelServer:
 
         if path.startswith("/v1/data/"):
             self._dispatch_data(conn, method, path, qs, headers, body, close=close)
+            return
+
+        if path.startswith("/v1/native/"):
+            self._dispatch_native(conn, method, path, headers, body, close=close)
             return
 
         if not self.has_trader:
@@ -1050,6 +1113,141 @@ class KernelServer:
                 continue
             self._enqueue(conn, _format_sse_frame(kind, {"sub_id": sub_id, "data": data}))
 
+    # ======================== 原生热重载路由与日志 SSE ========================
+
+    def _broadcast_native_sse(self, item: dict[str, Any]) -> None:
+        event_name = str(item.get("event", "log"))
+        event_id = str(item.get("event_id", ""))
+        payload = item.get("payload")
+        if not isinstance(payload, dict):
+            return
+        frame = _format_sse_frame(event_name, payload, event_id=event_id)
+        for conn in list(self.native_sse_conns):
+            if len(conn.send_buf) > NATIVE_SSE_MAX_SEND_BUF_BYTES:
+                self.logger.warning(f"closing slow native sse client {conn.addr[0]}:{conn.addr[1]}")
+                self._close_conn(conn)
+                continue
+            self._enqueue(conn, frame)
+
+    def _dispatch_native(
+        self,
+        conn: _Conn,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes,
+        *,
+        close: bool,
+    ) -> None:
+        if not self.native_enabled or self.native_runner is None:
+            msg = self.native_disabled_reason or "ENABLE_NATIVE is disabled on this kernel"
+            self._send_err(conn, 200, "NATIVE_DISABLED", msg, close=close)
+            return
+
+        match (method, path):
+            case ("GET", "/v1/native/status"):
+                self._send_ok(conn, self.native_runner.status(), close=close)
+            case ("GET", "/v1/native/logs"):
+                self._handle_native_logs_sse(conn, headers)
+            case ("POST", "/v1/native/deploy"):
+                self._handle_native_deploy(conn, body, close=close)
+            case ("POST", "/v1/native/exec"):
+                self._handle_native_exec(conn, body, close=close)
+            case ("POST", "/v1/native/invoke"):
+                self._handle_native_invoke(conn, body, close=close)
+            case ("POST", "/v1/native/reset"):
+                self._send_ok(conn, self.native_runner.reset(), close=close)
+            case _:
+                self._send_err(conn, 404, "NOT_FOUND", f"not found: {method} {path}", close=close)
+
+    def _handle_native_logs_sse(self, conn: _Conn, headers: dict[str, str]) -> None:
+        assert self.native_runner is not None
+        conn.mode = "native_sse"
+        conn.close_after_send = False
+        conn.last_ping = self._mono_fn()
+        self.native_sse_conns.add(conn)
+
+        last_event_id = headers.get("last-event-id", "").strip()
+        gap, replay = self.native_runner.compute_log_replay(last_event_id)
+        hello_payload = {
+            "version": self.version,
+            "boot_id": self.boot_id,
+            "gap": gap,
+            "status": self.native_runner.status(),
+        }
+        chunks = [
+            _SSE_HEADERS,
+            _format_sse_frame("hello", hello_payload),
+            *(_format_sse_frame("log", rec.payload, event_id=rec.event_id) for rec in replay),
+        ]
+        self._enqueue(conn, b"".join(chunks))
+        self.logger.info(
+            f"native sse connected addr={conn.addr[0]}:{conn.addr[1]} "
+            f"gap={gap} replayed={len(replay)} total={len(self.native_sse_conns)}"
+        )
+
+    def _handle_native_deploy(self, conn: _Conn, body: bytes, *, close: bool) -> None:
+        assert self.native_runner is not None
+        if (req := self._parse_json_or_error(conn, body, close=close)) is None:
+            return
+        raw_files = req.get("files")
+        if not isinstance(raw_files, dict) or not raw_files:
+            self._send_err(
+                conn, 200, "INVALID_PARAM", "files must be a non-empty object", close=close
+            )
+            return
+        entry = str(req.get("entry", ""))
+        mode = str(req.get("mode", "hot")).strip().lower() or "hot"
+        raw_run_init = req.get("run_init")
+        run_init = None if raw_run_init is None else bool(raw_run_init)
+        try:
+            result = self.native_runner.deploy(
+                raw_files,
+                entry=entry,
+                mode=mode,
+                run_init=run_init,
+            )
+        except ValueError as exc:
+            self._send_err(conn, 200, "INVALID_PARAM", str(exc), close=close)
+            return
+        except SyntaxError as exc:
+            tb = "".join(traceback.format_exception(exc))
+            self._send_err(conn, 200, "NATIVE_SYNTAX_ERROR", tb.rstrip(), close=close)
+            return
+        except Exception as exc:
+            tb = "".join(traceback.format_exception(exc))
+            self._send_err(conn, 200, "NATIVE_DEPLOY_ERROR", tb.rstrip(), close=close)
+            return
+        self._send_ok(conn, result, close=close)
+
+    def _handle_native_exec(self, conn: _Conn, body: bytes, *, close: bool) -> None:
+        assert self.native_runner is not None
+        if (req := self._parse_json_or_error(conn, body, close=close)) is None:
+            return
+        code = req.get("code")
+        if not isinstance(code, str) or not code.strip():
+            self._send_err(
+                conn, 200, "INVALID_PARAM", "code must be a non-empty string", close=close
+            )
+            return
+        filename = str(req.get("filename") or "<native-eval>")
+        self._send_ok(conn, self.native_runner.eval_code(code, filename=filename), close=close)
+
+    def _handle_native_invoke(self, conn: _Conn, body: bytes, *, close: bool) -> None:
+        assert self.native_runner is not None
+        if (req := self._parse_json_or_error(conn, body, close=close)) is None:
+            return
+        func_name = str(req.get("func", "")).strip()
+        if not func_name:
+            self._send_err(conn, 200, "INVALID_PARAM", "func is required", close=close)
+            return
+        try:
+            res = self.native_runner.invoke(func_name)
+        except (ValueError, RuntimeError, AttributeError) as exc:
+            self._send_err(conn, 200, "NATIVE_INVOKE_ERROR", str(exc), close=close)
+            return
+        self._send_ok(conn, res, close=close)
+
     # ======================== 端点实现 ========================
 
     def _handle_ping(self, conn: _Conn, headers: dict[str, str], *, close: bool) -> None:
@@ -1065,6 +1263,8 @@ class KernelServer:
                     "bind_host": self.bind_host,
                     "insecure_open": self.insecure_open,
                     "read_only": self.config.read_only,
+                    "native_enabled": self.native_enabled,
+                    "native_disabled_reason": self.native_disabled_reason,
                     "trading_paused": self.trading_paused,
                     "trader_active": self.trader_active,
                     "ready": self.ready,
@@ -1132,6 +1332,8 @@ class KernelServer:
             "port": self.bound_port,
             "insecure_open": self.insecure_open,
             "read_only": self.config.read_only,
+            "native_enabled": self.native_enabled,
+            "native_disabled_reason": self.native_disabled_reason,
             "trading_paused": self.trading_paused,
             "shared_warning": self._shared_warned,
             "poll": {
@@ -1148,6 +1350,14 @@ class KernelServer:
                 "data_sse_clients": len(self.data_sse_conns),
                 "grace_clients": len(self._data_client_disconnected_at),
             },
+            "native": (
+                {
+                    **self.native_runner.status(),
+                    "log_sse_clients": len(self.native_sse_conns),
+                }
+                if self.native_runner is not None
+                else None
+            ),
         }
         self._send_ok(conn, data, close=close)
 
@@ -2221,7 +2431,7 @@ class KernelServer:
 
     def _maintain_connections(self, now_mono: float) -> None:
         for conn in list(self.conns.values()):
-            if conn.mode in ("sse", "data_sse"):
+            if conn.mode in ("sse", "data_sse", "native_sse"):
                 if now_mono - conn.last_ping >= self.config.sse_heartbeat_sec:
                     conn.last_ping = now_mono
                     self._enqueue(conn, f": ping {int(self._now_fn())}\n\n".encode("ascii"))
@@ -2289,10 +2499,28 @@ class KernelServer:
             mapper.clean_str(mapper.safe_getattr(obj, "m_strAccountID"))
         )
 
-    def on_account_callback(self, ctx: Any, account_info: Any) -> None:
-        if self.closed or not self.has_trader:
+    def on_after_init(self, ctx: Any) -> None:
+        if self.closed:
             return
         self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.dispatch_after_init(ctx)
+
+    def on_handlebar(self, ctx: Any) -> None:
+        if self.closed:
+            return
+        self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.dispatch_handlebar(ctx)
+
+    def on_account_callback(self, ctx: Any, account_info: Any) -> None:
+        if self.closed:
+            return
+        self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.dispatch_callback("account_callback", ctx, account_info)
+        if not self.has_trader:
+            return
         try:
             acct_id = self._resolve_obj_account(account_info)
             if acct_id is None:
@@ -2329,9 +2557,13 @@ class KernelServer:
             self.logger.error(f"on_account_callback error: {exc}")
 
     def on_order_callback(self, ctx: Any, order_info: Any) -> None:
-        if self.closed or not self.has_trader:
+        if self.closed:
             return
         self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.dispatch_callback("order_callback", ctx, order_info)
+        if not self.has_trader:
+            return
         try:
             acct_id = self._resolve_obj_account(order_info)
             if acct_id is None:
@@ -2400,9 +2632,13 @@ class KernelServer:
             self.logger.error(f"on_order_callback error: {exc}")
 
     def on_deal_callback(self, ctx: Any, deal_info: Any) -> None:
-        if self.closed or not self.has_trader:
+        if self.closed:
             return
         self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.dispatch_callback("deal_callback", ctx, deal_info)
+        if not self.has_trader:
+            return
         try:
             acct_id = self._resolve_obj_account(deal_info)
             if acct_id is None:
@@ -2419,9 +2655,13 @@ class KernelServer:
             self.logger.error(f"on_deal_callback error: {exc}")
 
     def on_position_callback(self, ctx: Any, position_info: Any) -> None:
-        if self.closed or not self.has_trader:
+        if self.closed:
             return
         self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.dispatch_callback("position_callback", ctx, position_info)
+        if not self.has_trader:
+            return
         try:
             acct_id = self._resolve_obj_account(position_info)
             if acct_id is None:
@@ -2440,9 +2680,13 @@ class KernelServer:
             self.logger.error(f"on_position_callback error: {exc}")
 
     def on_order_error_callback(self, ctx: Any, pass_order_info: Any, msg: str = "") -> None:
-        if self.closed or not self.has_trader:
+        if self.closed:
             return
         self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.dispatch_callback("orderError_callback", ctx, pass_order_info, msg)
+        if not self.has_trader:
+            return
         try:
             raw_acct_id, parsed_id, remark, stock_code = mapper.extract_order_error_identity(
                 pass_order_info
@@ -2529,9 +2773,13 @@ class KernelServer:
         return None
 
     def on_cancel_error_callback(self, ctx: Any, cancel_info: Any, msg: str = "") -> None:
-        if self.closed or not self.has_trader:
+        if self.closed:
             return
         self.active_ctx = ctx
+        if self.native_runner is not None:
+            self.native_runner.dispatch_callback("cancelError_callback", ctx, cancel_info, msg)
+        if not self.has_trader:
+            return
         try:
             raw_acct_id, parsed_id, order_sysid, market = mapper.extract_cancel_error_identity(
                 cancel_info

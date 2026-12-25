@@ -537,10 +537,30 @@ class MockPassorderArguments:
 @dataclass
 class MockContextInfo:
     account_id: str = ""
+    stockcode: str = "000001.SZ"
+    period: str = "1d"
+    barpos: int = 0
     set_account_calls: list[str] = field(default_factory=list)
     run_time_calls: list[tuple[str, str, str, str]] = field(default_factory=list)
     full_tick_calls: list[list[str]] = field(default_factory=list)
     instrument_details: dict[str, dict[str, Any]] = field(default_factory=dict)
+    scheduled_runs: dict[int, Callable[..., Any]] = field(default_factory=dict)
+    cancelled_schedules: list[int | str] = field(default_factory=list)
+    _sched_seq: int = 0
+    _on_run_time_registered: Callable[[str], None] | None = None
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> MockContextInfo:
+        import copy
+
+        cls = self.__class__
+        cloned = cls.__new__(cls)
+        memo[id(self)] = cloned
+        for k, v in self.__dict__.items():
+            if k == "_on_run_time_registered":
+                cloned.__dict__[k] = None
+            else:
+                cloned.__dict__[k] = copy.deepcopy(v, memo)
+        return cloned
 
     def set_account(self, account_id: str) -> None:
         self.account_id = account_id
@@ -548,6 +568,31 @@ class MockContextInfo:
 
     def run_time(self, func_name: str, interval: str, start_time: str, market: str) -> None:
         self.run_time_calls.append((func_name, interval, start_time, market))
+        if self._on_run_time_registered is not None:
+            self._on_run_time_registered(func_name)
+
+    def schedule_run(
+        self,
+        func: Callable[..., Any],
+        time_point: Any,
+        repeat_times: int = 0,
+        interval: Any = None,
+        name: str = "",
+    ) -> int:
+        self._sched_seq += 1
+        key = self._sched_seq
+        self.scheduled_runs[key] = func
+        return key
+
+    def cancel_schedule_run(self, key: int | str) -> bool:
+        self.cancelled_schedules.append(key)
+        if isinstance(key, int) and key in self.scheduled_runs:
+            self.scheduled_runs.pop(key, None)
+            return True
+        return False
+
+    def get_stock_name(self, stock: str) -> str:
+        return f"名称_{stock}"
 
     def get_full_tick(self, code_list: list[str]) -> dict[str, Any]:
         self.full_tick_calls.append(list(code_list))
@@ -583,6 +628,8 @@ class MockQmtKernel:
         token: str = "",
         allowed_ips: tuple[str, ...] = (),
         read_only: bool = False,
+        enable_native: bool = False,
+        extra_globals: dict[str, Any] | None = None,
         max_order_value: float = 0.0,
         max_order_volume: int = 0,
         max_orders_per_minute: int = 0,
@@ -612,6 +659,8 @@ class MockQmtKernel:
         self.token = token
         self.allowed_ips = allowed_ips
         self.read_only = read_only
+        self.enable_native = enable_native
+        self.extra_globals = dict(extra_globals) if extra_globals else {}
         self.max_order_value = max_order_value
         self.max_order_volume = max_order_volume
         self.max_orders_per_minute = max_orders_per_minute
@@ -663,7 +712,9 @@ class MockQmtKernel:
         self._ready_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._globals: dict[str, Any] = {}
+        self._cached_timer_fns: dict[str, list[Callable[..., Any]]] = {}
         self.ctx = MockContextInfo()
+        self.ctx._on_run_time_registered = self._record_cached_timer_fn
         self.server: KernelServer | None = None
         self.port: int = 0
         self.url: str = ""
@@ -852,12 +903,23 @@ class MockQmtKernel:
             case _:
                 return []
 
+    def _record_cached_timer_fn(self, func_name: str) -> None:
+        """还原大 QMT 真实行为：注册 run_time 时捕获并永久缓存函数对象引用，重复注册叠加触发。"""
+        fn = self._globals.get(func_name)
+        if callable(fn):
+            self._cached_timer_fns.setdefault(func_name, []).append(fn)
+
     def _build_globals(self) -> dict[str, Any]:
-        return {
+        base: dict[str, Any] = {
             "passorder": self._handle_passorder,
             "cancel": self._handle_cancel,
             "get_trade_detail_data": self._handle_get_trade_detail_data,
+            "timetag_to_datetime": lambda ts, fmt="%Y%m%d %H:%M:%S": (
+                datetime.datetime.fromtimestamp(ts / 1000.0).strftime(fmt)
+            ),
         }
+        base.update(self.extra_globals)
+        return base
 
     def __enter__(self) -> MockQmtKernel:
         self.start()
@@ -927,6 +989,7 @@ class MockQmtKernel:
             token=self.token,
             allowed_ips=self.allowed_ips,
             read_only=self.read_only,
+            enable_native=self.enable_native,
             max_order_value=self.max_order_value,
             max_order_volume=self.max_order_volume,
             max_orders_per_minute=self.max_orders_per_minute,
@@ -956,6 +1019,30 @@ class MockQmtKernel:
             self.requested_port = self.port
         if not self._dispatch_on_poll_thread(self._mount_and_init, wait_timeout=5.0):
             raise RuntimeError("MockQmtKernel restart timed out")
+
+    def emit_after_init(self) -> None:
+        self.run_on_poll_thread(lambda: self._globals["after_init"](self.ctx))
+
+    def emit_handlebar(self, barpos: int | None = None) -> None:
+        def _fire() -> None:
+            if barpos is not None:
+                self.ctx.barpos = barpos
+            self._globals["handlebar"](self.ctx)
+
+        self.run_on_poll_thread(_fire)
+
+    def fire_run_time(self, func_name: str) -> int:
+        """按大 QMT 真实行为触发已注册的所有缓存定时器函数，返回触发次数。"""
+        fired = 0
+
+        def _fire() -> None:
+            nonlocal fired
+            for fn in list(self._cached_timer_fns.get(func_name, ())):
+                fn(self.ctx)
+                fired += 1
+
+        self.run_on_poll_thread(_fire)
+        return fired
 
     def emit_account_callback(self, account_id: str | None = None) -> None:
         target = self.accounts[account_id] if account_id else self.account

@@ -185,6 +185,18 @@ def _print_health_details(
             f"data_sse={xtdata_info.get('data_sse_clients', 0)}"
         )
 
+    if disabled_reason := health.get("native_disabled_reason"):
+        report.warn(f"{label} 原生热重载已拒绝启用: {disabled_reason}")
+    native_info = health.get("native")
+    if isinstance(native_info, dict):
+        report.info(
+            f"原生热重载: deployed={native_info.get('deployed')} "
+            f"entry={native_info.get('entry') or '-'} "
+            f"gen={native_info.get('generation', 0)} "
+            f"log_sse={native_info.get('log_sse_clients', 0)} "
+            f"circuit_open={native_info.get('circuit_open', False)}"
+        )
+
 
 def _check_trade_kernel(
     ip: str,

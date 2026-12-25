@@ -1,0 +1,547 @@
+"""大 QMT 原生策略热重载 HTTP/SSE 客户端与源码打包工具（零第三方依赖）。"""
+
+from __future__ import annotations
+
+import contextlib
+import http.client
+import json
+import logging
+import os
+import pathlib
+import threading
+import warnings
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from .. import __version__
+from .._config import DEFAULT_IP, get_config, is_loopback_ip
+from ..client import BridgeError, BridgeHttpClient, open_nodelay_connection
+
+logger = logging.getLogger("xtbridge.native")
+
+DEFAULT_NATIVE_PORT = 18768
+DEFAULT_DEPLOY_TIMEOUT = 15.0
+DEFAULT_SSE_READ_TIMEOUT = 25.0
+
+_IGNORED_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "__pycache__",
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".mypy_cache",
+        "node_modules",
+        "build",
+        "dist",
+    }
+)
+
+
+@dataclass(frozen=True)
+class NativeConfig:
+    """大 QMT 原生热重载客户端连接配置。"""
+
+    ip: str
+    port: int
+    token: str
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.ip}:{self.port}"
+
+
+@dataclass(frozen=True)
+class DeployResult:
+    """代码推送/热重载响应结果。"""
+
+    generation: int
+    entry: str
+    entry_path: str
+    code_hash: str
+    files: list[str]
+    mode: str
+    callbacks: list[str]
+    hooks_called: list[str]
+    hook_error: str
+    cancelled_schedules: int
+    output: list[str]
+    elapsed_ms: float
+
+
+@dataclass(frozen=True)
+class EvalResult:
+    """远端代码片段求值响应结果。"""
+
+    ok: bool
+    result: str | None
+    output: list[str]
+    error: str
+    elapsed_ms: float
+
+
+@dataclass(frozen=True)
+class NativeLogEvent:
+    """大 QMT 远端实时日志事件。"""
+
+    seq: int
+    level: str
+    source: str
+    text: str
+    generation: int
+    ts: float
+    event_id: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+def _parse_env_native_port() -> int | None:
+    raw = os.environ.get("XTBRIDGE_NATIVE_PORT", "").strip()
+    if not raw:
+        return None
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"环境变量 XTBRIDGE_NATIVE_PORT 必须为整数端口: {raw!r}") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"环境变量 XTBRIDGE_NATIVE_PORT 必须为 1~65535: {raw!r}")
+    return port
+
+
+def resolve_native_config(
+    ip: str | None = None,
+    port: int | None = None,
+    token: str | None = None,
+) -> NativeConfig:
+    """按「显式传参 > 环境变量 > 全局 xtbridge 配置 > 默认值」解析原生热重载连接配置。"""
+    base = get_config()
+    eff_ip = (ip or "").strip() or base.ip or DEFAULT_IP
+    if port is not None:
+        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+            raise ValueError(f"port 必须为 1~65535 之间的整数: {port!r}")
+        eff_port = port
+    else:
+        eff_port = _parse_env_native_port() or DEFAULT_NATIVE_PORT
+    eff_token = token if token is not None else base.token
+    return NativeConfig(ip=eff_ip, port=eff_port, token=eff_token)
+
+
+def _path_to_module_name(root: pathlib.Path, file_path: pathlib.Path) -> str:
+    rel = file_path.relative_to(root)
+    parts = list(rel.with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _infer_entry_module(root: pathlib.Path, files: dict[str, dict[str, str]], entry: str) -> str:
+    if entry.strip():
+        raw = entry.strip()
+        if raw in files:
+            return raw
+        candidate = (root / raw).resolve()
+        if candidate.is_file() and candidate.suffix == ".py":
+            mod = _path_to_module_name(root, candidate)
+            if mod in files:
+                return mod
+        cleaned = raw.removesuffix(".py").replace("\\", "/").strip("/").replace("/", ".")
+        if cleaned in files:
+            return cleaned
+        raise ValueError(f"入口模块或文件 {entry!r} 不在目标目录中（可选: {sorted(files)}）")
+
+    for preferred in ("main", "strategy"):
+        if preferred in files:
+            return preferred
+    top_level = [name for name in sorted(files) if "." not in name]
+    if len(top_level) == 1:
+        return top_level[0]
+    if len(files) == 1:
+        return next(iter(files))
+    raise ValueError(
+        f"目录包含多个 Python 文件，请通过 entry 指定入口模块或文件（可选: {sorted(files)}）"
+    )
+
+
+def collect_source_bundle(
+    target: str | os.PathLike[str],
+    *,
+    entry: str = "",
+) -> tuple[dict[str, dict[str, str]], str]:
+    """收集单文件或项目目录的 Python 源码包，供 Push 热重载与未来回测 Pull 复用。"""
+    target_path = pathlib.Path(target).expanduser().resolve()
+    if not target_path.exists():
+        raise FileNotFoundError(f"目标路径不存在: {target_path}")
+
+    if target_path.is_file():
+        if target_path.suffix != ".py":
+            raise ValueError(f"仅支持推送 .py 文件: {target_path}")
+        mod_name = entry.strip() or target_path.stem
+        code = target_path.read_text(encoding="utf-8")
+        return {mod_name: {"path": str(target_path), "code": code}}, mod_name
+
+    files: dict[str, dict[str, str]] = {}
+    for dirpath, dirnames, filenames in os.walk(target_path):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _IGNORED_DIR_NAMES and not d.startswith(".")
+        )
+        cur_dir = pathlib.Path(dirpath)
+        for fname in sorted(filenames):
+            if not fname.endswith(".py") or fname.startswith("."):
+                continue
+            fpath = cur_dir / fname
+            mod_name = _path_to_module_name(target_path, fpath)
+            if not mod_name:
+                continue
+            files[mod_name] = {"path": str(fpath), "code": fpath.read_text(encoding="utf-8")}
+
+    if not files:
+        raise ValueError(f"目录 {target_path} 中未找到任何 .py 文件")
+
+    entry_mod = _infer_entry_module(target_path, files, entry)
+    return files, entry_mod
+
+
+class NativeLogStream:
+    """后台消费 ``GET /v1/native/logs`` SSE 的日志流客户端（支持自动重连与重启感知）。"""
+
+    def __init__(
+        self,
+        config: NativeConfig,
+        *,
+        on_log: Callable[[NativeLogEvent], None],
+        on_hello: Callable[[dict[str, Any]], None] | None = None,
+        on_restart: Callable[[str, str], None] | None = None,
+        read_timeout: float = DEFAULT_SSE_READ_TIMEOUT,
+    ) -> None:
+        self.config = config
+        self._on_log = on_log
+        self._on_hello = on_hello
+        self._on_restart = on_restart
+        self._read_timeout = read_timeout
+
+        self._stop_event = threading.Event()
+        self._connected_event = threading.Event()
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._last_event_id: str = ""
+        self._last_boot_id: str = ""
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="xtbridge-native-logs",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def wait_connected(self, timeout: float = 3.0) -> bool:
+        return self._connected_event.wait(timeout=timeout)
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            conn = self._conn
+            self._conn = None
+        if conn is not None:
+            with contextlib.suppress(OSError):
+                conn.close()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        self._thread = None
+
+    def _run(self) -> None:
+        backoff = 0.5
+        while not self._stop_event.is_set():
+            try:
+                self._connect_and_consume()
+                backoff = 0.5
+            except Exception as exc:
+                if self._stop_event.is_set():
+                    break
+                logger.debug("native log sse disconnected: %s", exc)
+                self._stop_event.wait(backoff)
+                backoff = min(backoff * 2.0, 5.0)
+
+    def _connect_and_consume(self) -> None:
+        conn = open_nodelay_connection("http", self.config.ip, self.config.port, self._read_timeout)
+        with self._lock:
+            self._conn = conn
+        try:
+            headers = {
+                "Accept": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Bridge-Version": __version__,
+            }
+            if self.config.token:
+                headers["X-Bridge-Token"] = self.config.token
+            if self._last_event_id:
+                headers["Last-Event-ID"] = self._last_event_id
+
+            conn.request("GET", "/v1/native/logs", headers=headers)
+            resp = conn.getresponse()
+            if resp.status != 200:
+                body = resp.read().decode("utf-8", errors="replace")[:200]
+                raise BridgeError(f"HTTP_{resp.status}", body, status=resp.status)
+
+            ctype = (resp.getheader("Content-Type") or "").lower()
+            if "text/event-stream" not in ctype:
+                raw = resp.read().decode("utf-8", errors="replace")
+                raise BridgeError("NATIVE_SSE_ERROR", raw[:200], status=resp.status)
+
+            event_name = ""
+            event_id = ""
+            data_lines: list[str] = []
+            while not self._stop_event.is_set():
+                raw_line = resp.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    if data_lines:
+                        self._dispatch_frame(
+                            event_name or "message", event_id, "\n".join(data_lines)
+                        )
+                    event_name = ""
+                    event_id = ""
+                    data_lines.clear()
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                elif line.startswith("id:"):
+                    event_id = line[3:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip(" "))
+        finally:
+            with self._lock:
+                if self._conn is conn:
+                    self._conn = None
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def _dispatch_frame(self, event_name: str, event_id: str, data_text: str) -> None:
+        try:
+            payload = json.loads(data_text)
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        if event_id:
+            self._last_event_id = event_id
+
+        if event_name == "hello":
+            self._connected_event.set()
+            new_boot = str(payload.get("boot_id", ""))
+            old_boot = self._last_boot_id
+            self._last_boot_id = new_boot
+            if self._on_hello is not None:
+                with contextlib.suppress(Exception):
+                    self._on_hello(payload)
+            if old_boot and new_boot and old_boot != new_boot and self._on_restart is not None:
+                with contextlib.suppress(Exception):
+                    self._on_restart(old_boot, new_boot)
+            return
+
+        if event_name == "log":
+            ev = NativeLogEvent(
+                seq=int(payload.get("seq", 0)),
+                level=str(payload.get("level", "info")),
+                source=str(payload.get("source", "strategy")),
+                text=str(payload.get("text", "")),
+                generation=int(payload.get("generation", 0)),
+                ts=float(payload.get("ts", 0.0)),
+                event_id=event_id,
+                raw=payload,
+            )
+            with contextlib.suppress(Exception):
+                self._on_log(ev)
+
+
+class NativeClient:
+    """大 QMT 原生策略热重载 Python API 客户端。"""
+
+    def __init__(
+        self,
+        ip: str | None = None,
+        port: int | None = None,
+        token: str | None = None,
+        *,
+        timeout: float = DEFAULT_DEPLOY_TIMEOUT,
+    ) -> None:
+        self.config = resolve_native_config(ip=ip, port=port, token=token)
+        if not is_loopback_ip(self.config.ip) and not self.config.token:
+            msg = (
+                f"安全警告: xtbridge.native 目标为非本机地址 ({self.config.ip}) 且未配置 token，"
+                "大 QMT 内核将在非本机无 Token 时拒绝启用原生代码热重载。"
+            )
+            logger.warning(msg)
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        self._http = BridgeHttpClient(
+            self.config.base_url,
+            token=self.config.token,
+            query_timeout=timeout,
+            order_timeout=timeout,
+        )
+
+    def __enter__(self) -> NativeClient:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._http.close()
+
+    def ping(self) -> dict[str, Any]:
+        return self._http.ping(warn_insecure=False)
+
+    def health(self) -> dict[str, Any]:
+        return self._http.health()
+
+    def status(self) -> dict[str, Any]:
+        payload = self._http.request_json("GET", "/v1/native/status")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "native status missing data")
+        return data
+
+    def push_bundle(
+        self,
+        files: dict[str, dict[str, str]],
+        *,
+        entry: str = "",
+        mode: str = "hot",
+        run_init: bool | None = None,
+    ) -> DeployResult:
+        body: dict[str, Any] = {
+            "files": files,
+            "entry": entry,
+            "mode": mode,
+        }
+        if run_init is not None:
+            body["run_init"] = bool(run_init)
+        payload = self._http.request_json("POST", "/v1/native/deploy", json_body=body)
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "native deploy missing data")
+        return DeployResult(
+            generation=int(data.get("generation", 0)),
+            entry=str(data.get("entry", "")),
+            entry_path=str(data.get("entry_path", "")),
+            code_hash=str(data.get("code_hash", "")),
+            files=list(data.get("files") or []),
+            mode=str(data.get("mode", mode)),
+            callbacks=list(data.get("callbacks") or []),
+            hooks_called=list(data.get("hooks_called") or []),
+            hook_error=str(data.get("hook_error", "")),
+            cancelled_schedules=int(data.get("cancelled_schedules", 0)),
+            output=list(data.get("output") or []),
+            elapsed_ms=float(data.get("elapsed_ms", 0.0)),
+        )
+
+    def push(
+        self,
+        target: str | os.PathLike[str],
+        *,
+        entry: str = "",
+        mode: str = "hot",
+        run_init: bool | None = None,
+    ) -> DeployResult:
+        """推送本地单文件或项目目录到大 QMT 热重载。"""
+        files, entry_mod = collect_source_bundle(target, entry=entry)
+        return self.push_bundle(files, entry=entry_mod, mode=mode, run_init=run_init)
+
+    def push_code(
+        self,
+        code: str,
+        *,
+        entry: str = "strategy",
+        path: str = "<memory>",
+        mode: str = "hot",
+        run_init: bool | None = None,
+    ) -> DeployResult:
+        """直接推送内存源码字符串到大 QMT 热重载。"""
+        return self.push_bundle(
+            {entry: {"path": path, "code": code}},
+            entry=entry,
+            mode=mode,
+            run_init=run_init,
+        )
+
+    def eval(self, code: str, *, filename: str = "<native-eval>") -> EvalResult:
+        """在大 QMT 当前策略上下文中求值表达式或执行语句片段。"""
+        payload = self._http.request_json(
+            "POST",
+            "/v1/native/exec",
+            json_body={"code": code, "filename": filename},
+        )
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "native exec missing data")
+        return EvalResult(
+            ok=bool(data.get("ok", False)),
+            result=data.get("result"),
+            output=list(data.get("output") or []),
+            error=str(data.get("error", "")),
+            elapsed_ms=float(data.get("elapsed_ms", 0.0)),
+        )
+
+    def invoke(self, func_name: str) -> dict[str, Any]:
+        """手动触发远端已部署策略的指定函数（如 ``init`` / ``handlebar``）。"""
+        payload = self._http.request_json(
+            "POST",
+            "/v1/native/invoke",
+            json_body={"func": func_name},
+        )
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "native invoke missing data")
+        return data
+
+    def reset(self) -> dict[str, Any]:
+        """卸载大 QMT 中当前运行的原生热重载策略并清理托管定时器。"""
+        payload = self._http.request_json("POST", "/v1/native/reset", json_body={})
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "native reset missing data")
+        return data
+
+    def start_log_stream(
+        self,
+        on_log: Callable[[NativeLogEvent], None],
+        *,
+        on_hello: Callable[[dict[str, Any]], None] | None = None,
+        on_restart: Callable[[str, str], None] | None = None,
+        read_timeout: float = DEFAULT_SSE_READ_TIMEOUT,
+    ) -> NativeLogStream:
+        """建立远端实时日志 SSE 流并返回 ``NativeLogStream``。"""
+        stream = NativeLogStream(
+            self.config,
+            on_log=on_log,
+            on_hello=on_hello,
+            on_restart=on_restart,
+            read_timeout=read_timeout,
+        )
+        stream.start()
+        return stream
+
+
+def connect(
+    ip: str | None = None,
+    port: int | None = None,
+    token: str | None = None,
+    *,
+    timeout: float = DEFAULT_DEPLOY_TIMEOUT,
+) -> NativeClient:
+    """创建连接到大 QMT 原生热重载内核的 ``NativeClient``。"""
+    return NativeClient(ip=ip, port=port, token=token, timeout=timeout)

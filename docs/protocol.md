@@ -7,7 +7,7 @@
 ### 1.1 传输与请求头
 
 - **基础协议**：`HTTP/1.1`（默认支持 `Keep-Alive`），建议客户端开启 `TCP_NODELAY`。
-- **请求体限制**：默认上限 `256 KiB`（超限返回 `413 BODY_TOO_LARGE`）；请求头上限 `32 KiB`。
+- **请求体限制**：常规接口上限 `256 KiB`；开启 `ENABLE_NATIVE` 后 `/v1/native/*` 路由放宽至 `4 MiB`（超限返回 `413 BODY_TOO_LARGE`）；请求头上限 `32 KiB`。
 - **公共请求头**：
 
 | 请求头 | 是否必填 | 说明 |
@@ -71,6 +71,10 @@
 | `QMT_API_ERROR` | 200 | 调用大 QMT 内置交易函数失败或异常 |
 | `XTDATA_UNAVAILABLE` | 200 | 大 QMT 内置 `xtquant.xtdata` 加载失败 |
 | `XTDATA_API_ERROR` | 200 | 调用大 QMT 内置 `xtdata` 接口异常 |
+| `NATIVE_DISABLED` | 200 | 未开启 `ENABLE_NATIVE`，或因允许非本机访问且未配 `API_TOKEN` 被安全策略拒绝启用 |
+| `NATIVE_SYNTAX_ERROR` | 200 | 推送的原生策略代码存在语法错误（原子回滚，不影响旧版本运行） |
+| `NATIVE_DEPLOY_ERROR` | 200 | 原生策略顶层加载/导入异常（原子回滚，不影响旧版本运行） |
+| `NATIVE_INVOKE_ERROR` | 200 | 手动调用原生策略入口失败（尚未部署策略或目标函数不存在） |
 
 ## 2. 健康检查与紧急控制端点
 
@@ -320,7 +324,20 @@ data: {"version":"0.1.1","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
 | `"dataframe"` | `"index"`, `"columns": [{"name", "data"}, ...]` | 列式表格，`index` 支持 `range` / `datetime` / `ndarray` / `values`，列 `data` 支持 `ndarray` / `datetime` / `str` / `json` |
 | `"series"` | `"name"`, `"index"`, `"data"` | 一维带索引序列 |
 
-## 6. 跨语言接入建议
+## 6. 大 QMT 原生代码热重载端点（`/v1/native/*`）
+
+以下端点仅在引导配置开启 `ENABLE_NATIVE = True` 且通过安全校验（仅本机监听，或已配置 `API_TOKEN`）时可用，否则统一返回 `NATIVE_DISABLED`。
+
+| 方法与路径 | 说明 | 请求体 / 响应要点 |
+| --- | --- | --- |
+| `POST /v1/native/deploy` | 原子部署单文件或多文件源码包 | 请求体：`{"files": {"mod": {"path": "...", "code": "..."}}, "entry": "mod", "mode": "hot"\|"reinit", "run_init": null}`；响应返回 `generation`、`code_hash`、`files`、`callbacks`、`hooks_called`、`hook_error`、`cancelled_schedules`、`output`、`elapsed_ms` |
+| `POST /v1/native/exec` | 在当前策略与 `ContextInfo` 上下文中求值/执行片段 | 请求体：`{"code": "...", "filename": "<native-eval>"}`；响应返回 `ok`、`result`、`output`、`error`、`elapsed_ms` |
+| `POST /v1/native/invoke` | 手动调用已部署策略的指定函数（如 `init` / `handlebar`） | 请求体：`{"func": "handlebar"}`；响应返回 `func`、`ok`、`result`、`error`、`elapsed_ms` |
+| `GET /v1/native/status` | 查询当前已部署策略状态 | 返回 `deployed`、`generation`、`deploy_count`、`entry`、`code_hash`、`files`、`callbacks`、`read_only`、`handlebar_count`、`registered_run_times`、`scheduled_count`、`circuit_open`、`last_error`、`log_seq` |
+| `POST /v1/native/reset` | 卸载当前策略并清理托管定时器 | 响应返回 `stopped`、`cancelled_schedules` |
+| `GET /v1/native/logs` | 实时日志 SSE 流（支持 `Last-Event-ID: {boot_id}-n{seq}` 增量回放） | 首帧 `event: hello` 携带 `boot_id`、`gap`、`status`；日志帧 `event: log` 携带 `seq`、`level`、`source`、`text`、`generation`、`ts` |
+
+## 7. 跨语言接入建议
 
 1. **先探测再建连**：启动时先请求 `GET /v1/ping`，记录 `boot_id` 与 `account_ids`，并核对 `version` 和 `capabilities`。
 2. **报单务必携带 `client_req_id`**：遇网络超时或断连重发时，携带相同的 `client_req_id` 与此前记录的 `expected_boot_id`，防止内核重启期间产生重复下单。
