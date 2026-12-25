@@ -104,6 +104,46 @@ xtbridge dry-run --port 18766 --account 8880001 --account 8880002 --cash 500000 
 | `read_only` | `False` | 与 [内核参数](../README.md#31-大-qmt-内核引导代码配置) 一致 |
 | `<风控参数>` | `0` | 与 [内核参数](../README.md#31-大-qmt-内核引导代码配置) 一致 |
 
+## 诊断工具（doctor）
+
+`xtbridge doctor` 用于检查大 QMT 内核连通性、版本一致性、安全配置与运行健康指标：
+
+```bash
+xtbridge doctor [--ip IP] [--trade-port PORT] [--data-port PORT] [--token TOKEN] [--timeout SEC]
+# 示例
+xtbridge doctor --ip 192.168.31.100 --trade-port 18766 --data-port 18767 --token your-token
+```
+
+### 参数与返回值
+
+参数解析优先级为：命令行传参 > 环境变量 > 内置默认值。
+
+| 参数 | 类型 | 默认值 / 兜底规则 | 说明 |
+| --- | --- | --- | --- |
+| `--ip` | `str` | `XTBRIDGE_IP` → `127.0.0.1` | 大 QMT 主机 IP |
+| `--trade-port` | `int` | `XTBRIDGE_TRADE_PORT` → `18766` | 交易内核端口 |
+| `--data-port` | `int` | `XTBRIDGE_DATA_PORT` → 自动推断 | 行情端口；Windows 默认 `58610`，非 Windows 默认复用交易端口 |
+| `--token` | `str` | `XTBRIDGE_TOKEN` → `""`（未设置） | 鉴权令牌 |
+| `--timeout` | `float` | `3.0`（下限钳制为 `0.5`） | 单次探测超时秒数 |
+| `-h` / `--help` | 标志 | — | 打印帮助信息并退出 |
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 诊断通过（失败项为 `0`，存在 `[WARN]` 警告仍返回 `0`），或执行 `-h` / `--help` |
+| `1` | 存在至少 1 项 `[FAIL]` 失败（交易内核或独立行情内核探测失败，或内核未开启所需的 `trader` / `xtdata` 能力） |
+| `2` | 命令行参数解析错误（如未知参数、端口非整数等） |
+
+### 标准输出内容
+
+命令以纯文本打印诊断报告，每项结果以 `[OK]` / `[INFO]` / `[WARN]` / `[FAIL]` 标注级别：
+
+1. **版本与配置摘要**：打印版本、`sys.platform` 与生效的 `ip` / `trade_port` / `data_port` / `token`（脱敏显示）；目标为非本机地址且未配 `token` 时输出 `[WARN]`。
+2. **`[1/2] 检查交易内核`**：探测交易内核 `/v1/ping` 与 `/v1/health`，输出连通耗时、`boot_id`、`listen`、`uptime`、`capabilities`、安全与运行告警（`insecure_open`、`read_only`、`trading_paused`、`shared_warning`）、主循环 `poll` 统计、交易账号与 `ready` 状态、风控统计以及同实例行情服务指标（若有）。
+3. **`[2/2] 检查行情通道`**：
+   - **Windows**：检查本地是否安装 `xtquant`，并对原生行情端口（`data_port` 或 `58610`）执行 TCP 探测（异常均记 `[WARN]`）。
+   - **非 Windows**：复用交易端口时输出 `[WARN]` 建议拆分独立行情内核；指定独立 `data_port` 时探测独立行情内核的 `/v1/ping` 与 `/v1/health`，校验 `xtdata` 能力并检查是否与交易内核 `boot_id` 相同。
+4. **汇总行**：输出 `诊断完成: 失败 <N> 项, 警告 <M> 项`。
+
 ## 未开发的扩展 / 高级功能
 
 这部分功能用户可借助 AI 自行开发实现，这里仅做提示与参考：

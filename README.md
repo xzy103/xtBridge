@@ -4,46 +4,42 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
 
 ## 重要提示（必读）
 
-- **项目作者未对所有功能在所有可能的环境/情境下做实盘测试，不保证代码行为可靠，使用该项目的风险及造成的任何损失需自行承担。**
-- **本项目只适用股票账户，功能不包括：两融/信用账户、期货/期权账户、银证转账、新股申购查询、智能算法单、约券。**
-- **不同券商的 QMT 权限不同，QMT 功能也可能随版本更新发生变化，不保证所有券商的 QMT 都能使用该项目。**
-- **本项目仅供学习，使用时须遵守法律法规。**
+- **项目作者未对所有功能在所有可能的环境/情境下做实盘测试，使用该项目的风险及造成的任何损失需自行承担。**
+- 本项目只适用股票账户，功能暂不包括：两融/信用账户、期货/期权账户、银证转账、新股申购查询、智能算法单、约券。
+- 不同券商的 QMT 权限不同，功能也可能随版本更新发生变化，本项目开发使用的是中航证券 QMT。
+- 本项目仅供学习，使用时须遵守法律法规。
 
 ## 01 快速开始
 
-- 安装
+- 安装（在需要执行 miniQMT 代码的环境）
 
     ```bash
-    # 在需要执行 miniQMT 代码的环境安装
     pip install xtbridge
     ```
 
-- 获取并启动大 QMT 内核引导代码
+- 获取并启动大 QMT 内核引导代码[（可配置项）](#31-大-qmt-内核引导代码配置)
 
     ```bash
-    # （方式一）激活 pyhton venv 后 在命令行执行
+    # 方式一：激活 pyhton venv 后 在命令行执行
     xtbridge bootstrap
-    # （方式二）在空 Python 脚本中执行
+    # 方式二：在空 Python 脚本中执行
     import xtbridge
     xtbridge.print_bootstrap()
     ```
 
-    复制输出的内核引导代码，粘贴到大 QMT (Python 3.12) 新建的空白 Python 策略中，填写资金账号 `ACCOUNT_IDS`，保存后在实盘页启动并设置为随软件自启。
+    复制输出的内核引导代码，粘贴到大 QMT (Python 3.12) 新建的空白策略中，填写资金账号 `ACCOUNT_IDS`，保存后在实盘页启动并设置为随软件自启。
 
-- 检查连通性与运行状态（可选）
+- 检查运行状态[（详情）](./docs/development-guide.md#诊断工具doctor)
 
     ```bash
     xtbridge doctor
     ```
 
-- 修改原 miniQMT 代码
+- 修改原 miniQMT 代码[（跨主机配置）](#32-miniqmt-适配器连接配置)
 
     ```python
     # 将原 miniQMT 代码中的 xtquant 替换为 xtbridge，其余业务代码不变
     from xtbridge import xxx
-    # 设置连接参数（与大 QMT 同主机可以不写）
-    import xtbridge
-    xtbridge.connect()
     ```
 
 ## 02 相关概念
@@ -74,11 +70,22 @@ xtBridge 提供一个大 QMT 的轻量级兼容适配层，使原有的 miniQMT 
   - `MAX_ORDERS_PER_MINUTE`：每分钟下单次数上限
   - `MAX_ORDERS_PER_DAY`：当日下单总次数上限
 
-不同模式的配置方式见 [常见运行方式](#04-常见运行方式)。
+修改配置后**需要重启**大 QMT 客户端才能确保生效，不同模式的配置方式见 [常见运行方式](#04-常见运行方式)。
 
 ### 3.2 miniQMT 适配器连接配置
 
 miniQMT 统一通过 `xtbridge.connect()` 配置与大 QMT 的连接，参数优先级：显式传参 > 环境变量 > 默认值。
+
+示例：
+
+```python
+from xtbridge import xxx
+import xtbridge
+xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
+```
+
+> 如果 miniQMT 代码与大 QMT 在相同的主机运行且使用默认参数，可以省略 `xtbridge.connect()`  
+> 代码中原有的 XtQuantTrader() / xtdata.connect() / xtdata.reconnect() 无需修改，不会生效
 
 | 参数 | 对应环境变量 | 默认值 | 含义与说明 |
 | --- | --- | --- | --- |
@@ -87,18 +94,12 @@ miniQMT 统一通过 `xtbridge.connect()` 配置与大 QMT 的连接，参数优
 | data_port | `XTBRIDGE_DATA_PORT` | `None` | （见本表格后方） |
 | token | `XTBRIDGE_TOKEN` | `""` | 大 QMT 中设置的鉴权令牌 |
 
-> 关于 data_port 参数默认值 `None`：
-> - 如果 miniQMT 脚本运行在 Windows，则连接时实际走 QMT 默认的 `58610`
-> - 如果 miniQMT 脚本运行在 Linux / macOS，且大 QMT 侧只启动了一个内核，则复用参数 `trade_port` 的值
-> - 如果 miniQMT 脚本运行在 Linux / macOS，且大 QMT 侧启动了交易和数据两个内核，则需要配置该参数且不能和 `trade_port` 相同
+关于 data_port 参数默认值 `None`：
+- 如果 miniQMT 脚本运行在 Windows，则连接时实际走 QMT 默认的 `58610`
+- 如果 miniQMT 脚本运行在 Linux / macOS，且大 QMT 侧只启动了一个内核，则复用参数 `trade_port` 的值
+- 如果 miniQMT 脚本运行在 Linux / macOS，且大 QMT 侧启动了交易和数据两个内核，则需要配置该参数且不能和 `trade_port` 相同
 
-配置示例：
 
-```python
-import xtbridge
-xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
-# 代码中原有的 XtQuantTrader() / xtdata.connect() / xtdata.reconnect() 无需修改，不会生效
-```
 
 ## 04 常见运行方式
 
@@ -147,7 +148,7 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
 | 上手难度 | **很低** | 中 | 中 | 高 |
 | 改造难度 | **低** | 中低 | 高 | 中 |
 | 开源协议 | **MIT** | **MIT** | **MIT** | （无） |
-| 原 miniQMT 代码兼容度 | **极高** | 不兼容 | 中高 | 不兼容 |
+| miniQMT 代码兼容度 | **极高** | 不兼容 | 中高 | 不兼容 |
 | 跨平台支持 | **原生支持** | **支持** | 部分支持 | 不直接支持 |
 | 性能与稳定性 | **高** | 中高 | **高** | 中低 |
 | 股票买卖（市/限价） | ✅ | ✅ | ✅ | ⚠️ |
@@ -166,25 +167,21 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="xxx")
 | 防网络超时重复下单 | ✅ | ❌ | ⚠️ | ⚠️ |
 | 实时五档快照行情 | ✅ | ✅ | ✅ | ⚠️ |
 | 实时行情推送 | ✅ | ✅ | ✅ | ✅ |
-| 历史 K 线与分笔数据查询 | ✅ | ✅ | ✅ | ⚠️ |
+| 历史 K 线与分笔数据 | ✅ | ✅ | ✅ | ⚠️ |
 | 下载历史行情 / 基础数据 | ✅ | ❌ | ⚠️ | ❌ |
 | 财务报表数据查询 | ✅ | ⚠️ | ⚠️ | ❌ |
 | 板块成分股 / 合约信息 | ✅ | ⚠️ | ✅ | ✅ |
 | 交易日历与节假日 | ✅ | ⚠️ | ⚠️ | ✅ |
 | L2 逐笔行情 | ⚠️ | ⚠️ | ⚠️ | ❌ |
 | 离线模拟试跑 | ✅ | ✅ | ❌ | ❌ |
-| 网页操作后台 | ❌ | ⚠️ | ✅ | ❌ |
-| 手机 App 远程查看与重启 | ❌ | ❌ | ✅ | ❌ |
-| 企业微信等渠道消息通知 | ❌ | ❌ | ✅ | ❌ |
 | 跨语言调用 | ✅ | ✅ | ✅ | ⚠️ |
 | 连通性与健康体检 | ✅ | ✅ | ✅ | ✅ |
 
-**什么情况适合选本项目：**
-
-- 已有成熟 miniQMT 代码，想无痛迁移到大 QMT：xtBridge 只需要改 import 就能让大 QMT 运行原有的 miniQMT 代码。
-- 想将策略运行在 Linux / macOS 上：xtBridge 原生支持非 Windows 端，并支持用“双内核”把交易和行情拆开减少延迟。
-- 打算基于 AI 二次开发、增加功能：xtBridge 无中间进程、模块清晰，人工审查或交给 AI 改功能都很容易。
-- 只做股票交易，只希望把大 QMT 变成一个干净、无侵入、行为可预期的底层执行通道，xtBridge 的冗余复杂度最低。
+**什么情况适合选本项目**
+- 已有成熟 miniQMT 代码，想无痛迁移到大 QMT
+- 想将策略运行在 Linux / macOS 上，且希望尽可能接近原生运行性能
+- 想基于 AI 二次开发、增加功能
+- 只做股票交易，只希望把大 QMT 变成一个干净、无侵入的执行通道。
 
 ## 06 项目开发指南
 
