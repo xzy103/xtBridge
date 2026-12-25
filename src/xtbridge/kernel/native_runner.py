@@ -27,6 +27,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .audit import AuditLogger
+from .native_debug import (
+    DEFAULT_DEBUG_TIMEOUT,
+    NativeDebugManager,
+    canonical_path,
+    format_snapshot_vars,
+)
 
 DEFAULT_LOG_BUFFER_SIZE = 2000
 DEFAULT_ERROR_CIRCUIT_THRESHOLD = 50
@@ -301,6 +307,10 @@ class NativeRunner:
         error_circuit_threshold: int = DEFAULT_ERROR_CIRCUIT_THRESHOLD,
         now_fn: Callable[[], float] | None = None,
         on_log: LogSink | None = None,
+        debug_bind_host: str = "127.0.0.1",
+        debug_allowed_ips: frozenset[str] = frozenset({"127.0.0.1"}),
+        debug_allow_all_ips: bool = False,
+        has_live_accounts: bool = False,
     ) -> None:
         self.boot_id = boot_id
         self.instance_tag = instance_tag
@@ -337,6 +347,17 @@ class NativeRunner:
             maxlen=max(100, int(log_buffer_size))
         )
 
+        # 会话级远程调试管理器（默认关闭，调用侧按需开启）
+        self.debug_manager = NativeDebugManager(
+            bind_host=debug_bind_host,
+            allowed_ips=debug_allowed_ips,
+            allow_all_ips=debug_allow_all_ips,
+            has_live_accounts=has_live_accounts,
+            get_tracked_files=self.tracked_files,
+            emit_log=lambda level, text, src: self.emit_log(level, text, source=src),
+            logger=self.logger,
+        )
+
     def _wrap_qmt_callable(self, name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
         is_write_trade = name in _WRITE_TRADE_BUILTINS
 
@@ -367,14 +388,55 @@ class NativeRunner:
     def _build_native_bridge_module(self) -> types.ModuleType:
         """构造大 QMT 运行期专属的 ``xtbridge.native`` 代理模块。
 
-        用户策略可直接写 ``from xtbridge.native import ContextInfo, passorder, ...``，
-        在运行期自动解析为当前策略实例真实的内置大 QMT 函数（含 ``READ_ONLY`` 防护）。
+        用户策略可直接写 ``from xtbridge import native``、``native.run(...)``、
+        ``native.snapshot(locals())`` 以及 ``from xtbridge.native import ContextInfo, passorder``：
+        - ``run(...)`` 在大 QMT 进程内自动为空操作，直接继续执行下方原生策略代码
+        - ``snapshot(...)`` 非阻塞输出局部变量摘要至外部终端
+        - 大 QMT 内置函数自动解析为当前进程真实函数并套用 ``READ_ONLY`` 防护
         """
         mod = types.ModuleType("xtbridge.native")
         mod.__dict__["ContextInfo"] = _RuntimeContextInfoType
+        mod.__dict__["run"] = lambda *_args, **_kwargs: None
+        mod.__dict__["snapshot"] = self.snapshot
         for name, val in self._qmt_base.items():
             mod.__dict__[name] = val
         return mod
+
+    def _build_xtbridge_bridge_module(
+        self,
+        orig_import: Callable[..., Any],
+        globals_dict: dict[str, Any] | None,
+        locals_dict: Any,
+        fromlist: tuple[str, ...] | list[str],
+    ) -> types.ModuleType:
+        """拦截 ``from xtbridge import native``（兼容与其他符号同时导入）。"""
+        top = types.ModuleType("xtbridge")
+        top.__dict__["native"] = self._native_bridge_mod
+        other_names = tuple(a for a in fromlist if a != "native")
+        if other_names:
+            real_pkg = orig_import("xtbridge", globals_dict, locals_dict, other_names, 0)
+            for attr in other_names:
+                if hasattr(real_pkg, attr):
+                    top.__dict__[attr] = getattr(real_pkg, attr)
+        return top
+
+    def snapshot(self, data: Any, label: str = "") -> None:
+        """非阻塞变量快照探针：将局部变量或对象摘要推送至外部日志流。"""
+        summary, rendered = format_snapshot_vars(data)
+        tag = label.strip() or "snapshot"
+        self.emit_log(
+            "snapshot",
+            rendered,
+            source=tag,
+            extra={"snapshot": summary},
+        )
+
+    def tracked_files(self) -> dict[str, str]:
+        """返回当前已部署策略的 ``{规范化路径: 原始展示路径}`` 映射。"""
+        gen = self._active_gen
+        if gen is None:
+            return {}
+        return {canonical_path(fp): fp for fp, _code in gen.sources.values() if fp}
 
     def set_context(self, ctx: Any) -> None:
         if ctx is None:
@@ -534,10 +596,13 @@ class NativeRunner:
             if level == 0 and name == "xtbridge.native":
                 if fromlist:
                     return self._native_bridge_mod
-                # import xtbridge.native 返回带 native 属性的轻量顶层壳
                 top = types.ModuleType("xtbridge")
                 top.__dict__["native"] = self._native_bridge_mod
                 return top
+            if level == 0 and name == "xtbridge" and fromlist and "native" in fromlist:
+                return self._build_xtbridge_bridge_module(
+                    orig_import, globals_dict, locals_dict, fromlist
+                )
 
             pkg = str((globals_dict or {}).get("__package__") or "")
             target = _resolve_relative_module(name, pkg, level) if level > 0 else name
@@ -680,7 +745,7 @@ class NativeRunner:
         if count_circuit and self._circuit_open:
             return False, None, "strategy circuit breaker is open due to repeated errors"
         try:
-            result = fn(*args)
+            result = self.debug_manager.run_traced(fn, *args)
             if count_circuit:
                 self._consecutive_errors = 0
             return True, result, ""
@@ -910,6 +975,10 @@ class NativeRunner:
                 top = types.ModuleType("xtbridge")
                 top.__dict__["native"] = self._native_bridge_mod
                 return top
+            if level == 0 and name == "xtbridge" and fromlist and "native" in fromlist:
+                return self._build_xtbridge_bridge_module(
+                    orig_import, globals_dict, locals_dict, fromlist
+                )
             return orig_import(name, globals_dict, locals_dict, fromlist, level)
 
         return _standalone_import
@@ -965,6 +1034,30 @@ class NativeRunner:
             "cancelled_schedules": cancelled,
         }
 
+    def start_debug(
+        self,
+        *,
+        mode: str = "pdb",
+        breakpoints: list[dict[str, Any]] | None = None,
+        timeout: float = DEFAULT_DEBUG_TIMEOUT,
+        port: int = 0,
+    ) -> dict[str, Any]:
+        return self.debug_manager.start(
+            mode=mode,
+            breakpoints=breakpoints or (),
+            timeout=timeout,
+            port=port,
+        )
+
+    def set_debug_breakpoints(self, breakpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return self.debug_manager.set_breakpoints(breakpoints)
+
+    def stop_debug(self) -> dict[str, Any]:
+        return self.debug_manager.stop()
+
+    def debug_status(self) -> dict[str, Any]:
+        return self.debug_manager.status()
+
     def status(self) -> dict[str, Any]:
         gen = self._active_gen
         entry_obj = gen.entry_obj if gen is not None else None
@@ -992,6 +1085,7 @@ class NativeRunner:
             "consecutive_errors": self._consecutive_errors,
             "last_error": self._last_error,
             "log_seq": self._log_seq,
+            "debug": self.debug_manager.status(),
         }
 
     # ======================== 大 QMT 生命周期回调转发 ========================
@@ -1035,5 +1129,7 @@ class NativeRunner:
         self._run_guarded(callback_name, fn, self._active_proxy, *args)
 
     def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self.debug_manager.stop()
         with contextlib.suppress(Exception):
             self.reset()

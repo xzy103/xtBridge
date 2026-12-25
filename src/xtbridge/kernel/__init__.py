@@ -18,6 +18,7 @@ import sys
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from .pull_runner import PullRunner, mount_pull
 from .server import (
     SSE_BUFFER_MAX_EVENTS,
     SSE_HEARTBEAT_SEC,
@@ -29,7 +30,15 @@ from .server import (
 RUNTIMES_ATTR = "_xtbridge_runtimes"
 DEFAULT_MIRROR_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
-__all__ = ["RUNTIMES_ATTR", "KernelConfig", "KernelServer", "create_kernel", "mount"]
+__all__ = [
+    "RUNTIMES_ATTR",
+    "KernelConfig",
+    "KernelServer",
+    "PullRunner",
+    "create_kernel",
+    "mount",
+    "mount_pull",
+]
 
 
 def _resolve_qmt_python() -> str:
@@ -162,7 +171,6 @@ def create_kernel(
     token: str = "",
     allowed_ips: Iterable[str] = (),
     read_only: bool = False,
-    enable_native: bool = False,
     max_order_value: float = 0.0,
     max_order_volume: int = 0,
     max_orders_per_minute: int = 0,
@@ -189,7 +197,6 @@ def create_kernel(
         token=token,
         allowed_ips=ips,
         read_only=bool(read_only),
-        enable_native=bool(enable_native),
         max_order_value=max(0.0, float(max_order_value)),
         max_order_volume=max(0, int(max_order_volume)),
         max_orders_per_minute=max(0, int(max_orders_per_minute)),
@@ -217,6 +224,22 @@ def create_kernel(
     )
 
 
+def _resolve_backtest_pull_url(
+    pull_url: str,
+    allowed_ips: Iterable[str],
+    port: int,
+) -> str:
+    if pull_url.strip():
+        return pull_url.strip().rstrip("/")
+    concrete_ips = [
+        cleaned
+        for ip in allowed_ips
+        if (cleaned := str(ip).strip()) and cleaned not in ("0.0.0.0", "127.0.0.1")
+    ]
+    host = concrete_ips[0] if len(concrete_ips) == 1 else "127.0.0.1"
+    return f"http://{host}:{port}"
+
+
 def mount(
     target_globals: dict[str, Any],
     *,
@@ -226,7 +249,7 @@ def mount(
     token: str = "",
     allowed_ips: Iterable[str] = (),
     read_only: bool = False,
-    enable_native: bool = False,
+    pull_url: str = "",
     max_order_value: float = 0.0,
     max_order_volume: int = 0,
     max_orders_per_minute: int = 0,
@@ -246,18 +269,20 @@ def mount(
     datetime_fn: Callable[[], datetime.datetime] | None = None,
     _reloaded: bool = False,
 ) -> None:
-    """将 xtbridge 内核生命周期与回调入口挂载到大 QMT 策略全局命名空间。
+    """将统一 xtbridge 内核生命周期与回调入口挂载到大 QMT 策略全局命名空间。
 
-    ``account_ids`` 非空时同时具备交易与按需行情能力；留空时为独立纯行情或原生热重载实例。
+    不区分交易/数据/热重载内核角色，具体用途由调用方决定（不同实例只需保证 PORT 不冲突）：
+    - 实盘/模拟盘（``do_back_test=False``）：启动统一 HTTP/SSE 内核服务，同时支持交易、行情与热重载
+    - 模型研究/历史回测（``do_back_test=True``）：自动切换至 Pull 模式，启动时拉取外部最新策略执行
     """
     accts = _normalize_account_ids(account_ids)
+    ips_tuple = tuple(allowed_ips)
     kernel_kwargs: dict[str, Any] = {
         "account_ids": accts,
         "port": port,
         "token": token,
-        "allowed_ips": tuple(allowed_ips),
+        "allowed_ips": ips_tuple,
         "read_only": read_only,
-        "enable_native": enable_native,
         "max_order_value": max_order_value,
         "max_order_volume": max_order_volume,
         "max_orders_per_minute": max_orders_per_minute,
@@ -284,6 +309,7 @@ def mount(
         new_kernel.mount(
             target_globals,
             version=version,
+            pull_url=pull_url,
             skip_upgrade=True,
             mirror_url=mirror_url,
             _reloaded=True,
@@ -291,15 +317,36 @@ def mount(
         )
         return
 
-    # 在覆写生命周期回调前保留大 QMT 原始预注入符号快照，供原生热重载策略使用
+    # 在覆写生命周期回调前保留大 QMT 原始预注入符号快照，供原生热重载与回测 Pull 使用
     qmt_globals_snapshot = dict(target_globals)
     active_server: KernelServer | None = None
+    active_pull: PullRunner | None = None
 
     def _get_runtime() -> KernelServer | None:
         return active_server
 
     def init(ContextInfo: Any) -> None:
-        nonlocal active_server
+        nonlocal active_server, active_pull
+
+        # 模型研究 / 历史回测模式（do_back_test=True）：自动走 Pull-on-Start 拉取执行
+        if bool(getattr(ContextInfo, "do_back_test", False)):
+            _close_server(active_server)
+            active_server = None
+            resolved_url = _resolve_backtest_pull_url(pull_url, ips_tuple, port)
+            active_pull = PullRunner(
+                pull_url=resolved_url,
+                target_globals=target_globals,
+                qmt_globals_snapshot=qmt_globals_snapshot,
+                token=token,
+                read_only=read_only,
+                enable_audit_log=enable_audit_log,
+                audit_log_dir=audit_log_dir,
+                audit_echo=audit_echo,
+            )
+            active_pull.on_init(ContextInfo)
+            return
+
+        active_pull = None
         if accts:
             ContextInfo.account_id = accts[0]
             for aid in accts:
@@ -327,6 +374,9 @@ def mount(
         )
 
     def after_init(ContextInfo: Any) -> None:
+        if active_pull is not None:
+            active_pull.on_after_init(ContextInfo)
+            return
         if active_server is not None:
             active_server.on_after_init(ContextInfo)
 
@@ -339,27 +389,46 @@ def mount(
             srv.logger.error(f"poll_io error: {exc}")
 
     def handlebar(ContextInfo: Any) -> None:
+        if active_pull is not None:
+            active_pull.on_handlebar(ContextInfo)
+            return
         if active_server is not None:
             active_server.on_handlebar(ContextInfo)
 
     def stop(ContextInfo: Any) -> None:
-        nonlocal active_server
+        nonlocal active_server, active_pull
+        if active_pull is not None:
+            active_pull.on_stop(ContextInfo)
+            active_pull = None
+            return
         _close_server(active_server, log_prefix="stop")
         active_server = None
 
     def account_callback(ContextInfo: Any, accountInfo: Any) -> None:
+        if active_pull is not None:
+            active_pull.on_callback("account_callback", ContextInfo, accountInfo)
+            return
         if active_server is not None:
             active_server.on_account_callback(ContextInfo, accountInfo)
 
     def order_callback(ContextInfo: Any, orderInfo: Any) -> None:
+        if active_pull is not None:
+            active_pull.on_callback("order_callback", ContextInfo, orderInfo)
+            return
         if active_server is not None:
             active_server.on_order_callback(ContextInfo, orderInfo)
 
     def deal_callback(ContextInfo: Any, dealInfo: Any) -> None:
+        if active_pull is not None:
+            active_pull.on_callback("deal_callback", ContextInfo, dealInfo)
+            return
         if active_server is not None:
             active_server.on_deal_callback(ContextInfo, dealInfo)
 
     def position_callback(ContextInfo: Any, positionInfo: Any) -> None:
+        if active_pull is not None:
+            active_pull.on_callback("position_callback", ContextInfo, positionInfo)
+            return
         if active_server is not None:
             active_server.on_position_callback(ContextInfo, positionInfo)
 
@@ -368,6 +437,9 @@ def mount(
         passOrderInfo: Any,
         msg: str = "",
     ) -> None:
+        if active_pull is not None:
+            active_pull.on_callback("orderError_callback", ContextInfo, passOrderInfo, msg)
+            return
         if active_server is not None:
             active_server.on_order_error_callback(ContextInfo, passOrderInfo, msg)
 
@@ -376,6 +448,9 @@ def mount(
         cancelInfo: Any,
         msg: str = "",
     ) -> None:
+        if active_pull is not None:
+            active_pull.on_callback("cancelError_callback", ContextInfo, cancelInfo, msg)
+            return
         if active_server is not None:
             active_server.on_cancel_error_callback(ContextInfo, cancelInfo, msg)
 

@@ -1,4 +1,4 @@
-"""大 QMT 原生策略热重载 HTTP/SSE 客户端与源码打包工具（零第三方依赖）。"""
+"""大 QMT 原生策略热重载内部 HTTP/SSE 客户端与源码打包工具（零第三方依赖）。"""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from ..client import BridgeError, BridgeHttpClient, open_nodelay_connection
 logger = logging.getLogger("xtbridge.native")
 
 DEFAULT_NATIVE_PORT = 18768
+DEFAULT_PULL_PORT = 18769
 DEFAULT_DEPLOY_TIMEOUT = 15.0
 DEFAULT_SSE_READ_TIMEOUT = 25.0
 
@@ -44,7 +45,7 @@ _IGNORED_DIR_NAMES: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class NativeConfig:
-    """大 QMT 原生热重载客户端连接配置。"""
+    """大 QMT 原生热重载连接配置。"""
 
     ip: str
     port: int
@@ -70,17 +71,6 @@ class DeployResult:
     hook_error: str
     cancelled_schedules: int
     output: list[str]
-    elapsed_ms: float
-
-
-@dataclass(frozen=True)
-class EvalResult:
-    """远端代码片段求值响应结果。"""
-
-    ok: bool
-    result: str | None
-    output: list[str]
-    error: str
     elapsed_ms: float
 
 
@@ -115,8 +105,10 @@ def resolve_native_config(
     ip: str | None = None,
     port: int | None = None,
     token: str | None = None,
+    *,
+    default_port: int = DEFAULT_NATIVE_PORT,
 ) -> NativeConfig:
-    """按「显式传参 > 环境变量 > 全局 xtbridge 配置 > 默认值」解析原生热重载连接配置。"""
+    """按「显式传参 > 环境变量 > 全局 xtbridge 配置 > 默认值」解析连接配置。"""
     base = get_config()
     eff_ip = (ip or "").strip() or base.ip or DEFAULT_IP
     if port is not None:
@@ -124,7 +116,7 @@ def resolve_native_config(
             raise ValueError(f"port 必须为 1~65535 之间的整数: {port!r}")
         eff_port = port
     else:
-        eff_port = _parse_env_native_port() or DEFAULT_NATIVE_PORT
+        eff_port = _parse_env_native_port() or default_port
     eff_token = token if token is not None else base.token
     return NativeConfig(ip=eff_ip, port=eff_port, token=eff_token)
 
@@ -170,7 +162,7 @@ def collect_source_bundle(
     *,
     entry: str = "",
 ) -> tuple[dict[str, dict[str, str]], str]:
-    """收集单文件或项目目录的 Python 源码包，供 Push 热重载与未来回测 Pull 复用。"""
+    """收集单文件或项目目录的 Python 源码包，供实盘 Push 热重载与回测 Pull 共用。"""
     target_path = pathlib.Path(target).expanduser().resolve()
     if not target_path.exists():
         raise FileNotFoundError(f"目标路径不存在: {target_path}")
@@ -368,7 +360,7 @@ class NativeLogStream:
 
 
 class NativeClient:
-    """大 QMT 原生策略热重载 Python API 客户端。"""
+    """内部使用的原生热重载与调试控制 HTTP 客户端。"""
 
     def __init__(
         self,
@@ -382,7 +374,7 @@ class NativeClient:
         if not is_loopback_ip(self.config.ip) and not self.config.token:
             msg = (
                 f"安全警告: xtbridge.native 目标为非本机地址 ({self.config.ip}) 且未配置 token，"
-                "大 QMT 内核将在非本机无 Token 时拒绝启用原生代码热重载。"
+                "跨机访问强烈建议在内核与客户端同时配置 token。"
             )
             logger.warning(msg)
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
@@ -403,7 +395,7 @@ class NativeClient:
         self._http.close()
 
     def ping(self) -> dict[str, Any]:
-        return self._http.ping(warn_insecure=False)
+        return self._http.ping(warn_insecure=True)
 
     def health(self) -> dict[str, Any]:
         return self._http.health()
@@ -457,63 +449,57 @@ class NativeClient:
         mode: str = "hot",
         run_init: bool | None = None,
     ) -> DeployResult:
-        """推送本地单文件或项目目录到大 QMT 热重载。"""
         files, entry_mod = collect_source_bundle(target, entry=entry)
         return self.push_bundle(files, entry=entry_mod, mode=mode, run_init=run_init)
 
-    def push_code(
-        self,
-        code: str,
-        *,
-        entry: str = "strategy",
-        path: str = "<memory>",
-        mode: str = "hot",
-        run_init: bool | None = None,
-    ) -> DeployResult:
-        """直接推送内存源码字符串到大 QMT 热重载。"""
-        return self.push_bundle(
-            {entry: {"path": path, "code": code}},
-            entry=entry,
-            mode=mode,
-            run_init=run_init,
-        )
-
-    def eval(self, code: str, *, filename: str = "<native-eval>") -> EvalResult:
-        """在大 QMT 当前策略上下文中求值表达式或执行语句片段。"""
-        payload = self._http.request_json(
-            "POST",
-            "/v1/native/exec",
-            json_body={"code": code, "filename": filename},
-        )
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "native exec missing data")
-        return EvalResult(
-            ok=bool(data.get("ok", False)),
-            result=data.get("result"),
-            output=list(data.get("output") or []),
-            error=str(data.get("error", "")),
-            elapsed_ms=float(data.get("elapsed_ms", 0.0)),
-        )
-
-    def invoke(self, func_name: str) -> dict[str, Any]:
-        """手动触发远端已部署策略的指定函数（如 ``init`` / ``handlebar``）。"""
-        payload = self._http.request_json(
-            "POST",
-            "/v1/native/invoke",
-            json_body={"func": func_name},
-        )
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "native invoke missing data")
-        return data
-
     def reset(self) -> dict[str, Any]:
-        """卸载大 QMT 中当前运行的原生热重载策略并清理托管定时器。"""
         payload = self._http.request_json("POST", "/v1/native/reset", json_body={})
         data = payload.get("data")
         if not isinstance(data, dict):
             raise BridgeError("BAD_RESPONSE", "native reset missing data")
+        return data
+
+    def start_debug(
+        self,
+        *,
+        mode: str = "pdb",
+        breakpoints: list[dict[str, Any]] | None = None,
+        timeout: float = 60.0,
+        port: int = 0,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "mode": mode,
+            "breakpoints": breakpoints or [],
+            "timeout": float(timeout),
+            "port": int(port),
+        }
+        payload = self._http.request_json("POST", "/v1/native/debug/start", json_body=body)
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "native debug start missing data")
+        return data
+
+    def set_debug_breakpoints(self, breakpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        payload = self._http.request_json(
+            "POST",
+            "/v1/native/debug/breakpoints",
+            json_body={"breakpoints": breakpoints},
+        )
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "native debug breakpoints missing data")
+        return list(data.get("breakpoints") or [])
+
+    def stop_debug(self) -> dict[str, Any]:
+        payload = self._http.request_json("POST", "/v1/native/debug/stop", json_body={})
+        data = payload.get("data")
+        return data if isinstance(data, dict) else {}
+
+    def debug_status(self) -> dict[str, Any]:
+        payload = self._http.request_json("GET", "/v1/native/debug/status")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise BridgeError("BAD_RESPONSE", "native debug status missing data")
         return data
 
     def start_log_stream(
@@ -524,7 +510,6 @@ class NativeClient:
         on_restart: Callable[[str, str], None] | None = None,
         read_timeout: float = DEFAULT_SSE_READ_TIMEOUT,
     ) -> NativeLogStream:
-        """建立远端实时日志 SSE 流并返回 ``NativeLogStream``。"""
         stream = NativeLogStream(
             self.config,
             on_log=on_log,
@@ -534,14 +519,3 @@ class NativeClient:
         )
         stream.start()
         return stream
-
-
-def connect(
-    ip: str | None = None,
-    port: int | None = None,
-    token: str | None = None,
-    *,
-    timeout: float = DEFAULT_DEPLOY_TIMEOUT,
-) -> NativeClient:
-    """创建连接到大 QMT 原生热重载内核的 ``NativeClient``。"""
-    return NativeClient(ip=ip, port=port, token=token, timeout=timeout)

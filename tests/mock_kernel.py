@@ -540,6 +540,8 @@ class MockContextInfo:
     stockcode: str = "000001.SZ"
     period: str = "1d"
     barpos: int = 0
+    do_back_test: bool = False
+    _is_last_bar: bool = False
     set_account_calls: list[str] = field(default_factory=list)
     run_time_calls: list[tuple[str, str, str, str]] = field(default_factory=list)
     full_tick_calls: list[list[str]] = field(default_factory=list)
@@ -594,6 +596,9 @@ class MockContextInfo:
     def get_stock_name(self, stock: str) -> str:
         return f"名称_{stock}"
 
+    def is_last_bar(self) -> bool:
+        return self._is_last_bar
+
     def get_full_tick(self, code_list: list[str]) -> dict[str, Any]:
         self.full_tick_calls.append(list(code_list))
         return {code: {"lastPrice": 1.0} for code in code_list}
@@ -628,7 +633,6 @@ class MockQmtKernel:
         token: str = "",
         allowed_ips: tuple[str, ...] = (),
         read_only: bool = False,
-        enable_native: bool = False,
         extra_globals: dict[str, Any] | None = None,
         max_order_value: float = 0.0,
         max_order_volume: int = 0,
@@ -659,7 +663,6 @@ class MockQmtKernel:
         self.token = token
         self.allowed_ips = allowed_ips
         self.read_only = read_only
-        self.enable_native = enable_native
         self.extra_globals = dict(extra_globals) if extra_globals else {}
         self.max_order_value = max_order_value
         self.max_order_volume = max_order_volume
@@ -989,7 +992,6 @@ class MockQmtKernel:
             token=self.token,
             allowed_ips=self.allowed_ips,
             read_only=self.read_only,
-            enable_native=self.enable_native,
             max_order_value=self.max_order_value,
             max_order_volume=self.max_order_volume,
             max_orders_per_minute=self.max_orders_per_minute,

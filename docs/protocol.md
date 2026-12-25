@@ -7,7 +7,7 @@
 ### 1.1 传输与请求头
 
 - **基础协议**：`HTTP/1.1`（默认支持 `Keep-Alive`），建议客户端开启 `TCP_NODELAY`。
-- **请求体限制**：常规接口上限 `256 KiB`；开启 `ENABLE_NATIVE` 后 `/v1/native/*` 路由放宽至 `4 MiB`（超限返回 `413 BODY_TOO_LARGE`）；请求头上限 `32 KiB`。
+- **请求体限制**：常规接口上限 `256 KiB`；`/v1/native/*` 路由放宽至 `4 MiB`（超限返回 `413 BODY_TOO_LARGE`）；请求头上限 `32 KiB`。
 - **公共请求头**：
 
 | 请求头 | 是否必填 | 说明 |
@@ -71,10 +71,10 @@
 | `QMT_API_ERROR` | 200 | 调用大 QMT 内置交易函数失败或异常 |
 | `XTDATA_UNAVAILABLE` | 200 | 大 QMT 内置 `xtquant.xtdata` 加载失败 |
 | `XTDATA_API_ERROR` | 200 | 调用大 QMT 内置 `xtdata` 接口异常 |
-| `NATIVE_DISABLED` | 200 | 未开启 `ENABLE_NATIVE`，或因允许非本机访问且未配 `API_TOKEN` 被安全策略拒绝启用 |
 | `NATIVE_SYNTAX_ERROR` | 200 | 推送的原生策略代码存在语法错误（原子回滚，不影响旧版本运行） |
 | `NATIVE_DEPLOY_ERROR` | 200 | 原生策略顶层加载/导入异常（原子回滚，不影响旧版本运行） |
 | `NATIVE_INVOKE_ERROR` | 200 | 手动调用原生策略入口失败（尚未部署策略或目标函数不存在） |
+| `NATIVE_DEBUG_ERROR` | 200 | 远程调试会话启动失败或尚未开启调试会话 |
 
 ## 2. 健康检查与紧急控制端点
 
@@ -94,10 +94,11 @@
     "account_ids": ["8880001", "8880002"],
     "accounts_ready": {"8880001": true, "8880002": true},
     "account_statuses": {"8880001": 0, "8880002": 0},
-    "capabilities": ["trader", "xtdata"],
+    "capabilities": ["trader", "xtdata", "native"],
     "bind_host": "127.0.0.1",
     "insecure_open": false,
     "read_only": false,
+    "native_active": false,
     "trading_paused": false,
     "trader_active": true,
     "ready": true,
@@ -324,18 +325,33 @@ data: {"version":"0.1.1","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
 | `"dataframe"` | `"index"`, `"columns": [{"name", "data"}, ...]` | 列式表格，`index` 支持 `range` / `datetime` / `ndarray` / `values`，列 `data` 支持 `ndarray` / `datetime` / `str` / `json` |
 | `"series"` | `"name"`, `"index"`, `"data"` | 一维带索引序列 |
 
-## 6. 大 QMT 原生代码热重载端点（`/v1/native/*`）
+## 6. 大 QMT 原生代码热重载、远程调试与回测 Pull 端点
 
-以下端点仅在引导配置开启 `ENABLE_NATIVE = True` 且通过安全校验（仅本机监听，或已配置 `API_TOKEN`）时可用，否则统一返回 `NATIVE_DISABLED`。
+### 6.1 实盘热重载与远程调试（`/v1/native/*`）
+
+所有统一内核实例均直接支持以下端点，并与交易/行情共用同一套安全策略（`ALLOWED_IPS`、`API_TOKEN`、`Host`/`Origin` 与 `READ_ONLY`）：
 
 | 方法与路径 | 说明 | 请求体 / 响应要点 |
 | --- | --- | --- |
 | `POST /v1/native/deploy` | 原子部署单文件或多文件源码包 | 请求体：`{"files": {"mod": {"path": "...", "code": "..."}}, "entry": "mod", "mode": "hot"\|"reinit", "run_init": null}`；响应返回 `generation`、`code_hash`、`files`、`callbacks`、`hooks_called`、`hook_error`、`cancelled_schedules`、`output`、`elapsed_ms` |
 | `POST /v1/native/exec` | 在当前策略与 `ContextInfo` 上下文中求值/执行片段 | 请求体：`{"code": "...", "filename": "<native-eval>"}`；响应返回 `ok`、`result`、`output`、`error`、`elapsed_ms` |
 | `POST /v1/native/invoke` | 手动调用已部署策略的指定函数（如 `init` / `handlebar`） | 请求体：`{"func": "handlebar"}`；响应返回 `func`、`ok`、`result`、`error`、`elapsed_ms` |
-| `GET /v1/native/status` | 查询当前已部署策略状态 | 返回 `deployed`、`generation`、`deploy_count`、`entry`、`code_hash`、`files`、`callbacks`、`read_only`、`handlebar_count`、`registered_run_times`、`scheduled_count`、`circuit_open`、`last_error`、`log_seq` |
+| `GET /v1/native/status` | 查询当前已部署策略及调试状态 | 返回 `deployed`、`generation`、`deploy_count`、`entry`、`code_hash`、`files`、`callbacks`、`read_only`、`handlebar_count`、`registered_run_times`、`scheduled_count`、`circuit_open`、`last_error`、`log_seq`、`debug` |
 | `POST /v1/native/reset` | 卸载当前策略并清理托管定时器 | 响应返回 `stopped`、`cancelled_schedules` |
-| `GET /v1/native/logs` | 实时日志 SSE 流（支持 `Last-Event-ID: {boot_id}-n{seq}` 增量回放） | 首帧 `event: hello` 携带 `boot_id`、`gap`、`status`；日志帧 `event: log` 携带 `seq`、`level`、`source`、`text`、`generation`、`ts` |
+| `GET /v1/native/logs` | 实时日志 SSE 流（支持 `Last-Event-ID: {boot_id}-n{seq}` 增量回放） | 首帧 `event: hello` 携带 `boot_id`、`gap`、`status`；日志帧 `event: log` 携带 `seq`、`level`（含 `stdout` / `snapshot` / `error` 等）、`source`、`text`、`generation`、`ts` |
+| `POST /v1/native/debug/start` | 启动会话级远程调试（独立 TCP Socket） | 请求体：`{"mode": "pdb"\|"dap", "breakpoints": [{"file": "...", "line": 10}], "timeout": 60.0, "port": 0}`；返回 `session_id`、`mode`、`host`、`port`、`token`、`timeout`、`breakpoints`、`warning` |
+| `POST /v1/native/debug/breakpoints` | 动态更新远程调试断点列表 | 请求体：`{"breakpoints": [{"file": "...", "line": 10, "condition": "..."}]}`；返回各断点 `verified` 状态 |
+| `POST /v1/native/debug/stop` | 停止远程调试会话并恢复执行 | 清理全部断点、释放独立 Socket 并唤醒暂停中的主线程 |
+| `GET /v1/native/debug/status` | 查询当前调试会话状态 | 返回 `active`、`mode`、`host`、`port`、`paused`、`client_connected`、`timeout`、`breakpoints` |
+
+### 6.2 历史回测 Pull 代码服务（外部调用侧暴露 `/v1/pull/*`）
+
+当外部策略脚本以 `native.run(backtest=True, port=18769)` 启动本地代码服务后，大 QMT 回测（`do_back_test=True` 或 `mount_pull`）反向调用以下端点：
+
+| 方法与路径 | 说明 | 请求 / 响应要点 |
+| --- | --- | --- |
+| `GET /v1/pull/bundle` | 大 QMT `init()` 同步拉取最新源码包 | 校验可选 `X-Bridge-Token`；返回 `{"ok": true, "data": {"entry", "files", "code_hash", "ts"}}` |
+| `POST /v1/pull/logs` | 大 QMT 回测批量上报日志、快照与汇总 | 请求体：`{"logs": [...], "done": false\|true, "summary": {...}}` |
 
 ## 7. 跨语言接入建议
 

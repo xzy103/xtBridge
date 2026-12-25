@@ -218,8 +218,8 @@ def test_dual_instances_isolated_and_pure_xtdata_rejects_trader() -> None:
         assert trader_kernel.port != data_kernel.port
         assert trader_kernel.server is not None and data_kernel.server is not None
         assert trader_kernel.server.boot_id != data_kernel.server.boot_id
-        assert trader_kernel.server.capabilities == ["trader", "xtdata"]
-        assert data_kernel.server.capabilities == ["xtdata"]
+        assert trader_kernel.server.capabilities == ["trader", "xtdata", "native"]
+        assert data_kernel.server.capabilities == ["xtdata", "native"]
         assert data_kernel.ctx.account_id == ""
 
         # XtQuantTrader 误连纯行情实例应明确失败

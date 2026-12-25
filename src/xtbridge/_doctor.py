@@ -173,7 +173,7 @@ def _print_health_details(
     )
 
     trader = health.get("trader")
-    if isinstance(trader, dict):
+    if isinstance(trader, dict) and (expect_cap == "trader" or health.get("trader_active")):
         _print_trader_details(trader, report)
 
     xtdata_info = health.get("xtdata")
@@ -185,8 +185,6 @@ def _print_health_details(
             f"data_sse={xtdata_info.get('data_sse_clients', 0)}"
         )
 
-    if disabled_reason := health.get("native_disabled_reason"):
-        report.warn(f"{label} 原生热重载已拒绝启用: {disabled_reason}")
     native_info = health.get("native")
     if isinstance(native_info, dict):
         report.info(

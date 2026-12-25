@@ -21,8 +21,7 @@ from typing import Any
 def _qmt_only(name: str) -> Any:
     raise RuntimeError(
         f"{name}() 仅可在大 QMT 原生策略环境中执行，"
-        "请通过 `xtbridge native push/watch` 或 "
-        "`xtbridge.native.connect().push()` 推送至大 QMT 运行。"
+        "请在策略脚本顶部调用 `xtbridge.native.run(...)` 推送至大 QMT 运行。"
     )
 
 
@@ -586,6 +585,11 @@ class CPositionDetail:
 # ======================== 大 QMT 常用全局内置函数声明 ========================
 
 
+def snapshot(data: Any, label: str = "") -> None:
+    """非阻塞变量快照探针：在大 QMT 策略中将局部变量（如 ``locals()``）实时输出至外部终端。"""
+    _qmt_only("snapshot")
+
+
 def passorder(
     opType: int,
     orderType: int,
@@ -801,5 +805,6 @@ __all__ = [
     "sell_close_ydayfirst",
     "sell_open",
     "smart_algo_passorder",
+    "snapshot",
     "timetag_to_datetime",
 ]

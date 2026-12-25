@@ -11,13 +11,12 @@ from collections.abc import Sequence
 BOOTSTRAP_SCRIPT = r"""#coding:gbk
 
 # --------------- 配置区 ---------------
-ACCOUNT_IDS = ["你的资金账号"]  # 股票资金账号列表，支持多账号如 ["8880001", "8880002"]；纯行情或原生热重载实例留空 []
+ACCOUNT_IDS = ["你的资金账号"]  # 股票资金账号列表，支持多账号
 XTBRIDGE_VERSION = "latest"    # "" 或 "latest" 每次启动拉取最新；指定版本如 "0.1.0" 已匹配则跳过拉取
-PORT = 18766                   # 交易实例默认 18766；独立行情实例建议 18767；原生热重载实例建议独立端口如 18768
-API_TOKEN = ""                 # 默认留空不鉴权；跨机实盘建议设为强随机令牌；开启原生热重载且非本机访问时必填
+PORT = 18766                   # 监听端口；同一大 QMT 内可并行多个内核实例 PORT 不能相同
+API_TOKEN = ""                 # 默认留空不鉴权；跨机访问强烈建议设为强随机令牌
 ALLOWED_IPS = []               # 允许连接的 IP 列表；[] 仅本机，["0.0.0.0"] 不限制
-READ_ONLY = False              # 只读模式：True 时禁止报单与撤单（原生策略下单也会拦截）
-ENABLE_NATIVE = False          # 大 QMT 原生代码热重载开关
+READ_ONLY = False              # 只读模式：True 时禁止报单与撤单
 # 轻量风控闸门（0 表示不限制）
 MAX_ORDER_VALUE = 0.0          # 单笔下单金额上限（元），如 50000.0
 MAX_ORDER_VOLUME = 0           # 单笔下单股数上限，如 10000
@@ -51,7 +50,6 @@ _k.mount(
     token=API_TOKEN,
     allowed_ips=ALLOWED_IPS,
     read_only=READ_ONLY,
-    enable_native=ENABLE_NATIVE,
     max_order_value=MAX_ORDER_VALUE,
     max_order_volume=MAX_ORDER_VOLUME,
     max_orders_per_minute=MAX_ORDERS_PER_MINUTE,
@@ -77,13 +75,12 @@ _CLI_USAGE = (
     "用法:\n"
     "  xtbridge bootstrap            打印大 QMT 内核引导脚本\n"
     "  xtbridge doctor [选项]        检查内核连通性、安全配置与运行健康状态\n"
-    "  xtbridge dry-run [选项]       启动离线仿真大 QMT 网关\n"
-    "  xtbridge native <子命令>      大 QMT 原生代码热重载（watch/push/shell/invoke/status/reset）"
+    "  xtbridge dry-run [选项]       启动离线仿真大 QMT 网关"
 )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI 入口：``xtbridge bootstrap`` / ``doctor`` / ``dry-run`` / ``native``。"""
+    """CLI 入口：``xtbridge bootstrap`` / ``doctor`` / ``dry-run``。"""
     args = list(sys.argv[1:] if argv is None else argv)
     match args:
         case [] | ["bootstrap"]:
@@ -97,17 +94,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .dry_run import run_dry_run
 
             return run_dry_run(rest)
-        case ["native", *rest]:
-            from .native.cli import run_native_cli
-
-            return run_native_cli(rest)
         case ["-h" | "--help"]:
             print(_CLI_USAGE)
             return 0
         case _:
             print(
                 f"未知参数: {' '.join(args)}"
-                "（用法: xtbridge bootstrap | xtbridge doctor | xtbridge dry-run | xtbridge native）",
+                "（用法: xtbridge bootstrap | xtbridge doctor | xtbridge dry-run）",
                 file=sys.stderr,
             )
             return 2

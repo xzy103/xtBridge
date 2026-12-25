@@ -1,4 +1,4 @@
-"""纯标准库跨平台文件监听与自动热重载器。"""
+"""纯标准库跨平台文件监听与自动热重载器（内部模块）。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from collections.abc import Callable
 from typing import TextIO
 
 from ..client import BridgeError
-from .client import (
+from ._client import (
     _IGNORED_DIR_NAMES,
     DeployResult,
     NativeClient,
@@ -55,10 +55,11 @@ def format_log_event(ev: NativeLogEvent) -> str:
         if ev.ts > 0
         else "--:--:--.---"
     )
-    tag = ev.level.upper()
     if ev.level == "stdout":
         return f"[{dt}] {ev.text}"
-    return f"[{dt}] [{tag}:{ev.source}] {ev.text}"
+    if ev.level == "snapshot":
+        return f"[{dt}] [SNAPSHOT:{ev.source}] {ev.text}"
+    return f"[{dt}] [{ev.level.upper()}:{ev.source}] {ev.text}"
 
 
 class NativeWatcher:
@@ -136,7 +137,7 @@ class NativeWatcher:
             self._log_stream.stop()
             self._log_stream = None
 
-    def run(self) -> int:
+    def run(self, *, initial_push: bool = True) -> int:
         """阻塞运行监听循环，直到收到 ``KeyboardInterrupt`` 或外部调用 ``stop()``。"""
         self._stop_event.clear()
         self._write_line(
@@ -151,7 +152,8 @@ class NativeWatcher:
             self._log_stream.wait_connected(timeout=2.0)
 
         prev_snap = _snapshot_tree(self.target)
-        self.push_once(reason="initial")
+        if initial_push:
+            self.push_once(reason="initial")
 
         pending_change_at: float | None = None
         try:

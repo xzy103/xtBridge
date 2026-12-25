@@ -129,7 +129,6 @@ class KernelConfig:
     token: str = ""
     allowed_ips: frozenset[str] = field(default_factory=frozenset)
     read_only: bool = False
-    enable_native: bool = False
     max_order_value: float = 0.0
     max_order_volume: int = 0
     max_orders_per_minute: int = 0
@@ -369,7 +368,9 @@ class KernelServer:
         self.account_ids: tuple[str, ...] = _normalize_account_ids(config.account_ids)
         self._account_id_set: frozenset[str] = frozenset(self.account_ids)
         self.has_trader: bool = bool(self.account_ids)
-        self.capabilities: list[str] = ["trader", "xtdata"] if self.has_trader else ["xtdata"]
+        self.capabilities: list[str] = (
+            ["trader", "xtdata", "native"] if self.has_trader else ["xtdata", "native"]
+        )
         self._passorder_fn = passorder_fn
         self._cancel_fn = cancel_fn
         self._get_trade_detail_data_fn = get_trade_detail_data_fn
@@ -397,16 +398,8 @@ class KernelServer:
             config.allowed_ips
         )
         self.insecure_open: bool = self.allow_all_ips and not config.token
-        self.native_enabled: bool = False
-        self.native_disabled_reason: str = ""
-        if config.enable_native:
-            if self.bind_host != "127.0.0.1" and not config.token:
-                self.native_disabled_reason = (
-                    "ALLOWED_IPS 允许非本机访问且未配置 API_TOKEN，已拒绝启用 ENABLE_NATIVE"
-                )
-            else:
-                self.native_enabled = True
-                self.capabilities.append("native")
+        self.native_active: bool = False
+        self._native_ignored_accounts_logged: bool = False
         self.native_sse_conns: set[_Conn] = set()
         self.native_runner: NativeRunner | None = None
         self.trading_paused: bool = False
@@ -482,25 +475,21 @@ class KernelServer:
             raise
 
         self.boot_id = f"{int(self._now_fn() * 1000)}-{self.bound_port}"
-        if self.native_disabled_reason:
-            self.logger.error(f"security reject: {self.native_disabled_reason}")
-        elif self.native_enabled:
-            self.native_runner = NativeRunner(
-                boot_id=self.boot_id,
-                instance_tag=str(self.bound_port),
-                target_globals=target_globals if target_globals is not None else {},
-                qmt_globals_snapshot=(
-                    qmt_globals_snapshot if qmt_globals_snapshot is not None else {}
-                ),
-                read_only=config.read_only,
-                logger=self.logger,
-                log_buffer_size=config.native_log_buffer_size,
-                now_fn=self._now_fn,
-                on_log=self._broadcast_native_sse,
-            )
-            self.logger.info(
-                f"native hot-reload enabled on port={self.bound_port} read_only={config.read_only}"
-            )
+        self.native_runner = NativeRunner(
+            boot_id=self.boot_id,
+            instance_tag=str(self.bound_port),
+            target_globals=target_globals if target_globals is not None else {},
+            qmt_globals_snapshot=(qmt_globals_snapshot if qmt_globals_snapshot is not None else {}),
+            read_only=config.read_only,
+            logger=self.logger,
+            log_buffer_size=config.native_log_buffer_size,
+            now_fn=self._now_fn,
+            on_log=self._broadcast_native_sse,
+            debug_bind_host=self.bind_host,
+            debug_allowed_ips=self.effective_allowed_ips,
+            debug_allow_all_ips=self.allow_all_ips,
+            has_live_accounts=self.has_trader,
+        )
         if self.insecure_open:
             self.logger.warning(
                 f"security warning: ALLOWED_IPS 包含 0.0.0.0 且未配置 API_TOKEN，"
@@ -509,8 +498,8 @@ class KernelServer:
             )
         if config.read_only:
             self.logger.info(f"kernel running in READ_ONLY mode (port={self.bound_port})")
-        if not self.has_trader and not self.native_enabled:
-            # 纯行情实例在后台线程预热导入 xtquant.xtdata，避免首条查询等待冷启动
+        if not self.has_trader:
+            # 未配置资金账号时在后台线程预热导入 xtquant.xtdata，避免首条查询等待冷启动
             self.data_service.prewarm()
 
     @property
@@ -707,11 +696,7 @@ class KernelServer:
             return
 
         conn.recv_buf.extend(chunk)
-        max_buf_body = (
-            max(self.config.max_body_bytes, self.config.native_max_body_bytes)
-            if self.native_enabled
-            else self.config.max_body_bytes
-        )
+        max_buf_body = max(self.config.max_body_bytes, self.config.native_max_body_bytes)
         if len(conn.recv_buf) > max_buf_body + MAX_HEADER_BYTES:
             self._send_err(conn, 413, "BODY_TOO_LARGE", "request body exceeds limit", close=True)
             return
@@ -749,7 +734,7 @@ class KernelServer:
             req_path = urllib.parse.urlsplit(target).path
             body_limit = (
                 self.config.native_max_body_bytes
-                if (self.native_enabled and req_path.startswith("/v1/native/"))
+                if req_path.startswith("/v1/native/")
                 else self.config.max_body_bytes
             )
             if "content-length" in headers:
@@ -859,6 +844,24 @@ class KernelServer:
         if not self._data_used:
             self._data_used = True
             self._check_shared_usage()
+
+    def _mark_native_used(self) -> None:
+        if not self.native_active:
+            self.native_active = True
+            if (
+                self.has_trader
+                and not self.trader_active
+                and not self._native_ignored_accounts_logged
+            ):
+                self._native_ignored_accounts_logged = True
+                self.logger.info(
+                    "kernel acting as native hot-reload runtime; "
+                    f"ignoring configured ACCOUNT_IDS={list(self.account_ids)}"
+                )
+
+    @property
+    def _trader_callbacks_active(self) -> bool:
+        return self.has_trader and not (self.native_active and not self.trader_active)
 
     def _check_shared_usage(self) -> None:
         if self.has_trader and self.trader_active and self._data_used and not self._shared_warned:
@@ -1139,26 +1142,68 @@ class KernelServer:
         *,
         close: bool,
     ) -> None:
-        if not self.native_enabled or self.native_runner is None:
-            msg = self.native_disabled_reason or "ENABLE_NATIVE is disabled on this kernel"
-            self._send_err(conn, 200, "NATIVE_DISABLED", msg, close=close)
-            return
-
+        assert self.native_runner is not None
         match (method, path):
             case ("GET", "/v1/native/status"):
                 self._send_ok(conn, self.native_runner.status(), close=close)
             case ("GET", "/v1/native/logs"):
                 self._handle_native_logs_sse(conn, headers)
             case ("POST", "/v1/native/deploy"):
+                self._mark_native_used()
                 self._handle_native_deploy(conn, body, close=close)
             case ("POST", "/v1/native/exec"):
+                self._mark_native_used()
                 self._handle_native_exec(conn, body, close=close)
             case ("POST", "/v1/native/invoke"):
+                self._mark_native_used()
                 self._handle_native_invoke(conn, body, close=close)
             case ("POST", "/v1/native/reset"):
                 self._send_ok(conn, self.native_runner.reset(), close=close)
+            case ("POST", "/v1/native/debug/start"):
+                self._mark_native_used()
+                self._handle_native_debug_start(conn, body, close=close)
+            case ("POST", "/v1/native/debug/breakpoints"):
+                self._handle_native_debug_breakpoints(conn, body, close=close)
+            case ("POST", "/v1/native/debug/stop"):
+                self._send_ok(conn, self.native_runner.stop_debug(), close=close)
+            case ("GET", "/v1/native/debug/status"):
+                self._send_ok(conn, self.native_runner.debug_status(), close=close)
             case _:
                 self._send_err(conn, 404, "NOT_FOUND", f"not found: {method} {path}", close=close)
+
+    def _handle_native_debug_start(self, conn: _Conn, body: bytes, *, close: bool) -> None:
+        assert self.native_runner is not None
+        if (req := self._parse_json_or_error(conn, body, allow_empty=True, close=close)) is None:
+            return
+        mode = str(req.get("mode", "pdb")).strip().lower() or "pdb"
+        raw_bps = req.get("breakpoints")
+        bps = list(raw_bps) if isinstance(raw_bps, list) else []
+        try:
+            timeout = float(req.get("timeout", 60.0))
+            port = int(req.get("port", 0))
+            info = self.native_runner.start_debug(
+                mode=mode,
+                breakpoints=bps,
+                timeout=timeout,
+                port=port,
+            )
+        except (ValueError, OSError) as exc:
+            self._send_err(conn, 200, "NATIVE_DEBUG_ERROR", str(exc), close=close)
+            return
+        self._send_ok(conn, info, close=close)
+
+    def _handle_native_debug_breakpoints(self, conn: _Conn, body: bytes, *, close: bool) -> None:
+        assert self.native_runner is not None
+        if (req := self._parse_json_or_error(conn, body, allow_empty=True, close=close)) is None:
+            return
+        raw_bps = req.get("breakpoints")
+        bps = list(raw_bps) if isinstance(raw_bps, list) else []
+        try:
+            res = self.native_runner.set_debug_breakpoints(bps)
+        except RuntimeError as exc:
+            self._send_err(conn, 200, "NATIVE_DEBUG_ERROR", str(exc), close=close)
+            return
+        self._send_ok(conn, {"breakpoints": res}, close=close)
 
     def _handle_native_logs_sse(self, conn: _Conn, headers: dict[str, str]) -> None:
         assert self.native_runner is not None
@@ -1263,8 +1308,7 @@ class KernelServer:
                     "bind_host": self.bind_host,
                     "insecure_open": self.insecure_open,
                     "read_only": self.config.read_only,
-                    "native_enabled": self.native_enabled,
-                    "native_disabled_reason": self.native_disabled_reason,
+                    "native_active": self.native_active,
                     "trading_paused": self.trading_paused,
                     "trader_active": self.trader_active,
                     "ready": self.ready,
@@ -1332,8 +1376,8 @@ class KernelServer:
             "port": self.bound_port,
             "insecure_open": self.insecure_open,
             "read_only": self.config.read_only,
-            "native_enabled": self.native_enabled,
-            "native_disabled_reason": self.native_disabled_reason,
+            "trader_active": self.trader_active,
+            "native_active": self.native_active,
             "trading_paused": self.trading_paused,
             "shared_warning": self._shared_warned,
             "poll": {
@@ -2456,7 +2500,7 @@ class KernelServer:
 
     def _maintenance(self, now_mono: float) -> None:
         if (
-            self.has_trader
+            self._trader_callbacks_active
             and not self.ready
             and now_mono - self._last_recovery_check_mono >= RECOVERY_CHECK_INTERVAL
         ):
@@ -2519,7 +2563,7 @@ class KernelServer:
         self.active_ctx = ctx
         if self.native_runner is not None:
             self.native_runner.dispatch_callback("account_callback", ctx, account_info)
-        if not self.has_trader:
+        if not self._trader_callbacks_active:
             return
         try:
             acct_id = self._resolve_obj_account(account_info)
@@ -2562,7 +2606,7 @@ class KernelServer:
         self.active_ctx = ctx
         if self.native_runner is not None:
             self.native_runner.dispatch_callback("order_callback", ctx, order_info)
-        if not self.has_trader:
+        if not self._trader_callbacks_active:
             return
         try:
             acct_id = self._resolve_obj_account(order_info)
@@ -2637,7 +2681,7 @@ class KernelServer:
         self.active_ctx = ctx
         if self.native_runner is not None:
             self.native_runner.dispatch_callback("deal_callback", ctx, deal_info)
-        if not self.has_trader:
+        if not self._trader_callbacks_active:
             return
         try:
             acct_id = self._resolve_obj_account(deal_info)
@@ -2660,7 +2704,7 @@ class KernelServer:
         self.active_ctx = ctx
         if self.native_runner is not None:
             self.native_runner.dispatch_callback("position_callback", ctx, position_info)
-        if not self.has_trader:
+        if not self._trader_callbacks_active:
             return
         try:
             acct_id = self._resolve_obj_account(position_info)
@@ -2685,7 +2729,7 @@ class KernelServer:
         self.active_ctx = ctx
         if self.native_runner is not None:
             self.native_runner.dispatch_callback("orderError_callback", ctx, pass_order_info, msg)
-        if not self.has_trader:
+        if not self._trader_callbacks_active:
             return
         try:
             raw_acct_id, parsed_id, remark, stock_code = mapper.extract_order_error_identity(
@@ -2778,7 +2822,7 @@ class KernelServer:
         self.active_ctx = ctx
         if self.native_runner is not None:
             self.native_runner.dispatch_callback("cancelError_callback", ctx, cancel_info, msg)
-        if not self.has_trader:
+        if not self._trader_callbacks_active:
             return
         try:
             raw_acct_id, parsed_id, order_sysid, market = mapper.extract_cancel_error_identity(
