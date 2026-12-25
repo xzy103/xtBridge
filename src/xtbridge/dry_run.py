@@ -611,10 +611,6 @@ class DryRunEnv:
         token: str = "",
         allowed_ips: Sequence[str] = (),
         read_only: bool = False,
-        max_order_value: float = 0.0,
-        max_order_volume: int = 0,
-        max_orders_per_minute: int = 0,
-        max_orders_per_day: int = 0,
         poll_interval_sec: float = 0.01,
         order_delay_sec: float = 0.02,
         cancel_delay_sec: float = 0.02,
@@ -626,10 +622,6 @@ class DryRunEnv:
         self.token = str(token)
         self.allowed_ips = tuple(allowed_ips)
         self.read_only = bool(read_only)
-        self.max_order_value = float(max_order_value)
-        self.max_order_volume = int(max_order_volume)
-        self.max_orders_per_minute = int(max_orders_per_minute)
-        self.max_orders_per_day = int(max_orders_per_day)
         self.auto_fill = bool(auto_fill)
         self.commission_rate = max(0.0, float(commission_rate))
         self.t_plus_one = bool(t_plus_one)
@@ -1175,10 +1167,6 @@ class DryRunEnv:
             token=self.token,
             allowed_ips=self.allowed_ips,
             read_only=self.read_only,
-            max_order_value=self.max_order_value,
-            max_order_volume=self.max_order_volume,
-            max_orders_per_minute=self.max_orders_per_minute,
-            max_orders_per_day=self.max_orders_per_day,
             skip_upgrade=True,
             enable_audit_log=False,
             audit_echo=False,
@@ -1390,10 +1378,6 @@ def dry_run(
     token: str = "",
     allowed_ips: Sequence[str] = (),
     read_only: bool = False,
-    max_order_value: float = 0.0,
-    max_order_volume: int = 0,
-    max_orders_per_minute: int = 0,
-    max_orders_per_day: int = 0,
     auto_connect: bool = True,
 ) -> DryRunEnv:
     """启动本地离线 ``dry-run`` 仿真大 QMT 内核并返回控制句柄。
@@ -1413,10 +1397,6 @@ def dry_run(
         token=token,
         allowed_ips=allowed_ips,
         read_only=read_only,
-        max_order_value=max_order_value,
-        max_order_volume=max_order_volume,
-        max_orders_per_minute=max_orders_per_minute,
-        max_orders_per_day=max_orders_per_day,
         auto_connect=auto_connect,
     )
     return env.start()
@@ -1483,10 +1463,6 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         default=False,
         help="启用只读模式（禁止报单与撤单）",
     )
-    parser.add_argument("--max-order-value", type=float, default=0.0, help="单笔金额上限")
-    parser.add_argument("--max-order-volume", type=int, default=0, help="单笔股数上限")
-    parser.add_argument("--max-orders-per-minute", type=int, default=0, help="每分钟下单上限")
-    parser.add_argument("--max-orders-per-day", type=int, default=0, help="当日下单总上限")
     return parser
 
 
@@ -1520,10 +1496,6 @@ def run_dry_run(argv: Sequence[str] | None = None) -> int:
         token=ns.token,
         allowed_ips=tuple(ns.allowed_ip or ()),
         read_only=bool(ns.read_only),
-        max_order_value=ns.max_order_value,
-        max_order_volume=ns.max_order_volume,
-        max_orders_per_minute=ns.max_orders_per_minute,
-        max_orders_per_day=ns.max_orders_per_day,
         auto_connect=False,
     )
 

@@ -39,8 +39,8 @@
 // 失败
 {
   "ok": false,
-  "code": "RISK_REJECTED",
-  "msg": "order_volume 20000 exceeds max_order_volume 10000",
+  "code": "READ_ONLY",
+  "msg": "kernel is in read-only mode",
   "ts": 1735000000.123
 }
 ```
@@ -66,7 +66,6 @@
 | `BOOT_ID_MISMATCH` | 200 | 幂等重试时内核已重启或跨日（`expected_boot_id` 不匹配），拒绝重发 |
 | `READ_ONLY` | 200 | 内核处于 `READ_ONLY=True` 只读模式，禁止报单、撤单与全撤 |
 | `TRADING_PAUSED` | 200 | 管理员已通过 `/v1/admin/pause` 暂停新下单 |
-| `RISK_REJECTED` | 200 | 触发单笔金额、股数或频次上限风控 |
 | `ORDER_REJECTED` | 200 | 柜台或大 QMT 本地拒单（若已分配单号，`data` 携带 `{"order_id": ...}`） |
 | `QMT_API_ERROR` | 200 | 调用大 QMT 内置交易函数失败或异常 |
 | `XTDATA_UNAVAILABLE` | 200 | 大 QMT 内置 `xtquant.xtdata` 加载失败 |
@@ -120,7 +119,7 @@
 
 - 基础信息：`version`、`boot_id`、`uptime`、`capabilities`、`bind_host`、`port`、`insecure_open`、`read_only`、`trading_paused`、`shared_warning`。
 - `poll`：`count`、`last_ms`、`max_ms`。
-- `trader`（纯行情实例为 `null`）：`account_ids`、`ready`、`trading_date`、`accounts`（各账号的 `status`、`ready`、`tracked_orders`、`pending_cancels`）、`sse_clients`、`sse_buffer_len`、`last_seq`、`tracked_orders`、`pending_http_acks`、`pending_cancels`、`last_callbacks`、`risk`（风控限额配置与当日/近 1 分钟下单、拒单统计）。
+- `trader`（纯行情实例为 `null`）：`account_ids`、`ready`、`trading_date`、`accounts`（各账号的 `status`、`ready`、`tracked_orders`、`pending_cancels`）、`sse_clients`、`sse_buffer_len`、`last_seq`、`tracked_orders`、`pending_http_acks`、`pending_cancels`、`last_callbacks`。
 - `xtdata`：`ready`、`queue_depth`、`queue_max`、`active_subscriptions`、`data_sse_clients`、`grace_clients`。
 
 ### 2.3 `POST /v1/admin/pause`
@@ -346,7 +345,7 @@ data: {"version":"0.1.1","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
 
 ### 6.2 历史回测 Pull 代码服务（外部调用侧暴露 `/v1/pull/*`）
 
-当外部策略脚本以 `native.run(backtest=True, port=18769)` 启动本地代码服务后，大 QMT 回测（`do_back_test=True` 或 `mount_pull`）反向调用以下端点：
+当外部策略脚本以 `native.run(backtest=True)`（默认端口 `18766`，多内核时可指定 `port=...`）启动本地代码服务后，大 QMT 回测（`do_back_test=True` 或 `mount_pull`）反向调用以下端点：
 
 | 方法与路径 | 说明 | 请求 / 响应要点 |
 | --- | --- | --- |

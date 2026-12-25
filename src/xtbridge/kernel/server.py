@@ -129,10 +129,6 @@ class KernelConfig:
     token: str = ""
     allowed_ips: frozenset[str] = field(default_factory=frozenset)
     read_only: bool = False
-    max_order_value: float = 0.0
-    max_order_volume: int = 0
-    max_orders_per_minute: int = 0
-    max_orders_per_day: int = 0
     poll_interval: str = "10nMilliSecond"
     pending_cancel_timeout: float = 10.0
     max_body_bytes: int = MAX_BODY_BYTES
@@ -403,9 +399,6 @@ class KernelServer:
         self.native_sse_conns: set[_Conn] = set()
         self.native_runner: NativeRunner | None = None
         self.trading_paused: bool = False
-        self._order_timestamps_mono: collections.deque[float] = collections.deque()
-        self._orders_today_count: int = 0
-        self._risk_rejected_count: int = 0
         self._last_callback_ts: dict[str, float] = {}
         self._cancel_req_by_order: collections.OrderedDict[tuple[str, int], str] = (
             collections.OrderedDict()
@@ -1323,17 +1316,10 @@ class KernelServer:
             )
         self._send_ok(conn, data, close=close)
 
-    def _prune_order_minute_window(self, now_mono: float) -> int:
-        cutoff = now_mono - 60.0
-        while self._order_timestamps_mono and self._order_timestamps_mono[0] <= cutoff:
-            self._order_timestamps_mono.popleft()
-        return len(self._order_timestamps_mono)
-
     def _handle_health(self, conn: _Conn, *, close: bool) -> None:
         now_mono = self._mono_fn()
         trader_info: dict[str, Any] | None = None
         if self.has_trader:
-            orders_last_min = self._prune_order_minute_window(now_mono)
             accounts_detail = {
                 aid: {
                     "status": self.account_statuses[aid],
@@ -1357,15 +1343,6 @@ class KernelServer:
                     len(reg.pending_cancels) for reg in self.registries.values()
                 ),
                 "last_callbacks": dict(self._last_callback_ts),
-                "risk": {
-                    "max_order_value": self.config.max_order_value,
-                    "max_order_volume": self.config.max_order_volume,
-                    "max_orders_per_minute": self.config.max_orders_per_minute,
-                    "max_orders_per_day": self.config.max_orders_per_day,
-                    "orders_today": self._orders_today_count,
-                    "orders_last_minute": orders_last_min,
-                    "rejected_count": self._risk_rejected_count,
-                },
             }
         data = {
             "version": self.version,
@@ -1873,18 +1850,15 @@ class KernelServer:
         order_type: int,
         price_type: int,
         price: float,
-    ) -> tuple[float, float]:
-        """预热市价行情并补齐沪/北市价单保护限价，返回 ``(effective_price, ref_price)``。"""
+    ) -> float:
+        """预热市价行情并补齐沪/北市价单保护限价，返回最终委托价。"""
         if price_type == _xtconst.FIX_PRICE:
-            return price, price
+            return price
 
-        tick_price = 0.0
         get_tick = getattr(self.active_ctx, "get_full_tick", None)
         if callable(get_tick):
             with contextlib.suppress(Exception):
-                tick_map = get_tick([stock_code])
-                if isinstance(tick_map, dict) and isinstance(tick_map.get(stock_code), dict):
-                    tick_price = mapper.clean_float(tick_map[stock_code].get("lastPrice"))
+                get_tick([stock_code])
 
         detail = self._get_instrument_detail_fast(stock_code)
         effective = price
@@ -1899,55 +1873,13 @@ class KernelServer:
             if stop_price > 0.0:
                 effective = round(stop_price, 4)
 
-        ref_price = effective if effective > 0.0 else tick_price
-        if ref_price <= 0.0 and detail is not None:
-            ref_price = mapper.clean_float(detail.get("PreClose"))
-        return effective, ref_price
+        return effective
 
-    def _check_order_risk(
-        self,
-        req: dict[str, Any],
-        ref_price: float,
-        now_mono: float,
-    ) -> tuple[str, str] | None:
-        cfg = self.config
-        if cfg.read_only:
+    def _check_order_guard(self) -> tuple[str, str] | None:
+        if self.config.read_only:
             return "READ_ONLY", "kernel is in read-only mode"
         if self.trading_paused:
             return "TRADING_PAUSED", "trading is paused by admin"
-
-        stock_code: str = req["stock_code"]
-        volume: int = req["order_volume"]
-        if cfg.max_order_volume > 0 and volume > cfg.max_order_volume:
-            return (
-                "RISK_REJECTED",
-                f"order_volume {volume} exceeds max_order_volume {cfg.max_order_volume}",
-            )
-        if cfg.max_order_value > 0.0:
-            if ref_price <= 0.0:
-                return (
-                    "RISK_REJECTED",
-                    f"unable to estimate order value for {stock_code} under max_order_value",
-                )
-            est_value = ref_price * volume
-            if est_value > cfg.max_order_value:
-                return (
-                    "RISK_REJECTED",
-                    f"estimated order value {est_value:.2f} exceeds "
-                    f"max_order_value {cfg.max_order_value:.2f}",
-                )
-        if cfg.max_orders_per_minute > 0:
-            recent = self._prune_order_minute_window(now_mono)
-            if recent >= cfg.max_orders_per_minute:
-                return (
-                    "RISK_REJECTED",
-                    f"order rate limit exceeded ({recent}/{cfg.max_orders_per_minute} per minute)",
-                )
-        if cfg.max_orders_per_day > 0 and self._orders_today_count >= cfg.max_orders_per_day:
-            return (
-                "RISK_REJECTED",
-                f"daily order limit exceeded ({self._orders_today_count}/{cfg.max_orders_per_day})",
-            )
         return None
 
     def _handle_order_post(self, conn: _Conn, body: bytes, *, close: bool) -> None:
@@ -1980,23 +1912,21 @@ class KernelServer:
             )
             return
 
-        effective_price, ref_price = self._resolve_order_price(
+        effective_price = self._resolve_order_price(
             req["stock_code"],
             req["order_type"],
             req["price_type"],
             req["price"],
         )
 
-        now_mono = self._mono_fn()
-        if risk_err := self._check_order_risk(req, ref_price, now_mono):
-            r_code, r_msg = risk_err
-            self._risk_rejected_count += 1
+        if guard_err := self._check_order_guard():
+            g_code, g_msg = guard_err
             self.logger.warning(
-                f"order blocked by guard account={account_id} code={r_code} "
-                f"stock={req['stock_code']} vol={req['order_volume']} msg={r_msg}"
+                f"order blocked by guard account={account_id} code={g_code} "
+                f"stock={req['stock_code']} vol={req['order_volume']} msg={g_msg}"
             )
-            self._record_idempotency_rejected(account_id, client_req_id, -1, r_code, r_msg)
-            self._send_err(conn, 200, r_code, r_msg, close=close)
+            self._record_idempotency_rejected(account_id, client_req_id, -1, g_code, g_msg)
+            self._send_err(conn, 200, g_code, g_msg, close=close)
             return
 
         rec = reg.allocate_order(
@@ -2050,8 +1980,6 @@ class KernelServer:
                 self._send_err(conn, 200, "QMT_API_ERROR", str(exc), close=close)
             return
 
-        self._orders_today_count += 1
-        self._order_timestamps_mono.append(now_mono)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         price_note = (
             f"{effective_price} (raw={req['price']})"
@@ -2425,9 +2353,6 @@ class KernelServer:
         self._last_status_emitted.clear()
         self._last_position_sigs.clear()
         self._last_recovery_check_mono = 0.0
-        self._orders_today_count = 0
-        self._order_timestamps_mono.clear()
-        self._risk_rejected_count = 0
         self._cancel_req_by_order.clear()
         self._cancel_req_by_sysid.clear()
         for aid, order_id in list(self.pending_http_acks):

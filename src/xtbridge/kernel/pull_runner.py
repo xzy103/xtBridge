@@ -189,7 +189,7 @@ class PullRunner:
 def mount_pull(
     target_globals: dict[str, Any],
     *,
-    url: str = "http://127.0.0.1:18769",
+    url: str = "http://127.0.0.1:18766",
     token: str = "",
     read_only: bool = False,
     timeout: float = DEFAULT_PULL_TIMEOUT,

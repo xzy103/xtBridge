@@ -87,6 +87,12 @@ def _installed_version() -> str:
     return str(getattr(pkg, "__version__", ""))
 
 
+def _normalize_target_version(target_version: str) -> str:
+    if not isinstance(target_version, str) or not (want := target_version.strip()):
+        raise ValueError('XTBRIDGE_VERSION 不能为空，请设为 "latest" 或具体版本号（如 "0.1.0"）')
+    return want
+
+
 def _sync_version_if_needed(
     target_version: str,
     *,
@@ -97,8 +103,8 @@ def _sync_version_if_needed(
     """按引导壳指定的版本策略执行重载或 pip 升级，返回目标 ``xtbridge.kernel`` 模块。"""
     runtimes = _get_runtimes()
     has_other_active = any(p != own_port and not srv.closed for p, srv in runtimes.items())
-    want = target_version.strip()
-    is_pinned = bool(want and want != "latest")
+    want = _normalize_target_version(target_version)
+    is_pinned = want != "latest"
 
     if has_other_active:
         installed_ver = _installed_version()
@@ -171,10 +177,6 @@ def create_kernel(
     token: str = "",
     allowed_ips: Iterable[str] = (),
     read_only: bool = False,
-    max_order_value: float = 0.0,
-    max_order_volume: int = 0,
-    max_orders_per_minute: int = 0,
-    max_orders_per_day: int = 0,
     poll_interval: str = "10nMilliSecond",
     pending_cancel_timeout: float = 10.0,
     sse_heartbeat_sec: float = SSE_HEARTBEAT_SEC,
@@ -197,10 +199,6 @@ def create_kernel(
         token=token,
         allowed_ips=ips,
         read_only=bool(read_only),
-        max_order_value=max(0.0, float(max_order_value)),
-        max_order_volume=max(0, int(max_order_volume)),
-        max_orders_per_minute=max(0, int(max_orders_per_minute)),
-        max_orders_per_day=max(0, int(max_orders_per_day)),
         poll_interval=poll_interval,
         pending_cancel_timeout=pending_cancel_timeout,
         sse_heartbeat_sec=sse_heartbeat_sec,
@@ -244,16 +242,12 @@ def mount(
     target_globals: dict[str, Any],
     *,
     account_ids: str | Iterable[str] = (),
-    version: str = "",
+    version: str = "latest",
     port: int = 18766,
     token: str = "",
     allowed_ips: Iterable[str] = (),
     read_only: bool = False,
     pull_url: str = "",
-    max_order_value: float = 0.0,
-    max_order_volume: int = 0,
-    max_orders_per_minute: int = 0,
-    max_orders_per_day: int = 0,
     poll_interval: str = "10nMilliSecond",
     pending_cancel_timeout: float = 10.0,
     sse_heartbeat_sec: float = SSE_HEARTBEAT_SEC,
@@ -275,6 +269,7 @@ def mount(
     - 实盘/模拟盘（``do_back_test=False``）：启动统一 HTTP/SSE 内核服务，同时支持交易、行情与热重载
     - 模型研究/历史回测（``do_back_test=True``）：自动切换至 Pull 模式，启动时拉取外部最新策略执行
     """
+    want_version = _normalize_target_version(version)
     accts = _normalize_account_ids(account_ids)
     ips_tuple = tuple(allowed_ips)
     kernel_kwargs: dict[str, Any] = {
@@ -283,10 +278,6 @@ def mount(
         "token": token,
         "allowed_ips": ips_tuple,
         "read_only": read_only,
-        "max_order_value": max_order_value,
-        "max_order_volume": max_order_volume,
-        "max_orders_per_minute": max_orders_per_minute,
-        "max_orders_per_day": max_orders_per_day,
         "poll_interval": poll_interval,
         "pending_cancel_timeout": pending_cancel_timeout,
         "sse_heartbeat_sec": sse_heartbeat_sec,
@@ -301,14 +292,14 @@ def mount(
     }
     if not _reloaded:
         new_kernel = _sync_version_if_needed(
-            version,
+            want_version,
             skip_upgrade=skip_upgrade,
             mirror_url=mirror_url,
             own_port=port,
         )
         new_kernel.mount(
             target_globals,
-            version=version,
+            version=want_version,
             pull_url=pull_url,
             skip_upgrade=True,
             mirror_url=mirror_url,

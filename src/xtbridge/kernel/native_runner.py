@@ -247,6 +247,11 @@ def _compute_bundle_hash(entry: str, files: dict[str, tuple[str, str]]) -> str:
     return h.hexdigest()[:16]
 
 
+def _normalize_source_text(code: str) -> str:
+    """去除可能残留的 UTF-8 BOM 并统一换行符，确保内存编译稳定。"""
+    return code.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _normalize_sources(
     raw_files: dict[str, Any],
     entry: str,
@@ -258,13 +263,13 @@ def _normalize_sources(
         if not clean_name:
             raise ValueError("module name must be non-empty")
         if isinstance(item, str):
-            sources[clean_name] = (f"{clean_name}.py", item)
+            sources[clean_name] = (f"{clean_name}.py", _normalize_source_text(item))
         elif isinstance(item, dict):
             code = item.get("code")
             if not isinstance(code, str):
                 raise ValueError(f"module {clean_name!r} missing string 'code'")
             filepath = str(item.get("path") or f"{clean_name}.py")
-            sources[clean_name] = (filepath, code)
+            sources[clean_name] = (filepath, _normalize_source_text(code))
         else:
             raise ValueError(f"invalid module payload for {clean_name!r}")
 
@@ -896,6 +901,7 @@ class NativeRunner:
         """在当前策略上下文与 ``ContextInfo`` 中执行表达式或语句片段。"""
         if not isinstance(code, str) or not code.strip():
             raise ValueError("code must be a non-empty string")
+        code = _normalize_source_text(code)
 
         t0 = time.perf_counter()
         captured: list[str] = []

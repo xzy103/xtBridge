@@ -634,10 +634,6 @@ class MockQmtKernel:
         allowed_ips: tuple[str, ...] = (),
         read_only: bool = False,
         extra_globals: dict[str, Any] | None = None,
-        max_order_value: float = 0.0,
-        max_order_volume: int = 0,
-        max_orders_per_minute: int = 0,
-        max_orders_per_day: int = 0,
         poll_interval_sec: float = 0.01,
         order_callback_delay_sec: float = 0.05,
         cancel_callback_delay_sec: float = 0.03,
@@ -664,10 +660,6 @@ class MockQmtKernel:
         self.allowed_ips = allowed_ips
         self.read_only = read_only
         self.extra_globals = dict(extra_globals) if extra_globals else {}
-        self.max_order_value = max_order_value
-        self.max_order_volume = max_order_volume
-        self.max_orders_per_minute = max_orders_per_minute
-        self.max_orders_per_day = max_orders_per_day
         self.poll_interval_sec = poll_interval_sec
         self.order_callback_delay_sec = order_callback_delay_sec
         self.cancel_callback_delay_sec = cancel_callback_delay_sec
@@ -992,10 +984,6 @@ class MockQmtKernel:
             token=self.token,
             allowed_ips=self.allowed_ips,
             read_only=self.read_only,
-            max_order_value=self.max_order_value,
-            max_order_volume=self.max_order_volume,
-            max_orders_per_minute=self.max_orders_per_minute,
-            max_orders_per_day=self.max_orders_per_day,
             pending_cancel_timeout=self.pending_cancel_timeout,
             sse_heartbeat_sec=self.sse_heartbeat_sec,
             sse_buffer_size=self.sse_buffer_size,

@@ -17,10 +17,10 @@ import time
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from .._config import get_config as _get_config
 from ..client import BridgeError as _BridgeError
 from ._client import DEFAULT_PULL_PORT as _DEFAULT_PULL_PORT
 from ._client import NativeClient as _NativeClient
+from ._client import resolve_native_config as _resolve_native_config
 from ._debug_client import RemotePdbClient as _RemotePdbClient
 from ._debug_client import format_dap_launch_hint as _format_dap_launch_hint
 from ._pull_server import NativePullServer as _NativePullServer
@@ -149,16 +149,19 @@ def _run_backtest_pull(
     port: int | None,
     token: str | None,
 ) -> int:
-    base = _get_config()
     host = (ip or "").strip() or "127.0.0.1"
-    eff_port = port if port is not None else _DEFAULT_PULL_PORT
-    eff_token = token if token is not None else base.token
+    cfg = _resolve_native_config(
+        ip=host,
+        port=port,
+        token=token,
+        default_port=_DEFAULT_PULL_PORT,
+    )
     server = _NativePullServer(
         target,
         entry=entry,
-        host=host,
-        port=eff_port,
-        token=eff_token,
+        host=cfg.ip,
+        port=cfg.port,
+        token=cfg.token,
     )
     return server.serve_forever()
 

@@ -136,14 +136,6 @@ def _print_trader_details(trader: dict[str, Any], report: _DoctorReport) -> None
             )
     if not ready:
         report.warnings.append("交易内核存在尚未完成恢复就绪的账号 (ready=False)")
-    risk = trader.get("risk") or {}
-    report.info(
-        f"风控统计: orders_today={risk.get('orders_today', 0)} "
-        f"orders_1m={risk.get('orders_last_minute', 0)} "
-        f"rejected={risk.get('rejected_count', 0)} "
-        f"limits=(val={risk.get('max_order_value', 0)}, vol={risk.get('max_order_volume', 0)}, "
-        f"1m={risk.get('max_orders_per_minute', 0)}, day={risk.get('max_orders_per_day', 0)})"
-    )
 
 
 def _print_health_details(

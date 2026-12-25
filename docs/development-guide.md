@@ -34,7 +34,7 @@ uv run pytest -v
 3. 验证服务与链路：
    - 在策略环境执行 `uv run xtbridge doctor`（或请求 `GET /v1/ping` / `GET /v1/health`），确认版本一致性、安全配置、账号恢复 `ready` 状态与运行指标。
    - 无需真实大 QMT 时，可直接执行 `uv run xtbridge dry-run --port 18766 --account 8880001 --auto-fill` 或在脚本中调用 `xtbridge.dry_run()` 进行离线仿真联调。
-   - 实盘联调阶段可先将引导脚本中 `READ_ONLY = True` 验证查询与回调，再关闭只读或配置轻量风控限额进行盘中小单报撤单联调，同时查看大 QMT `userdata/logs/xtbridge_YYYYMMDD.log` 审计日志。
+   - 实盘联调阶段可先将引导脚本中 `READ_ONLY = True` 验证查询与回调，再关闭只读进行盘中小单报撤单联调，同时查看大 QMT `userdata/logs/xtbridge_YYYYMMDD.log` 审计日志。
 
 ## 构建
 
@@ -84,8 +84,8 @@ xtbridge.dry_run(account_id="8880001", auto_fill=True)
 # 启动默认端口 18766、账号 8880001、自动成交的仿真网关
 xtbridge dry-run --port 18766 --account 8880001 --auto-fill
 
-# 多账号 + 自定义资金 + 风控示例
-xtbridge dry-run --port 18766 --account 8880001 --account 8880002 --cash 500000 --max-order-value 50000 --auto-fill
+# 多账号 + 自定义资金示例
+xtbridge dry-run --port 18766 --account 8880001 --account 8880002 --cash 500000 --auto-fill
 ```
 
 运行期间可使用 `xtbridge doctor --port 18766` 检查仿真内核健康状态，按 `Ctrl+C` 停止服务。
@@ -101,8 +101,7 @@ xtbridge dry-run --port 18766 --account 8880001 --account 8880002 --cash 500000 
 | `auto_fill` | `False` | `True` 时报单自动按委托价/参考价全部成交；`False` 时保持已报状态待撤单 |
 | `t_plus_one` | `False` | 是否启用 T+1 卖出限制 |
 | `commission_rate` | `0.0003` | 仿真佣金费率 |
-| `read_only` | `False` | 与 [内核参数](../README.md#31-大-qmt-内核引导代码配置) 一致 |
-| `<风控参数>` | `0` | 与 [内核参数](../README.md#31-大-qmt-内核引导代码配置) 一致 |
+| `read_only` | `False` | 与 [内核参数](../README.md#02-内核引导代码配置) 一致 |
 
 ## 诊断工具（doctor）
 
@@ -138,7 +137,7 @@ xtbridge doctor --ip 192.168.31.100 --trade-port 18766 --data-port 18767 --token
 命令以纯文本打印诊断报告，每项结果以 `[OK]` / `[INFO]` / `[WARN]` / `[FAIL]` 标注级别：
 
 1. **版本与配置摘要**：打印版本、`sys.platform` 与生效的 `ip` / `trade_port` / `data_port` / `token`（脱敏显示）；目标为非本机地址且未配 `token` 时输出 `[WARN]`。
-2. **`[1/2] 检查交易内核`**：探测交易内核 `/v1/ping` 与 `/v1/health`，输出连通耗时、`boot_id`、`listen`、`uptime`、`capabilities`、安全与运行告警（`insecure_open`、`read_only`、`trading_paused`、`shared_warning`）、主循环 `poll` 统计、交易账号与 `ready` 状态、风控统计以及同实例行情服务指标（若有）。
+2. **`[1/2] 检查交易内核`**：探测交易内核 `/v1/ping` 与 `/v1/health`，输出连通耗时、`boot_id`、`listen`、`uptime`、`capabilities`、安全与运行告警（`insecure_open`、`read_only`、`trading_paused`、`shared_warning`）、主循环 `poll` 统计、交易账号与 `ready` 状态以及同实例行情服务指标（若有）。
 3. **`[2/2] 检查行情通道`**：
    - **Windows**：检查本地是否安装 `xtquant`，并对原生行情端口（`data_port` 或 `58610`）执行 TCP 探测（异常均记 `[WARN]`）。
    - **非 Windows**：复用交易端口时输出 `[WARN]` 建议拆分独立行情内核；指定独立 `data_port` 时探测独立行情内核的 `/v1/ping` 与 `/v1/health`，校验 `xtdata` 能力并检查是否与交易内核 `boot_id` 相同。

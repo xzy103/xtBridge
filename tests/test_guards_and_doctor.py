@@ -1,4 +1,4 @@
-"""内核安全准入、风控闸门、cancelError 回调、/v1/health 与 doctor 诊断测试。"""
+"""内核安全准入、只读与暂停保护、cancelError 回调、/v1/health 与 doctor 诊断测试。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from xtbridge import _bootstrap, xtconstant
 from xtbridge._state import reset_instance_state
 from xtbridge._xtdata_remote import RemoteXtData
 from xtbridge.client import BridgeError, BridgeHttpClient
-from xtbridge.kernel import KernelConfig, KernelServer, mapper
+from xtbridge.kernel import KernelConfig, KernelServer, mapper, mount
 from xtbridge.xttrader import XtQuantTrader
 from xtbridge.xttype import StockAccount
 
@@ -249,42 +249,26 @@ def test_read_only_mode_blocks_trade_mutations_but_allows_queries() -> None:
         assert kernel.passorder_calls == []
 
 
-def test_risk_limits_and_admin_pause_and_cancel_all() -> None:
-    kernel = MockQmtKernel(
-        max_order_value=2_000.0,
-        max_order_volume=300,
-        max_orders_per_minute=2,
-        max_orders_per_day=3,
-        order_callback_delay_sec=0.02,
-    )
+def test_admin_pause_and_cancel_all() -> None:
+    kernel = MockQmtKernel(order_callback_delay_sec=0.02)
     with kernel, contextlib.closing(BridgeHttpClient(kernel.url)) as client:
         client.ping()
 
-        # 1. 单笔股数上限拦截
-        with _assert_bridge_error("RISK_REJECTED"):
-            client.place_order(_buy_payload(volume=400, price=1.0))
-
-        # 2. 单笔金额上限拦截（300 * 10 = 3000 > 2000）
-        with _assert_bridge_error("RISK_REJECTED"):
-            client.place_order(_buy_payload(volume=300, price=10.0))
-
-        # 3. 正常报单 1（带幂等键）与幂等重复重试不应重复计次
-        ack1 = client.place_order(_buy_payload(volume=100, price=10.0, req_id="req-risk-1"))
+        # 1. 正常报单 1（带幂等键）与幂等重复重试返回同一单号
+        ack1 = client.place_order(_buy_payload(volume=100, price=10.0, req_id="req-pause-1"))
         oid1 = ack1["order_id"]
-        ack1_dup = client.place_order(_buy_payload(volume=100, price=10.0, req_id="req-risk-1"))
+        ack1_dup = client.place_order(_buy_payload(volume=100, price=10.0, req_id="req-pause-1"))
         assert ack1_dup["duplicated"] is True
         assert ack1_dup["order_id"] == oid1
 
-        # 4. 正常报单 2 -> 触及每分钟 2 笔上限，第 3 笔被拦截
-        ack2 = client.place_order(_buy_payload(volume=100, price=10.0, req_id="req-risk-2"))
+        # 2. 正常报单 2
+        ack2 = client.place_order(_buy_payload(volume=100, price=10.0, req_id="req-pause-2"))
         assert ack2["order_id"] > oid1
-        with _assert_bridge_error("RISK_REJECTED"):
-            client.place_order(_buy_payload(volume=100, price=10.0, req_id="req-risk-3"))
 
         # 等待回报入账以便测试 pause + cancel_all
         time.sleep(0.08)
 
-        # 5. 紧急暂停下单：新下单返回 TRADING_PAUSED，但允许一键全撤
+        # 3. 紧急暂停下单：新下单返回 TRADING_PAUSED，但允许一键全撤
         assert client.pause_trading(True)["trading_paused"] is True
         with _assert_bridge_error("TRADING_PAUSED"):
             client.place_order(_buy_payload(volume=100, price=10.0, req_id="req-paused"))
@@ -294,13 +278,10 @@ def test_risk_limits_and_admin_pause_and_cancel_all() -> None:
         assert len(cancel_res["cancelled"]) == 2
         assert cancel_res["failed"] == []
 
-        # 恢复下单状态并核查 /v1/health 风控统计
+        # 恢复下单状态并核查 /v1/health 不再包含已移除的 risk 字段
         assert client.pause_trading(False)["trading_paused"] is False
         health = client.health()
-        risk = health["trader"]["risk"]
-        assert risk["orders_today"] == 2
-        assert risk["orders_last_minute"] == 2
-        assert risk["rejected_count"] == 4
+        assert "risk" not in health["trader"]
         assert health["poll"]["count"] >= 1
 
 
@@ -352,13 +333,31 @@ def test_xtbridge_doctor_cli_reports_ok_warnings_and_failures(
         assert "READ_ONLY=True" in out_warn
 
 
-def test_bootstrap_script_has_no_host_and_has_risk_and_read_only() -> None:
+def test_bootstrap_script_config_surface_and_version_validation() -> None:
     script = _bootstrap.BOOTSTRAP_SCRIPT
     assert "HOST =" not in script
+    assert "MAX_ORDER_VALUE" not in script
+    assert "MAX_ORDER_VOLUME" not in script
+    assert "MAX_ORDERS_PER_MINUTE" not in script
+    assert "MAX_ORDERS_PER_DAY" not in script
+    assert 'XTBRIDGE_VERSION = "latest"' in script
+    assert '"" 或 "latest"' not in script
     assert "ALLOWED_IPS = []" in script
     assert "READ_ONLY = False" in script
-    assert "MAX_ORDER_VALUE = 0.0" in script
-    assert "MAX_ORDERS_PER_MINUTE = 0" in script
-    assert not hasattr(KernelConfig(), "host")
+
+    cfg = KernelConfig()
+    for removed_attr in (
+        "host",
+        "max_order_value",
+        "max_order_volume",
+        "max_orders_per_minute",
+        "max_orders_per_day",
+    ):
+        assert not hasattr(cfg, removed_attr)
+
+    for bad_ver in ("", "   "):
+        with pytest.raises(ValueError, match="XTBRIDGE_VERSION 不能为空"):
+            mount({}, version=bad_ver, skip_upgrade=True)
+
     with contextlib.closing(KernelServer(KernelConfig(account_ids=("8880001",), port=0))) as srv:
         assert srv.bind_host == "127.0.0.1"

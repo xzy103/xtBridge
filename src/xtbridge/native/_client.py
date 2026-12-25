@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import http.client
 import json
 import logging
 import os
 import pathlib
+import re
 import threading
 import warnings
 from collections.abc import Callable
@@ -15,15 +17,18 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .. import __version__
-from .._config import DEFAULT_IP, get_config, is_loopback_ip
+from .._config import DEFAULT_IP, DEFAULT_TRADE_PORT, get_config, is_loopback_ip
 from ..client import BridgeError, BridgeHttpClient, open_nodelay_connection
 
 logger = logging.getLogger("xtbridge.native")
 
-DEFAULT_NATIVE_PORT = 18768
-DEFAULT_PULL_PORT = 18769
+DEFAULT_NATIVE_PORT = DEFAULT_TRADE_PORT
+DEFAULT_PULL_PORT = DEFAULT_TRADE_PORT
 DEFAULT_DEPLOY_TIMEOUT = 15.0
 DEFAULT_SSE_READ_TIMEOUT = 25.0
+
+_CODING_COOKIE_RE = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+_GB_ENCODINGS: frozenset[str] = frozenset({"gbk", "gb2312", "gb18030", "cp936", "ms936"})
 
 _IGNORED_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -157,6 +162,48 @@ def _infer_entry_module(root: pathlib.Path, files: dict[str, dict[str, str]], en
     )
 
 
+def _detect_coding_cookie(raw: bytes) -> str | None:
+    """按 PEP 263 检查前两行是否声明了源码编码，不因非法字节或 BOM 抛异常。"""
+    for line in raw.splitlines()[:2]:
+        if match := _CODING_COOKIE_RE.search(line):
+            return match.group(1).decode("ascii", errors="ignore").lower()
+    return None
+
+
+def decode_python_source(raw: bytes) -> str:
+    """自动兼容 UTF-8（含 BOM）与 GBK/GB18030 源码，无论是否声明 ``#coding:gbk``。"""
+    if raw.startswith(codecs.BOM_UTF8):
+        text = raw.decode("utf-8-sig")
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as utf8_err:
+            cookie = _detect_coding_cookie(raw)
+            candidates: list[str] = []
+            if cookie:
+                candidates.append("gb18030" if cookie in _GB_ENCODINGS else cookie)
+            if "gb18030" not in candidates:
+                candidates.append("gb18030")
+            decoded: str | None = None
+            last_exc: Exception | None = None
+            for enc in candidates:
+                try:
+                    decoded = raw.decode(enc)
+                    break
+                except (LookupError, UnicodeDecodeError) as exc:
+                    last_exc = exc
+            if decoded is None:
+                assert last_exc is not None
+                raise last_exc from utf8_err
+            text = decoded
+    return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_python_source(path: pathlib.Path) -> str:
+    """读取本地 Python 源码文件并自动解码为统一换行符的 UTF-8 文本。"""
+    return decode_python_source(path.read_bytes())
+
+
 def collect_source_bundle(
     target: str | os.PathLike[str],
     *,
@@ -171,7 +218,7 @@ def collect_source_bundle(
         if target_path.suffix != ".py":
             raise ValueError(f"仅支持推送 .py 文件: {target_path}")
         mod_name = entry.strip() or target_path.stem
-        code = target_path.read_text(encoding="utf-8")
+        code = read_python_source(target_path)
         return {mod_name: {"path": str(target_path), "code": code}}, mod_name
 
     files: dict[str, dict[str, str]] = {}
@@ -187,7 +234,7 @@ def collect_source_bundle(
             mod_name = _path_to_module_name(target_path, fpath)
             if not mod_name:
                 continue
-            files[mod_name] = {"path": str(fpath), "code": fpath.read_text(encoding="utf-8")}
+            files[mod_name] = {"path": str(fpath), "code": read_python_source(fpath)}
 
     if not files:
         raise ValueError(f"目录 {target_path} 中未找到任何 .py 文件")

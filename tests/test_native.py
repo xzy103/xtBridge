@@ -22,7 +22,13 @@ from xtbridge._xtdata_remote import RemoteXtData
 from xtbridge.client import BridgeError
 from xtbridge.kernel import mount, mount_pull
 from xtbridge.native import ContextInfo, passorder, snapshot
-from xtbridge.native._client import NativeClient, collect_source_bundle
+from xtbridge.native._client import (
+    DEFAULT_NATIVE_PORT,
+    DEFAULT_PULL_PORT,
+    NativeClient,
+    collect_source_bundle,
+    resolve_native_config,
+)
 from xtbridge.native._pull_server import NativePullServer
 from xtbridge.native._watcher import NativeWatcher
 
@@ -732,3 +738,147 @@ def test_collect_source_bundle_single_and_dir(tmp_path: pathlib.Path) -> None:
     files, entry = collect_source_bundle(f)
     assert entry == "demo"
     assert files["demo"]["code"] == "x = 1\n"
+
+
+def test_native_run_default_port_is_18766(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("XTBRIDGE_IP", raising=False)
+    monkeypatch.delenv("XTBRIDGE_NATIVE_PORT", raising=False)
+    monkeypatch.delenv("XTBRIDGE_TOKEN", raising=False)
+
+    assert DEFAULT_NATIVE_PORT == 18766
+    assert DEFAULT_PULL_PORT == 18766
+    assert resolve_native_config() == resolve_native_config(ip="127.0.0.1", port=18766, token="")
+
+    seen: dict[str, Any] = {}
+
+    class _FakeClient:
+        def __init__(self, *, ip: str | None, port: int | None, token: str | None) -> None:
+            self.config = resolve_native_config(ip=ip, port=port, token=token)
+            seen["push_cfg"] = self.config
+
+        def ping(self) -> dict[str, Any]:
+            return {"ok": True}
+
+        def close(self) -> None:
+            pass
+
+    class _FakeWatcher:
+        def __init__(self, client: Any, target: Any, **kwargs: Any) -> None:
+            seen["watch_target"] = target
+
+        def run(self) -> int:
+            return 0
+
+    import importlib
+
+    live_native = importlib.import_module("xtbridge.native")
+    monkeypatch.setattr(live_native, "_NativeClient", _FakeClient)
+    monkeypatch.setattr(live_native, "_NativeWatcher", _FakeWatcher)
+
+    strat = tmp_path / "zero_arg.py"
+    strat.write_text(
+        "from xtbridge import native\nnative.run()\ndef init(ContextInfo):\n    pass\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(str(strat), run_name="__main__")
+    assert exit_info.value.code == 0
+    assert seen["push_cfg"].ip == "127.0.0.1"
+    assert seen["push_cfg"].port == 18766
+
+    class _FakePullServer:
+        def __init__(self, target: Any, *, entry: str, host: str, port: int, token: str) -> None:
+            seen["pull_host"] = host
+            seen["pull_port"] = port
+            seen["pull_token"] = token
+
+        def serve_forever(self) -> int:
+            return 0
+
+    monkeypatch.setattr(live_native, "_NativePullServer", _FakePullServer)
+    bt_strat = tmp_path / "bt_default_port.py"
+    bt_strat.write_text(
+        "from xtbridge import native\nnative.run(backtest=True)\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SystemExit) as bt_exit:
+        runpy.run_path(str(bt_strat), run_name="__main__")
+    assert bt_exit.value.code == 0
+    assert seen["pull_host"] == "127.0.0.1"
+    assert seen["pull_port"] == 18766
+
+
+def test_native_source_coding_gbk_and_utf8_variants_all_execute(tmp_path: pathlib.Path) -> None:
+    with MockQmtKernel(account_id="") as k:
+        # 1. UTF-8 策略文件，在 native.run() 下方保留 #coding:gbk（典型从大 QMT 复制的场景）
+        utf8_with_gbk = tmp_path / "utf8_with_gbk.py"
+        utf8_with_gbk.write_text(
+            f"from xtbridge import native\n"
+            f"native.run(ip={k.host!r}, port={k.port}, watch=False, reinit=True)\n"
+            f"\n"
+            f"# 正常编写大 QMT 原生代码 (ContextInfo)\n"
+            f"#coding:gbk\n"
+            f"def init(ContextInfo):\n"
+            f"    ContextInfo.msg = 'UTF8带gbk声明中文'\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(SystemExit) as ex1:
+            runpy.run_path(str(utf8_with_gbk), run_name="__main__")
+        assert ex1.value.code == 0
+        assert k.ctx.__dict__["msg"] == "UTF8带gbk声明中文"
+
+        # 2. GBK 磁盘编码的策略文件，顶部写 #coding:gbk
+        gbk_with_cookie = tmp_path / "gbk_with_cookie.py"
+        gbk_with_cookie.write_bytes(
+            (
+                f"#coding:gbk\n"
+                f"from xtbridge import native\n"
+                f"native.run(ip={k.host!r}, port={k.port}, watch=False, reinit=True)\n"
+                f"def init(ContextInfo):\n"
+                f"    ContextInfo.msg = '真实GBK文件中文'\n"
+            ).encode("gbk")
+        )
+        with pytest.raises(SystemExit) as ex2:
+            runpy.run_path(str(gbk_with_cookie), run_name="__main__")
+        assert ex2.value.code == 0
+        assert k.ctx.__dict__["msg"] == "真实GBK文件中文"
+
+        # 3. UTF-8（含 BOM）与多文件混合编码（GBK 无声明 + UTF-8 带首行 #coding:gbk）
+        proj = tmp_path / "mixed_enc_proj"
+        proj.mkdir()
+        (proj / "gbk_no_cookie.py").write_bytes("LABEL_A = 'GBK无声明模块'\n".encode("gbk"))
+        (proj / "utf8_gbk_header.py").write_bytes(
+            "#coding:gbk\nLABEL_B = 'UTF8首行gbk模块'\n".encode()
+        )
+        entry_bom = proj / "main.py"
+        run_call = (
+            f"native.run(ip={k.host!r}, port={k.port}, watch=False, reinit=True, project_dir=True)"
+        )
+        entry_bom.write_bytes(
+            (
+                "from xtbridge import native\n"
+                f"{run_call}\n"
+                "import gbk_no_cookie, utf8_gbk_header\n"
+                "def init(ContextInfo):\n"
+                "    ContextInfo.msg = f'{gbk_no_cookie.LABEL_A}+{utf8_gbk_header.LABEL_B}'\n"
+            ).encode("utf-8-sig")
+        )
+        with pytest.raises(SystemExit) as ex3:
+            runpy.run_path(str(entry_bom), run_name="__main__")
+        assert ex3.value.code == 0
+        assert k.ctx.__dict__["msg"] == "GBK无声明模块+UTF8首行gbk模块"
+
+        # 4. 直接向内核推送含 UTF-8 BOM 与 #coding:gbk 的源码也能稳定执行
+        direct_code = (
+            "\ufeff#coding:gbk\r\ndef init(ContextInfo):\r\n    ContextInfo.msg = '直推BOM中文'\r\n"
+        )
+        with NativeClient(ip=k.host, port=k.port) as client:
+            client.push_bundle(
+                {"direct": {"path": "direct.py", "code": direct_code}},
+                entry="direct",
+                mode="reinit",
+            )
+            assert k.ctx.__dict__["msg"] == "直推BOM中文"
