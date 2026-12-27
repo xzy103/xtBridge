@@ -44,19 +44,30 @@ def _load_remote_module() -> Any:
     return _xtdata_remote
 
 
+def _import_native_xtdata() -> types.ModuleType:
+    try:
+        from xtquant import xtdata as _xtdata  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise ImportError(
+            "Windows 环境下 xtbridge.xtdata 仅支持直通本地原生 xtquant.xtdata，"
+            "请安装 xtquant（或重新执行 pip install xtbridge）。"
+        ) from exc
+    return _xtdata
+
+
 class _NativeXtDataProxy(types.ModuleType):
     """Windows 本地原生 ``xtquant.xtdata`` 薄代理，统一接入 ``xtbridge.connect`` 配置。"""
 
     def __init__(
         self,
-        native: types.ModuleType,
+        native: types.ModuleType | None,
         *,
         name: str,
         spec: Any,
         file: str | None,
         package: str | None,
     ) -> None:
-        super().__init__(name, getattr(native, "__doc__", None))
+        super().__init__(name, getattr(native, "__doc__", None) if native is not None else None)
         self.__spec__ = spec
         self.__file__ = file
         self.__package__ = package
@@ -65,22 +76,34 @@ class _NativeXtDataProxy(types.ModuleType):
         self._xtbridge_synced_key: tuple[str, int] | None = None
         self._xtbridge_wrapped: dict[str, tuple[Any, Callable[..., Any]]] = {}
 
+    def _xtbridge_ensure_native(self) -> Any:
+        if self._xtbridge_native is not None:
+            return self._xtbridge_native
+        with self._xtbridge_lock:
+            if self._xtbridge_native is None:
+                native = _import_native_xtdata()
+                self._xtbridge_native = native
+                if self.__doc__ is None:
+                    self.__doc__ = getattr(native, "__doc__", None)
+            return self._xtbridge_native
+
     def _xtbridge_sync(self, *, force_reconnect: bool, return_client: bool) -> Any:
         with self._xtbridge_lock:
+            native = self._xtbridge_ensure_native()
             spec_ip, spec_port = resolve_native_data_spec()
             cur_key = (spec_ip, spec_port)
             prev_key = self._xtbridge_synced_key
             if force_reconnect or (prev_key is not None and prev_key != cur_key):
-                client = self._xtbridge_native.reconnect(spec_ip, spec_port, True)
+                client = native.reconnect(spec_ip, spec_port, True)
             elif prev_key is None or return_client:
-                client = self._xtbridge_native.connect(spec_ip, spec_port, True)
+                client = native.connect(spec_ip, spec_port, True)
             else:
                 return None
             self._xtbridge_synced_key = cur_key
             return client
 
     def _xtbridge_target(self) -> Any:
-        return _load_remote_module() if is_force_remote_data() else self._xtbridge_native
+        return _load_remote_module() if is_force_remote_data() else self._xtbridge_ensure_native()
 
     def connect(
         self,
@@ -109,12 +132,14 @@ class _NativeXtDataProxy(types.ModuleType):
             return _load_remote_module().disconnect()
         with self._xtbridge_lock:
             self._xtbridge_synced_key = None
+            if self._xtbridge_native is None:
+                return None
             return self._xtbridge_native.disconnect()
 
     def __getattr__(self, name: str) -> Any:
         if is_force_remote_data():
             return getattr(_load_remote_module(), name)
-        attr = getattr(self._xtbridge_native, name)
+        attr = getattr(self._xtbridge_ensure_native(), name)
         if (
             not callable(attr)
             or isinstance(attr, (type, types.ModuleType))
@@ -148,22 +173,13 @@ class _NativeXtDataProxy(types.ModuleType):
 
 
 if sys.platform == "win32":
-    try:
-        from xtquant import xtdata as _xtdata  # type: ignore[import-not-found]
-    except ImportError as exc:
-        if not is_force_remote_data():
-            raise ImportError(
-                "Windows 环境下 xtbridge.xtdata 仅支持直通本地原生 xtquant.xtdata，"
-                "请安装 xtquant（或重新执行 pip install xtbridge）。"
-            ) from exc
-        sys.modules[__name__] = _load_remote_module()
-    else:
-        sys.modules[__name__] = _NativeXtDataProxy(
-            _xtdata,
-            name=__name__,
-            spec=__spec__,
-            file=__file__,
-            package=__package__,
-        )
+    native_mod = None if is_force_remote_data() else _import_native_xtdata()
+    sys.modules[__name__] = _NativeXtDataProxy(
+        native_mod,
+        name=__name__,
+        spec=__spec__,
+        file=__file__,
+        package=__package__,
+    )
 else:
     sys.modules[__name__] = _load_remote_module()

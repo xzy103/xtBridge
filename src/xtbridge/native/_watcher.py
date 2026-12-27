@@ -14,6 +14,7 @@ from typing import TextIO
 from ..client import BridgeError
 from ._client import (
     _IGNORED_DIR_NAMES,
+    DEFAULT_SSE_RECONNECT_DELAYS,
     DeployResult,
     NativeClient,
     NativeLogEvent,
@@ -77,6 +78,7 @@ class NativeWatcher:
         show_logs: bool = True,
         out: TextIO | None = None,
         on_deploy: Callable[[DeployResult], None] | None = None,
+        reconnect_delays: tuple[float, ...] = DEFAULT_SSE_RECONNECT_DELAYS,
     ) -> None:
         self.client = client
         self.target = pathlib.Path(target).expanduser().resolve()
@@ -89,6 +91,7 @@ class NativeWatcher:
         self.show_logs = show_logs
         self._out = out if out is not None else sys.stdout
         self._on_deploy = on_deploy
+        self._reconnect_delays = reconnect_delays
 
         self._stop_event = threading.Event()
         self._push_lock = threading.Lock()
@@ -148,6 +151,7 @@ class NativeWatcher:
         self._log_stream = self.client.start_log_stream(
             self._on_remote_log,
             on_restart=self._on_kernel_restart,
+            reconnect_delays=self._reconnect_delays,
         )
         self._log_stream.wait_connected(timeout=2.0)
 

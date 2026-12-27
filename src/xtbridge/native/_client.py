@@ -10,6 +10,7 @@ import logging
 import os
 import pathlib
 import re
+import socket
 import threading
 import warnings
 from collections.abc import Callable
@@ -26,6 +27,7 @@ DEFAULT_NATIVE_PORT = DEFAULT_TRADE_PORT
 DEFAULT_PULL_PORT = DEFAULT_TRADE_PORT
 DEFAULT_DEPLOY_TIMEOUT = 15.0
 DEFAULT_SSE_READ_TIMEOUT = 25.0
+DEFAULT_SSE_RECONNECT_DELAYS: tuple[float, ...] = (0.5, 1.0, 2.0, 5.0)
 
 _CODING_COOKIE_RE = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
 _GB_ENCODINGS: frozenset[str] = frozenset({"gbk", "gb2312", "gb18030", "cp936", "ms936"})
@@ -254,17 +256,21 @@ class NativeLogStream:
         on_hello: Callable[[dict[str, Any]], None] | None = None,
         on_restart: Callable[[str, str], None] | None = None,
         read_timeout: float = DEFAULT_SSE_READ_TIMEOUT,
+        reconnect_delays: tuple[float, ...] = DEFAULT_SSE_RECONNECT_DELAYS,
     ) -> None:
         self.config = config
         self._on_log = on_log
         self._on_hello = on_hello
         self._on_restart = on_restart
         self._read_timeout = read_timeout
+        self._reconnect_delays = reconnect_delays or DEFAULT_SSE_RECONNECT_DELAYS
 
         self._stop_event = threading.Event()
         self._connected_event = threading.Event()
         self._lock = threading.Lock()
         self._conn: http.client.HTTPConnection | None = None
+        self._sock: socket.socket | None = None
+        self._resp: http.client.HTTPResponse | None = None
         self._last_event_id: str = ""
         self._last_boot_id: str = ""
         self._thread: threading.Thread | None = None
@@ -287,7 +293,21 @@ class NativeLogStream:
         self._stop_event.set()
         with self._lock:
             conn = self._conn
+            sock = self._sock
+            resp = self._resp
             self._conn = None
+            self._sock = None
+            self._resp = None
+        if sock is None and conn is not None:
+            sock = conn.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+        if resp is not None:
+            with contextlib.suppress(OSError):
+                resp.close()
         if conn is not None:
             with contextlib.suppress(OSError):
                 conn.close()
@@ -297,21 +317,25 @@ class NativeLogStream:
         self._thread = None
 
     def _run(self) -> None:
-        backoff = 0.5
+        backoff_idx = 0
         while not self._stop_event.is_set():
             try:
                 self._connect_and_consume()
-                backoff = 0.5
+                backoff_idx = 0
             except Exception as exc:
                 if self._stop_event.is_set():
                     break
                 logger.debug("native log sse disconnected: %s", exc)
-                self._stop_event.wait(backoff)
-                backoff = min(backoff * 2.0, 5.0)
+                delay = self._reconnect_delays[min(backoff_idx, len(self._reconnect_delays) - 1)]
+                backoff_idx += 1
+                self._stop_event.wait(delay)
 
     def _connect_and_consume(self) -> None:
         conn = open_nodelay_connection("http", self.config.ip, self.config.port, self._read_timeout)
         with self._lock:
+            if self._stop_event.is_set():
+                conn.close()
+                return
             self._conn = conn
         try:
             headers = {
@@ -326,7 +350,13 @@ class NativeLogStream:
                 headers["Last-Event-ID"] = self._last_event_id
 
             conn.request("GET", "/v1/native/logs", headers=headers)
+            with self._lock:
+                if self._conn is conn:
+                    self._sock = conn.sock
             resp = conn.getresponse()
+            with self._lock:
+                if self._conn is conn:
+                    self._resp = resp
             if resp.status != 200:
                 body = resp.read().decode("utf-8", errors="replace")[:200]
                 raise BridgeError(f"HTTP_{resp.status}", body, status=resp.status)
@@ -365,6 +395,8 @@ class NativeLogStream:
             with self._lock:
                 if self._conn is conn:
                     self._conn = None
+                    self._sock = None
+                    self._resp = None
             with contextlib.suppress(OSError):
                 conn.close()
 
@@ -556,6 +588,7 @@ class NativeClient:
         on_hello: Callable[[dict[str, Any]], None] | None = None,
         on_restart: Callable[[str, str], None] | None = None,
         read_timeout: float = DEFAULT_SSE_READ_TIMEOUT,
+        reconnect_delays: tuple[float, ...] = DEFAULT_SSE_RECONNECT_DELAYS,
     ) -> NativeLogStream:
         stream = NativeLogStream(
             self.config,
@@ -563,6 +596,7 @@ class NativeClient:
             on_hello=on_hello,
             on_restart=on_restart,
             read_timeout=read_timeout,
+            reconnect_delays=reconnect_delays,
         )
         stream.start()
         return stream

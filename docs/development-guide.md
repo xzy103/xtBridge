@@ -15,7 +15,7 @@ uv sync
 uv run ruff check src tests
 uv run ruff format --check src tests
 uv run ty check src tests
-uv run pytest -v
+uv run pytest -n auto --maxprocesses=8 -v
 ```
 
 > `tests/mock_kernel.py` 在本地单线程仿真宿主上驱动真实的 `xtbridge.kernel`，无需大 QMT 环境即可完成全部单元测试与端到端回归测试。

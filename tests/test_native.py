@@ -361,7 +361,13 @@ def test_multifile_isolation_trampoline_watcher_and_circuit_breaker(tmp_path: pa
     ):
         buf = io.StringIO()
         watcher = NativeWatcher(
-            client, strat_a, poll_interval=0.05, debounce=0.05, show_logs=True, out=buf
+            client,
+            strat_a,
+            poll_interval=0.05,
+            debounce=0.05,
+            show_logs=True,
+            out=buf,
+            reconnect_delays=(0.05, 0.1),
         )
         th = threading.Thread(target=watcher.run, daemon=True)
         th.start()
@@ -957,7 +963,13 @@ def test_watcher_muted_logs_still_detects_kernel_restart(tmp_path: pathlib.Path)
     ):
         buf = io.StringIO()
         watcher = NativeWatcher(
-            client, strat, poll_interval=0.05, debounce=0.05, show_logs=False, out=buf
+            client,
+            strat,
+            poll_interval=0.05,
+            debounce=0.05,
+            show_logs=False,
+            out=buf,
+            reconnect_delays=(0.05, 0.1),
         )
         th = threading.Thread(target=watcher.run, daemon=True)
         th.start()
