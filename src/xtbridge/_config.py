@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 import sys
 import threading
@@ -20,8 +19,6 @@ _CONFIG_STATE_ATTR = "_xtbridge_config_state"
 _LOOPBACK_IPS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 type ExplicitConfigSnapshot = tuple[str | None, int | None, int | None, str | None, bool]
-
-logger = logging.getLogger("xtbridge")
 
 
 def is_loopback_ip(ip: str) -> bool:
@@ -99,13 +96,11 @@ def warn_non_loopback_without_token(
     token: str,
     *,
     message: str,
-    log: logging.Logger = logger,
     stacklevel: int = 2,
 ) -> bool:
-    """当目标或监听地址非本机且未配置 token 时发出日志与 ``RuntimeWarning``。"""
+    """当目标或监听地址非本机且未配置 token 时发出 ``RuntimeWarning``。"""
     if is_loopback_ip(ip) or token:
         return False
-    log.warning(message)
     warnings.warn(message, RuntimeWarning, stacklevel=stacklevel)
     return True
 

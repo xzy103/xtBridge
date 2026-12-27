@@ -155,7 +155,6 @@ def test_accounts_ignored_when_used_as_data_or_native_kernel(
             assert "600000.SH" in ticks
             assert data_k.server is not None
             assert data_k.server.trader_active is False
-            assert data_k.server._shared_warned is False
         finally:
             remote.disconnect()
 

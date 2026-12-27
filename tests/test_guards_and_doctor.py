@@ -134,7 +134,10 @@ def test_cancel_error_callback_emits_sse_and_preserves_async_order() -> None:
         assert cb.cancel_errors[1].error_msg == "重复撤单"
 
 
-def test_allowed_ips_bind_policy_and_dual_side_insecure_warnings() -> None:
+def test_allowed_ips_bind_policy_and_dual_side_insecure_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("WARNING", logger="xtbridge")
     # 1. 默认 ALLOWED_IPS=["127.0.0.1"] 仅本机可连，不触发不安全告警
     with MockQmtKernel() as k_local:
         assert k_local.server is not None
@@ -178,6 +181,9 @@ def test_allowed_ips_bind_policy_and_dual_side_insecure_warnings() -> None:
 
     with _assert_no_warning("非本机地址"):
         xtbridge.connect(ip="192.168.1.88", trade_port=18766, token="tok")
+
+    # 统一由 RuntimeWarning 输出，不再额外通过 logging 重复打印同一条安全警告
+    assert not [r for r in caplog.records if "安全警告" in r.getMessage()]
 
 
 def test_host_and_origin_header_protection() -> None:
@@ -303,8 +309,15 @@ def test_xtbridge_doctor_cli_reports_ok_warnings_and_failures(
         rc = _bootstrap.main(argv)
         return rc, capsys.readouterr().out
 
-    # 1. Linux 双内核健康场景
+    # 1. Linux 单内核健康场景（默认模式，零警告）
     monkeypatch.setattr(sys, "platform", "linux")
+    with MockQmtKernel(account_id="8880001", token="doc-tok") as single_k:
+        rc_single, out_single = run_doctor(single_k, token="doc-tok")
+        assert rc_single == 0
+        assert "单内核模式" in out_single
+        assert "失败 0 项, 警告 0 项" in out_single
+
+    # 2. Linux 双内核健康场景（可选高级模式）
     with (
         MockQmtKernel(account_id="8880001", token="doc-tok") as trade_k,
         MockQmtKernel(account_id="", token="doc-tok") as data_k,
@@ -313,13 +326,13 @@ def test_xtbridge_doctor_cli_reports_ok_warnings_and_failures(
         assert rc == 0
         assert "连通性与版本校验通过" in out
         assert "独立行情内核连通通过" in out
-        assert "失败 0 项" in out
+        assert "失败 0 项, 警告 0 项" in out
 
         rc_bad, out_bad = run_doctor(trade_k, data_k=data_k, token="wrong")
         assert rc_bad == 1
         assert "UNAUTHORIZED" in out_bad
 
-    # 2. 全开放无 Token + 只读模式 + 复用单内核 -> 退出码 0 但输出多项 WARN
+    # 3. 全开放无 Token + 只读模式 -> 退出码 0 但输出安全与只读 WARN
     with MockQmtKernel(
         account_id="8880001",
         allowed_ips=("0.0.0.0",),

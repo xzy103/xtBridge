@@ -188,6 +188,51 @@ class PullRunner:
         self.flush_logs(done=True)
 
 
+def _make_lifecycle_cb(
+    cb_name: str,
+    method_name: str,
+    get_pull: Callable[[], PullRunner | None],
+    get_server: Callable[[], Any] | None,
+) -> Callable[[Any], None]:
+    def _cb(ContextInfo: Any) -> None:
+        if (pull := get_pull()) is not None:
+            getattr(pull, method_name)(ContextInfo)
+        elif get_server is not None and (srv := get_server()) is not None:
+            getattr(srv, method_name)(ContextInfo)
+
+    _cb.__name__ = cb_name
+    return _cb
+
+
+def _make_trade_cb(
+    cb_name: str,
+    srv_method: str,
+    get_pull: Callable[[], PullRunner | None],
+    get_server: Callable[[], Any] | None,
+    *,
+    with_msg: bool = False,
+) -> Callable[..., None]:
+    if with_msg:
+
+        def _cb_with_msg(ContextInfo: Any, info: Any, msg: str = "") -> None:
+            if (pull := get_pull()) is not None:
+                pull.on_callback(cb_name, ContextInfo, info, msg)
+            elif get_server is not None and (srv := get_server()) is not None:
+                getattr(srv, srv_method)(ContextInfo, info, msg)
+
+        _cb_with_msg.__name__ = cb_name
+        return _cb_with_msg
+
+    def _cb(ContextInfo: Any, info: Any) -> None:
+        if (pull := get_pull()) is not None:
+            pull.on_callback(cb_name, ContextInfo, info)
+        elif get_server is not None and (srv := get_server()) is not None:
+            getattr(srv, srv_method)(ContextInfo, info)
+
+    _cb.__name__ = cb_name
+    return _cb
+
+
 def install_qmt_callbacks(
     target_globals: dict[str, Any],
     *,
@@ -198,54 +243,26 @@ def install_qmt_callbacks(
     extra: dict[str, Any] | None = None,
 ) -> None:
     """将大 QMT 生命周期与 6 个交易回调统一绑定到策略全局命名空间。"""
-
-    def after_init(ContextInfo: Any) -> None:
-        if (pull := get_pull()) is not None:
-            pull.on_after_init(ContextInfo)
-        elif get_server is not None and (srv := get_server()) is not None:
-            srv.on_after_init(ContextInfo)
-
-    def handlebar(ContextInfo: Any) -> None:
-        if (pull := get_pull()) is not None:
-            pull.on_handlebar(ContextInfo)
-        elif get_server is not None and (srv := get_server()) is not None:
-            srv.on_handlebar(ContextInfo)
-
-    def _make_cb(cb_name: str, srv_method: str, *, with_msg: bool = False) -> Callable[..., None]:
-        if with_msg:
-
-            def _cb_with_msg(ContextInfo: Any, info: Any, msg: str = "") -> None:
-                if (pull := get_pull()) is not None:
-                    pull.on_callback(cb_name, ContextInfo, info, msg)
-                elif get_server is not None and (srv := get_server()) is not None:
-                    getattr(srv, srv_method)(ContextInfo, info, msg)
-
-            _cb_with_msg.__name__ = cb_name
-            return _cb_with_msg
-
-        def _cb(ContextInfo: Any, info: Any) -> None:
-            if (pull := get_pull()) is not None:
-                pull.on_callback(cb_name, ContextInfo, info)
-            elif get_server is not None and (srv := get_server()) is not None:
-                getattr(srv, srv_method)(ContextInfo, info)
-
-        _cb.__name__ = cb_name
-        return _cb
-
     bindings: dict[str, Any] = {
         "init": init_fn,
-        "after_init": after_init,
-        "handlebar": handlebar,
+        "after_init": _make_lifecycle_cb("after_init", "on_after_init", get_pull, get_server),
+        "handlebar": _make_lifecycle_cb("handlebar", "on_handlebar", get_pull, get_server),
         "stop": stop_fn,
-        "account_callback": _make_cb("account_callback", "on_account_callback"),
-        "order_callback": _make_cb("order_callback", "on_order_callback"),
-        "deal_callback": _make_cb("deal_callback", "on_deal_callback"),
-        "position_callback": _make_cb("position_callback", "on_position_callback"),
-        "orderError_callback": _make_cb(
-            "orderError_callback", "on_order_error_callback", with_msg=True
+        "account_callback": _make_trade_cb(
+            "account_callback", "on_account_callback", get_pull, get_server
         ),
-        "cancelError_callback": _make_cb(
-            "cancelError_callback", "on_cancel_error_callback", with_msg=True
+        "order_callback": _make_trade_cb(
+            "order_callback", "on_order_callback", get_pull, get_server
+        ),
+        "deal_callback": _make_trade_cb("deal_callback", "on_deal_callback", get_pull, get_server),
+        "position_callback": _make_trade_cb(
+            "position_callback", "on_position_callback", get_pull, get_server
+        ),
+        "orderError_callback": _make_trade_cb(
+            "orderError_callback", "on_order_error_callback", get_pull, get_server, with_msg=True
+        ),
+        "cancelError_callback": _make_trade_cb(
+            "cancelError_callback", "on_cancel_error_callback", get_pull, get_server, with_msg=True
         ),
     }
     if extra:

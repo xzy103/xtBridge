@@ -11,9 +11,9 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from ._common import normalize_account_ids
 from ._config import resolve_trade_endpoint
-from ._state import register_trader_instance, unregister_trader_instance
-from .client import BridgeError, BridgeHttpClient, normalize_account_ids
+from .client import BridgeError, BridgeHttpClient
 from .sse import DEFAULT_RECONNECT_DELAYS, DEFAULT_SSE_READ_TIMEOUT, SseEventConsumer
 from .xttype import (
     StockAccount,
@@ -119,7 +119,6 @@ class XtQuantTrader:
         self.callback = callback
         self.sync_wait_ms = max(0, int(sync_wait_ms))
         self.connected = False
-        self._registered_boot_id: str | None = None
 
         gateway_url, eff_token = resolve_trade_endpoint()
         self.client = BridgeHttpClient(gateway_url, token=eff_token)
@@ -184,8 +183,6 @@ class XtQuantTrader:
         self.connected = False
         self.sse_consumer.stop()
         self.client.close()
-        unregister_trader_instance(self._registered_boot_id)
-        self._registered_boot_id = None
 
         executors = (self._async_io_executor, self.executor, self.relaxed_resp_executor)
         self._async_io_executor = None
@@ -256,7 +253,6 @@ class XtQuantTrader:
             self.connected = False
             return -1
 
-        self._sync_boot_id(str(ping_data.get("boot_id", "")))
         self.connected = True
         self.sse_consumer.start(account_ids=kernel_account_ids)
         return 0
@@ -740,12 +736,6 @@ class XtQuantTrader:
 
     # ======================== 回调派发与保序 ========================
 
-    def _sync_boot_id(self, boot_id: str) -> None:
-        if boot_id != self._registered_boot_id:
-            unregister_trader_instance(self._registered_boot_id)
-            self._registered_boot_id = boot_id
-            register_trader_instance(boot_id)
-
     def _invoke_cb_safe(self, handler: Callable[..., Any], *args: Any, label: str) -> None:
         try:
             handler(*args)
@@ -774,6 +764,39 @@ class XtQuantTrader:
         with contextlib.suppress(RuntimeError):
             executor.submit(self._invoke_cb_safe, handler, *args, label=label)
 
+    def _deliver_async_response(
+        self,
+        response: Any,
+        client_req_id: str,
+        *,
+        cb_method: str,
+        pending: set[str],
+        queued_map: dict[str, list[tuple[str, Any]]],
+        resp_exec: ThreadPoolExecutor,
+    ) -> None:
+        cb = self.callback
+        if cb is not None:
+            self._invoke_cb_safe(getattr(cb, cb_method), response, label=cb_method)
+
+        with self._async_order_lock:
+            pending.discard(client_req_id)
+            queued = queued_map.pop(client_req_id, [])
+            if not queued or cb is None:
+                return
+            inline = resp_exec is self.executor
+            if not inline:
+                for ev_name, ev_data in queued:
+                    self._submit_cb(
+                        self.executor,
+                        getattr(cb, _ARG_CALLBACKS[ev_name]),
+                        ev_data,
+                        label=ev_name,
+                    )
+                return
+
+        for ev_name, ev_data in queued:
+            self._invoke_cb_safe(getattr(cb, _ARG_CALLBACKS[ev_name]), ev_data, label=ev_name)
+
     def _dispatch_async_response(
         self,
         response: Any,
@@ -788,35 +811,16 @@ class XtQuantTrader:
             self._clear_pending(pending, queued_map, client_req_id)
             return
 
-        def _deliver() -> None:
-            cb = self.callback
-            if cb is not None:
-                self._invoke_cb_safe(getattr(cb, cb_method), response, label=cb_method)
-
-            inline_events: list[tuple[str, Any]] = []
-            with self._async_order_lock:
-                pending.discard(client_req_id)
-                queued = queued_map.pop(client_req_id, [])
-                if queued and cb is not None:
-                    if resp_exec is self.executor:
-                        inline_events = queued
-                    else:
-                        for ev_name, ev_data in queued:
-                            self._submit_cb(
-                                self.executor,
-                                getattr(cb, _ARG_CALLBACKS[ev_name]),
-                                ev_data,
-                                label=ev_name,
-                            )
-
-            if inline_events and cb is not None:
-                for ev_name, ev_data in inline_events:
-                    self._invoke_cb_safe(
-                        getattr(cb, _ARG_CALLBACKS[ev_name]), ev_data, label=ev_name
-                    )
-
         try:
-            resp_exec.submit(_deliver)
+            resp_exec.submit(
+                self._deliver_async_response,
+                response,
+                client_req_id,
+                cb_method=cb_method,
+                pending=pending,
+                queued_map=queued_map,
+                resp_exec=resp_exec,
+            )
         except RuntimeError:
             self._clear_pending(pending, queued_map, client_req_id)
 
@@ -837,8 +841,6 @@ class XtQuantTrader:
             return True
 
     def _dispatch_event(self, event_name: str, data: Any, client_req_id: str = "") -> None:
-        if event_name == "connected" and (cur_boot_id := self.client.boot_id):
-            self._sync_boot_id(cur_boot_id)
         if self._try_queue_async_event(event_name, data, client_req_id):
             return
 

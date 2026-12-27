@@ -17,7 +17,7 @@ import pytest
 
 import xtbridge
 from mock_kernel import MockQmtKernel, MockXtDataBackend, raiser, wait_until
-from xtbridge import _state, _xtdata_remote, codec
+from xtbridge import _xtdata_remote, codec
 from xtbridge._xtdata_remote import RemoteXtData
 from xtbridge.client import BridgeError
 from xtbridge.kernel.audit import AuditLogger
@@ -283,9 +283,9 @@ def test_dual_instances_isolated_and_pure_xtdata_rejects_trader() -> None:
             assert asset is not None and asset.total_asset == 100_000.0
 
 
-def test_shared_instance_warning_both_orders_and_cross_process() -> None:
+def test_single_kernel_shared_usage_has_no_warning() -> None:
+    # 顺序 A：单内核先连 XtQuantTrader，再连 RemoteXtData -> 正常工作且零警告
     with MockQmtKernel(account_id="8880001") as kernel:
-        # 顺序 A：先连 XtQuantTrader，再连 RemoteXtData -> 告警
         xtbridge.connect(ip=kernel.host, trade_port=kernel.port, data_port=kernel.port)
         with (
             _trader_client(10, auto_connect=True) as trader,
@@ -294,31 +294,19 @@ def test_shared_instance_warning_both_orders_and_cross_process() -> None:
             assert trader.query_stock_asset(StockAccount("8880001")) is not None
             with _capture_runtime_warnings() as runtime_warns:
                 remote.connect()
-            assert len(runtime_warns) == 1
-            assert "同一个大 QMT 策略实例" in str(runtime_warns[0].message)
-            # 内核在收到行情请求后也标记共用告警
-            remote.get_full_tick(["600000.SH"])
-            assert kernel.server is not None and kernel.server._shared_warned is True
+                ticks = remote.get_full_tick(["600000.SH"])
+            assert "600000.SH" in ticks
+            assert not runtime_warns
 
-        # 顺序 B：重置本地状态，模拟跨进程（无本地 XtQuantTrader，但服务端 trader_active=True）
-        _state.reset_instance_state()
-        with _remote_client(auto_connect=False) as remote2:
+    # 顺序 B：单内核先连 RemoteXtData，再连 XtQuantTrader -> 同样零警告
+    with MockQmtKernel(account_id="8880001") as kernel2:
+        xtbridge.connect(ip=kernel2.host, trade_port=kernel2.port, data_port=kernel2.port)
+        with _remote_client(auto_connect=False) as remote2, _trader_client(11) as trader2:
             with _capture_runtime_warnings() as runtime_warns2:
                 remote2.connect()
-            assert len(runtime_warns2) == 1
-
-    # 顺序 C：全新内核，先连 RemoteXtData，再连 XtQuantTrader -> 反向同样告警
-    with MockQmtKernel(account_id="8880001") as kernel2:
-        _state.reset_instance_state()
-        xtbridge.connect(ip=kernel2.host, trade_port=kernel2.port, data_port=kernel2.port)
-        with _remote_client(auto_connect=False) as remote3, _trader_client(11) as trader3:
-            with _capture_runtime_warnings() as warns_pre:
-                remote3.connect()
-            assert not warns_pre
-
-            with _capture_runtime_warnings() as warns_post:
-                assert trader3.connect() == 0
-            assert len(warns_post) == 1
+                assert trader2.connect() == 0
+                assert "600000.SH" in remote2.get_full_tick(["600000.SH"])
+            assert not runtime_warns2
 
 
 # ======================== 4. 行情/财务查询、分片与下载 ========================
@@ -772,9 +760,8 @@ def test_sse_hello_same_boot_does_not_leak_data_refcount() -> None:
 
             boot_id = remote.boot_id
             assert boot_id is not None
-            assert _state._DATA_BOOT_IDS.get(boot_id) == 1
             remote.disconnect()
-            assert boot_id not in _state._DATA_BOOT_IDS
+            assert remote.boot_id is None
 
 
 def test_zombie_subscription_reaped_when_sse_drops_during_subscribe() -> None:

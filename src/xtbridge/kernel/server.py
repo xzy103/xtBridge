@@ -12,23 +12,25 @@ import time
 import traceback
 import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import Any
 
 from .. import __version__
 from .. import xtconstant as _xtconst
+from .._common import DEFAULT_ALLOWED_IPS, normalize_account_ids
 from ._http import (
-    DEFAULT_ALLOWED_IPS,
     LOOPBACK_HOSTS,
     SSE_HEADERS,
+    OrderKey,
+    _Conn,
+    _PendingHttpAck,
+    _SseEvent,
     build_json_response,
     build_raw_response,
     compute_replay,
     create_listen_socket,
     extract_host_name,
     format_sse_frame,
-    normalize_account_ids,
-    normalize_allowed_ips,
     parse_json_object,
     resolve_ip_policy,
 )
@@ -50,10 +52,8 @@ NATIVE_SSE_MAX_SEND_BUF_BYTES = 1024 * 1024
 DATA_SUB_GRACE_SEC = 30.0
 RECOVERY_CHECK_INTERVAL = 0.5
 
-type ConnMode = Literal["http", "sse", "data_sse", "native_sse", "reject", "reject_drain"]
 type QueryParams = dict[str, list[str]]
 type Headers = dict[str, str]
-type OrderKey = tuple[str, int]
 
 _DATA_POST_ACTIONS: dict[str, str] = {
     "/v1/data/full_tick": "full_tick",
@@ -71,9 +71,6 @@ _DATA_POST_ACTIONS: dict[str, str] = {
     "/v1/data/subscribe": "subscribe",
     "/v1/data/unsubscribe": "unsubscribe",
 }
-
-_normalize_account_ids = normalize_account_ids
-_normalize_allowed_ips = normalize_allowed_ips
 
 
 @dataclass(frozen=True)
@@ -100,40 +97,6 @@ class KernelConfig:
     enable_audit_log: bool = True
     audit_log_dir: str = "userdata/logs"
     audit_echo: bool = True
-
-
-@dataclass(eq=False, slots=True)
-class _Conn:
-    sock: socket.socket
-    addr: tuple[str, int]
-    mode: ConnMode = "http"
-    recv_buf: bytearray = field(default_factory=bytearray)
-    send_buf: bytearray = field(default_factory=bytearray)
-    close_after_send: bool = False
-    last_active: float = field(default_factory=time.monotonic)
-    last_ping: float = field(default_factory=time.monotonic)
-    waiting_order_key: OrderKey | None = None
-    waiting_data_req_id: int | None = None
-    data_client_id: str = ""
-    sse_account_ids: frozenset[str] = field(default_factory=frozenset)
-
-
-@dataclass(slots=True)
-class _PendingHttpAck:
-    conn: _Conn
-    close: bool
-    deadline_mono: float
-    client_req_id: str
-    account_id: str
-    order_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class _SseEvent:
-    seq: int
-    event_id: str
-    frame: bytes
-    account_id: str = ""
 
 
 def _is_conn_open(conn: _Conn) -> bool:
@@ -218,8 +181,6 @@ class KernelServer(_TraderMixin):
         self._last_position_sigs: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._last_recovery_check_mono: float = 0.0
         self.trader_active: bool = False
-        self._data_used: bool = False
-        self._shared_warned: bool = False
 
         self.registries: dict[str, OrderRegistry] = {
             aid: OrderRegistry(pending_cancel_timeout=config.pending_cancel_timeout, now_dt=now_dt)
@@ -635,12 +596,6 @@ class KernelServer(_TraderMixin):
     def _mark_trader_used(self) -> None:
         if not self.trader_active:
             self.trader_active = True
-            self._check_shared_usage()
-
-    def _mark_data_used(self) -> None:
-        if not self._data_used:
-            self._data_used = True
-            self._check_shared_usage()
 
     def _mark_native_used(self) -> None:
         if not self.native_active:
@@ -660,16 +615,6 @@ class KernelServer(_TraderMixin):
     def _trader_callbacks_active(self) -> bool:
         return self.has_trader and not (self.native_active and not self.trader_active)
 
-    def _check_shared_usage(self) -> None:
-        if self.has_trader and self.trader_active and self._data_used and not self._shared_warned:
-            self._shared_warned = True
-            self.logger.warning(
-                "当前大 QMT 策略实例同时承接交易与远程 xtdata 行情服务 (boot_id="
-                f"{self.boot_id})。批量行情查询/下载或重启升级可能影响交易稳定性，"
-                "建议单独开启一个策略实例（留空 ACCOUNT_IDS、使用独立端口如 18767）"
-                "专职承接 xtdata。"
-            )
-
     def _check_host_and_origin(self, headers: Headers) -> tuple[str, str] | None:
         if headers.get("origin", "").strip():
             return "FORBIDDEN_ORIGIN", "browser cross-origin requests are forbidden"
@@ -681,6 +626,57 @@ class KernelServer(_TraderMixin):
             if self.bind_host == "127.0.0.1" and hostname not in LOOPBACK_HOSTS:
                 return "FORBIDDEN_HOST", f"Host header {raw_host!r} is not allowed on loopback"
         return None
+
+    def _dispatch_trader_get(
+        self,
+        conn: _Conn,
+        path: str,
+        qs: QueryParams,
+        headers: Headers,
+        *,
+        close: bool,
+    ) -> bool:
+        match path:
+            case "/v1/events":
+                self._handle_sse(conn, qs, headers)
+            case "/v1/asset":
+                self._handle_asset(conn, qs, close=close)
+            case "/v1/positions":
+                self._handle_positions(conn, qs, close=close)
+            case "/v1/orders":
+                self._handle_orders_get(conn, qs, close=close)
+            case "/v1/trades":
+                self._handle_trades(conn, qs, close=close)
+            case "/v1/accounts":
+                self._handle_accounts(conn, close=close)
+            case "/v1/account/status":
+                self._handle_account_status(conn, close=close)
+            case _:
+                return False
+        return True
+
+    def _dispatch_trader_post(
+        self,
+        conn: _Conn,
+        path: str,
+        body: bytes,
+        *,
+        close: bool,
+    ) -> bool:
+        match path:
+            case "/v1/orders":
+                self._handle_order_post(conn, body, close=close)
+            case "/v1/orders/cancel":
+                self._handle_order_cancel(conn, body, close=close)
+            case "/v1/subscribe":
+                self._handle_subscribe(conn, body, close=close)
+            case "/v1/admin/pause":
+                self._handle_admin_pause(conn, body, close=close)
+            case "/v1/admin/cancel_all":
+                self._handle_admin_cancel_all(conn, body, close=close)
+            case _:
+                return False
+        return True
 
     def _dispatch_trader(
         self,
@@ -704,33 +700,13 @@ class KernelServer(_TraderMixin):
             return
 
         self._mark_trader_used()
-        match (method, path):
-            case ("GET", "/v1/events"):
-                self._handle_sse(conn, qs, headers)
-            case ("GET", "/v1/asset"):
-                self._handle_asset(conn, qs, close=close)
-            case ("GET", "/v1/positions"):
-                self._handle_positions(conn, qs, close=close)
-            case ("GET", "/v1/orders"):
-                self._handle_orders_get(conn, qs, close=close)
-            case ("GET", "/v1/trades"):
-                self._handle_trades(conn, qs, close=close)
-            case ("POST", "/v1/orders"):
-                self._handle_order_post(conn, body, close=close)
-            case ("POST", "/v1/orders/cancel"):
-                self._handle_order_cancel(conn, body, close=close)
-            case ("GET", "/v1/accounts"):
-                self._handle_accounts(conn, close=close)
-            case ("GET", "/v1/account/status"):
-                self._handle_account_status(conn, close=close)
-            case ("POST", "/v1/subscribe"):
-                self._handle_subscribe(conn, body, close=close)
-            case ("POST", "/v1/admin/pause"):
-                self._handle_admin_pause(conn, body, close=close)
-            case ("POST", "/v1/admin/cancel_all"):
-                self._handle_admin_cancel_all(conn, body, close=close)
-            case _:
-                self._send_err(conn, 404, "NOT_FOUND", f"not found: {method} {path}", close=close)
+        handled = (
+            self._dispatch_trader_get(conn, path, qs, headers, close=close)
+            if method == "GET"
+            else method == "POST" and self._dispatch_trader_post(conn, path, body, close=close)
+        )
+        if not handled:
+            self._send_err(conn, 404, "NOT_FOUND", f"not found: {method} {path}", close=close)
 
     def _dispatch(
         self,
@@ -796,7 +772,6 @@ class KernelServer(_TraderMixin):
         *,
         close: bool,
     ) -> None:
-        self._mark_data_used()
         accept_gzip = "gzip" in headers.get("accept-encoding", "").lower()
 
         match (method, path):
@@ -1193,7 +1168,6 @@ class KernelServer(_TraderMixin):
             "trader_active": self.trader_active,
             "native_active": self.native_active,
             "trading_paused": self.trading_paused,
-            "shared_warning": self._shared_warned,
             "poll": {
                 "count": self.poll_count,
                 "last_ms": round(self._last_poll_ms, 3),

@@ -15,6 +15,7 @@ uv sync
 uv run ruff check src tests
 uv run ruff format --check src tests
 uv run ty check src tests
+uv run complexipy
 uv run pytest -n auto --maxprocesses=8 -v
 ```
 
@@ -137,10 +138,10 @@ xtbridge doctor --ip 192.168.31.100 --trade-port 18766 --data-port 18767 --token
 命令以纯文本打印诊断报告，每项结果以 `[OK]` / `[INFO]` / `[WARN]` / `[FAIL]` 标注级别：
 
 1. **版本与配置摘要**：打印版本、`sys.platform` 与生效的 `ip` / `trade_port` / `data_port` / `token`（脱敏显示）；目标为非本机地址且未配 `token` 时输出 `[WARN]`。
-2. **`[1/2] 检查交易内核`**：探测交易内核 `/v1/ping` 与 `/v1/health`，输出连通耗时、`boot_id`、`listen`、`uptime`、`capabilities`、安全与运行告警（`insecure_open`、`read_only`、`trading_paused`、`shared_warning`）、主循环 `poll` 统计、交易账号与 `ready` 状态以及同实例行情服务指标（若有）。
+2. **`[1/2] 检查交易内核`**：探测交易内核 `/v1/ping` 与 `/v1/health`，输出连通耗时、`boot_id`、`listen`、`uptime`、`capabilities`、安全与运行告警（`insecure_open`、`read_only`、`trading_paused`）、主循环 `poll` 统计、交易账号与 `ready` 状态以及同实例行情服务指标（若有）。
 3. **`[2/2] 检查行情通道`**：
    - **Windows**：检查本地是否安装 `xtquant`，并对原生行情端口（`data_port` 或 `58610`）执行 TCP 探测（异常均记 `[WARN]`）。
-   - **非 Windows**：复用交易端口时输出 `[WARN]` 建议拆分独立行情内核；指定独立 `data_port` 时探测独立行情内核的 `/v1/ping` 与 `/v1/health`，校验 `xtdata` 能力并检查是否与交易内核 `boot_id` 相同。
+   - **非 Windows**：复用交易端口时输出 `[OK]` 确认为单内核模式；指定独立 `data_port` 时探测独立行情内核的 `/v1/ping` 与 `/v1/health`，校验 `xtdata` 能力并检查是否与交易内核 `boot_id` 相同。
 4. **汇总行**：输出 `诊断完成: 失败 <N> 项, 警告 <M> 项`。
 
 ## 未开发的扩展 / 高级功能

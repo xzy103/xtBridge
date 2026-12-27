@@ -5,7 +5,6 @@
 - 仅在调用返回 ``DataFrame`` / ``ndarray`` 的接口时懒导入 ``pandas`` / ``numpy``
 - 大批量请求自动分片合并，避免单次大包拖慢大 QMT 或触发超时
 - 独立行情 SSE 通道 ``/v1/data/events`` 消费实时推送，支持断线重连自动重订阅
-- 与本地 ``XtQuantTrader`` 或服务端 ``trader_active`` 命中同一策略实例时输出明确警告
 """
 
 from __future__ import annotations
@@ -27,7 +26,6 @@ from typing import Any
 
 from . import __version__
 from ._config import get_config_generation, resolve_remote_data_endpoint
-from ._state import notify_data_trader_active, register_data_instance, unregister_data_instance
 from .client import BridgeError, BridgeHttpClient
 from .codec import FRAME_CONTENT_TYPE, decode_frame
 from .sse import (
@@ -332,7 +330,6 @@ class RemoteXtData:
         self._lock = threading.RLock()
         self._client: BridgeHttpClient | None = None
         self._synced_gen: int = -1
-        self._registered_boot_id: str | None = None
         self._client_id: str = uuid.uuid4().hex
 
         self._sub_seq = 0
@@ -400,14 +397,10 @@ class RemoteXtData:
                 http_client.close()
                 raise
 
-            boot_id = str(ping_data.get("boot_id", ""))
-            trader_active = bool(ping_data.get("trader_active", False))
             self._client = http_client
             self._synced_gen = cur_gen
             self._client_id = uuid.uuid4().hex
-            self._registered_boot_id = boot_id
 
-            register_data_instance(boot_id, trader_active=trader_active)
             if self._should_hello():
                 self.hello(ping_data)
             return self
@@ -430,7 +423,6 @@ class RemoteXtData:
             cb_exec = self._cb_executor
             resub_exec = self._resub_executor
             subs = list(self._subs.values())
-            boot_id = self._registered_boot_id
 
             self._client = None
             self._synced_gen = -1
@@ -439,7 +431,6 @@ class RemoteXtData:
             self._resub_executor = None
             self._subs.clear()
             self._remote_to_client.clear()
-            self._registered_boot_id = None
 
         if client is not None:
             for sub in subs:
@@ -452,7 +443,6 @@ class RemoteXtData:
                 executor.shutdown(wait=False)
         if client is not None:
             client.close()
-        unregister_data_instance(boot_id)
 
     def hello(self, ping_data: dict[str, Any] | None = None) -> None:
         if not self._should_hello():
@@ -1015,18 +1005,11 @@ class RemoteXtData:
 
     def _on_sse_hello(self, payload: dict[str, Any], is_reconnect: bool) -> None:
         new_boot_id = str(payload.get("boot_id", ""))
-        trader_active = bool(payload.get("trader_active", False))
         with self._lock:
-            same_boot = bool(new_boot_id and new_boot_id == self._registered_boot_id)
-            if new_boot_id and not same_boot:
-                old_boot_id = self._registered_boot_id
-                self._registered_boot_id = new_boot_id
-                if self._client is not None:
-                    self._client.set_boot_id(new_boot_id)
-                unregister_data_instance(old_boot_id)
-                register_data_instance(new_boot_id, trader_active=trader_active)
-            elif new_boot_id and trader_active:
-                notify_data_trader_active(new_boot_id)
+            old_boot_id = self._client.boot_id if self._client is not None else None
+            same_boot = bool(new_boot_id and new_boot_id == old_boot_id)
+            if new_boot_id and not same_boot and self._client is not None:
+                self._client.set_boot_id(new_boot_id)
             resub_exec = self._resub_executor
             has_subs = bool(self._subs)
 
@@ -1193,7 +1176,6 @@ class RemoteXtData:
                 f"sample={codes[:3]})，全市场高频推送可能造成较高带宽与序列化压力，"
                 "建议缩小标的列表或使用独立纯行情大 QMT 实例。"
             )
-            logger.warning(msg)
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return self._register_sub(
             kind="whole_quote",
