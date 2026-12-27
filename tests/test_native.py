@@ -361,7 +361,7 @@ def test_multifile_isolation_trampoline_watcher_and_circuit_breaker(tmp_path: pa
     ):
         buf = io.StringIO()
         watcher = NativeWatcher(
-            client, strat_a, poll_interval=0.05, debounce=0.05, enable_logs=True, out=buf
+            client, strat_a, poll_interval=0.05, debounce=0.05, show_logs=True, out=buf
         )
         th = threading.Thread(target=watcher.run, daemon=True)
         th.start()
@@ -882,3 +882,132 @@ def test_native_source_coding_gbk_and_utf8_variants_all_execute(tmp_path: pathli
                 mode="reinit",
             )
             assert k.ctx.__dict__["msg"] == "直推BOM中文"
+
+
+def test_native_run_signature_and_debug_mode() -> None:
+    import importlib
+    import inspect
+
+    from xtbridge.client import BridgeError
+
+    live_native = importlib.import_module("xtbridge.native")
+    sig = inspect.signature(live_native.run)
+    assert set(sig.parameters) == {
+        "ip",
+        "port",
+        "token",
+        "watch",
+        "reinit",
+        "project_dir",
+        "backtest",
+        "debug",
+        "debug_timeout",
+        "reset_on_exit",
+    }
+    assert sig.parameters["debug"].default == "off"
+    assert sig.parameters["debug_timeout"].default == 60
+
+    # debug 仅接受 "off" / "on" / "vscode" 字符串语义
+    assert live_native._resolve_debug_mode("off") == ""
+    assert live_native._resolve_debug_mode("on") == "pdb"
+    assert live_native._resolve_debug_mode("vscode") == "dap"
+    assert live_native._resolve_debug_mode(" VSCode ") == "dap"
+
+    for invalid in (None, False, True, "pdb", "dap", "unknown"):
+        with pytest.raises(ValueError, match="'off' / 'on' / 'vscode'"):
+            live_native._resolve_debug_mode(invalid)
+
+    # debug_timeout 校验：接受正整数/正浮点数，拒绝非正数或非法类型
+    assert live_native._resolve_debug_timeout(60) == 60.0
+    assert live_native._resolve_debug_timeout(120.5) == 120.5
+    for bad_timeout in (0, -5, True, "60", float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="debug_timeout"):
+            live_native._resolve_debug_timeout(bad_timeout)
+
+    # DAP 默认优先 5678，端口冲突时自动回退至随机空闲端口
+    attempted_ports: list[int] = []
+
+    class _StubDebugClient:
+        def start_debug(self, *, mode: str, timeout: float, port: int) -> dict[str, Any]:
+            attempted_ports.append(port)
+            if port == 5678:
+                raise BridgeError("NATIVE_DEBUG_ERROR", "address already in use")
+            return {"mode": mode, "timeout": timeout, "port": 19001 if port == 0 else port}
+
+    stub = _StubDebugClient()
+    info_auto = live_native._start_debug_session(stub, debug_mode="dap", timeout=60.0)
+    assert attempted_ports == [5678, 0]
+    assert info_auto["port"] == 19001
+
+    attempted_ports.clear()
+    info_pdb = live_native._start_debug_session(stub, debug_mode="pdb", timeout=60.0)
+    assert attempted_ports == [0]
+    assert info_pdb["port"] == 19001
+
+
+def test_watcher_muted_logs_still_detects_kernel_restart(tmp_path: pathlib.Path) -> None:
+    strat = tmp_path / "quiet_strat.py"
+    strat.write_text(
+        "def init(ContextInfo):\n    print('noisy_init_log')\n    ContextInfo.v = 1\n",
+        encoding="utf-8",
+    )
+    with (
+        MockQmtKernel(account_id="") as k,
+        NativeClient(ip=k.host, port=k.port) as client,
+    ):
+        buf = io.StringIO()
+        watcher = NativeWatcher(
+            client, strat, poll_interval=0.05, debounce=0.05, show_logs=False, out=buf
+        )
+        th = threading.Thread(target=watcher.run, daemon=True)
+        th.start()
+        try:
+            assert wait_until(lambda: watcher.push_count >= 1, timeout=3.0)
+            prev_pushes = watcher.push_count
+            k.restart_kernel(keep_port=True)
+            assert wait_until(lambda: watcher.push_count > prev_pushes, timeout=5.0)
+            assert "noisy_init_log" not in buf.getvalue()
+        finally:
+            watcher.stop()
+            th.join(timeout=3.0)
+
+
+def test_remote_pdb_client_tracks_prompt_state() -> None:
+    from xtbridge.native._debug_client import RemotePdbClient
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    accepted: list[socket.socket] = []
+
+    def _accept() -> None:
+        conn, _ = srv.accept()
+        accepted.append(conn)
+        assert conn.recv(64).startswith(b"AUTH tok123")
+        conn.sendall(b"OK\n")
+
+    t = threading.Thread(target=_accept, daemon=True)
+    t.start()
+    out_buf = io.StringIO()
+    client = RemotePdbClient("127.0.0.1", port, "tok123", stdin=io.StringIO("c\n"), stdout=out_buf)
+    try:
+        client.connect()
+        t.join(timeout=2.0)
+        conn = accepted[0]
+        assert client.in_prompt is False
+
+        recv_th = threading.Thread(target=client._recv_loop, daemon=True)
+        recv_th.start()
+        conn.sendall(b"> demo.py(3)handlebar()\n(qmt-pdb) ")
+        assert wait_until(lambda: client.in_prompt, timeout=2.0)
+
+        conn.sendall(b"\n[xtbridge.debug] resumed\n")
+        assert wait_until(lambda: not client.in_prompt, timeout=2.0)
+        client.close()
+        recv_th.join(timeout=2.0)
+    finally:
+        for c in accepted:
+            c.close()
+        srv.close()

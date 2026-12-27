@@ -21,11 +21,13 @@ from typing import Any
 
 from . import __version__, _config, _state
 from .kernel import RUNTIMES_ATTR, KernelServer, mount
+from .kernel.server import _normalize_allowed_ips
 
 DEFAULT_DRY_RUN_PORT = 18766
 DEFAULT_DRY_RUN_ACCOUNT = "8880001"
 DEFAULT_DRY_RUN_CASH = 1_000_000.0
 DEFAULT_DRY_RUN_PRICE = 10.0
+DEFAULT_DRY_RUN_ALLOWED_IPS: tuple[str, ...] = ("127.0.0.1",)
 DEFAULT_COMMISSION_RATE = 0.0003
 
 _OP_BUY = 23
@@ -609,7 +611,7 @@ class DryRunEnv:
         t_plus_one: bool = False,
         port: int = 0,
         token: str = "",
-        allowed_ips: Sequence[str] = (),
+        allowed_ips: Sequence[str] = DEFAULT_DRY_RUN_ALLOWED_IPS,
         read_only: bool = False,
         poll_interval_sec: float = 0.01,
         order_delay_sec: float = 0.02,
@@ -620,7 +622,7 @@ class DryRunEnv:
         self.account_ids: tuple[str, ...] = _normalize_accounts(account_id)
         self.requested_port = int(port)
         self.token = str(token)
-        self.allowed_ips = tuple(allowed_ips)
+        self.allowed_ips = tuple(sorted(_normalize_allowed_ips(allowed_ips)))
         self.read_only = bool(read_only)
         self.auto_fill = bool(auto_fill)
         self.commission_rate = max(0.0, float(commission_rate))
@@ -1376,7 +1378,7 @@ def dry_run(
     t_plus_one: bool = False,
     port: int = 0,
     token: str = "",
-    allowed_ips: Sequence[str] = (),
+    allowed_ips: Sequence[str] = DEFAULT_DRY_RUN_ALLOWED_IPS,
     read_only: bool = False,
     auto_connect: bool = True,
 ) -> DryRunEnv:
@@ -1486,18 +1488,25 @@ def run_dry_run(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
     accounts = _parse_cli_accounts(ns.account)
-    env = DryRunEnv(
-        account_id=accounts,
-        cash=ns.cash,
-        auto_fill=bool(ns.auto_fill),
-        commission_rate=ns.commission_rate,
-        t_plus_one=bool(ns.t_plus_one),
-        port=ns.port,
-        token=ns.token,
-        allowed_ips=tuple(ns.allowed_ip or ()),
-        read_only=bool(ns.read_only),
-        auto_connect=False,
+    cli_allowed_ips = (
+        tuple(ns.allowed_ip) if ns.allowed_ip is not None else DEFAULT_DRY_RUN_ALLOWED_IPS
     )
+    try:
+        env = DryRunEnv(
+            account_id=accounts,
+            cash=ns.cash,
+            auto_fill=bool(ns.auto_fill),
+            commission_rate=ns.commission_rate,
+            t_plus_one=bool(ns.t_plus_one),
+            port=ns.port,
+            token=ns.token,
+            allowed_ips=cli_allowed_ips,
+            read_only=bool(ns.read_only),
+            auto_connect=False,
+        )
+    except ValueError as exc:
+        print(f"参数错误: {exc}", file=sys.stderr)
+        return 2
 
     stop_flag = threading.Event()
 

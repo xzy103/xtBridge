@@ -74,7 +74,7 @@ class NativeWatcher:
         mode: str = "hot",
         poll_interval: float = 0.25,
         debounce: float = 0.2,
-        enable_logs: bool = True,
+        show_logs: bool = True,
         out: TextIO | None = None,
         on_deploy: Callable[[DeployResult], None] | None = None,
     ) -> None:
@@ -86,7 +86,7 @@ class NativeWatcher:
         self.mode = mode
         self.poll_interval = max(0.05, float(poll_interval))
         self.debounce = max(0.0, float(debounce))
-        self.enable_logs = enable_logs
+        self.show_logs = show_logs
         self._out = out if out is not None else sys.stdout
         self._on_deploy = on_deploy
 
@@ -101,7 +101,8 @@ class NativeWatcher:
         self._out.flush()
 
     def _on_remote_log(self, ev: NativeLogEvent) -> None:
-        self._write_line(format_log_event(ev))
+        if self.show_logs:
+            self._write_line(format_log_event(ev))
 
     def _on_kernel_restart(self, old_boot: str, new_boot: str) -> None:
         self._write_line(
@@ -144,12 +145,11 @@ class NativeWatcher:
             f"[xtbridge.native] 正在监听 {self.target} -> {self.client.config.base_url} "
             f"(mode={self.mode}, Ctrl+C 退出)"
         )
-        if self.enable_logs:
-            self._log_stream = self.client.start_log_stream(
-                self._on_remote_log,
-                on_restart=self._on_kernel_restart,
-            )
-            self._log_stream.wait_connected(timeout=2.0)
+        self._log_stream = self.client.start_log_stream(
+            self._on_remote_log,
+            on_restart=self._on_kernel_restart,
+        )
+        self._log_stream.wait_connected(timeout=2.0)
 
         prev_snap = _snapshot_tree(self.target)
         if initial_push:

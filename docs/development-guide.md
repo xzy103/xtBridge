@@ -30,7 +30,7 @@ uv run pytest -v
    C:\QMT\中航证券QMT实盘-交易端\bin.x64\python.exe -m pip install --no-deps -e C:\workspace\xtBridge
    ```
 
-2. 执行 `uv run xtbridge bootstrap`（或在 Python 中调用 `xtbridge.print_bootstrap()`）获取内核引导脚本，粘贴到大 QMT 策略编辑器中，填入 `ACCOUNT_IDS`（支持单账号或多账号列表），并将 `XTBRIDGE_VERSION` 设为当前本地版本号（如 `"0.1.1"`，跳过 PyPI 拉取）后启动。若同一大 QMT 进程内同时运行多个 xtBridge 实例，修改本地源码后需先停止全部实例再重启，以触发模块热重载。
+2. 执行 `uv run xtbridge bootstrap` 获取内核引导脚本，粘贴到大 QMT 策略编辑器中，填入 `ACCOUNT_IDS`（支持单账号或多账号列表），并将 `XTBRIDGE_VERSION` 设为当前本地版本号（如 `"0.1.1"`，跳过 PyPI 拉取）后启动。若同一大 QMT 进程内同时运行多个 xtBridge 实例，修改本地源码后需先停止全部实例再重启，以触发模块热重载。
 3. 验证服务与链路：
    - 在策略环境执行 `uv run xtbridge doctor`（或请求 `GET /v1/ping` / `GET /v1/health`），确认版本一致性、安全配置、账号恢复 `ready` 状态与运行指标。
    - 无需真实大 QMT 时，可直接执行 `uv run xtbridge dry-run --port 18766 --account 8880001 --auto-fill` 或在脚本中调用 `xtbridge.dry_run()` 进行离线仿真联调。

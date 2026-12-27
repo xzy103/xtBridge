@@ -15,7 +15,7 @@ ACCOUNT_IDS = ["你的资金账号"]  # 股票资金账号列表，支持多账�
 XTBRIDGE_VERSION = "latest"    # "latest" 每次启动拉取最新；指定版本如 "0.1.0" 已匹配则跳过拉取
 PORT = 18766                   # 监听端口；同一大 QMT 内可并行多个内核实例 PORT 不能相同
 API_TOKEN = ""                 # 默认留空不鉴权；跨机访问强烈建议设为强随机令牌
-ALLOWED_IPS = []               # 允许连接的 IP 列表；[] 仅本机，["0.0.0.0"] 不限制
+ALLOWED_IPS = ["127.0.0.1"]    # 允许连接的 IP 列表；默认仅本机，["0.0.0.0"] 不限制，不能为空
 READ_ONLY = False              # 只读模式：True 时禁止报单与撤单
 # -------------------------------------
 
@@ -53,7 +53,7 @@ _k.mount(
 """
 
 
-def print_bootstrap() -> None:
+def _print_bootstrap() -> None:
     """打印大 QMT 内核引导脚本内容与粘贴指引。"""
     print(
         "请复制以下内容，粘贴到大 QMT 新建的空白 Python 策略中。\n"
@@ -78,7 +78,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     match args:
         case [] | ["bootstrap"]:
-            print_bootstrap()
+            _print_bootstrap()
             return 0
         case ["doctor", *rest]:
             from ._doctor import run_doctor

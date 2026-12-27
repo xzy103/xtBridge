@@ -631,7 +631,7 @@ class MockQmtKernel:
         account_ids: tuple[str, ...] | list[str] | None = None,
         port: int = 0,
         token: str = "",
-        allowed_ips: tuple[str, ...] = (),
+        allowed_ips: tuple[str, ...] = ("127.0.0.1",),
         read_only: bool = False,
         extra_globals: dict[str, Any] | None = None,
         poll_interval_sec: float = 0.01,

@@ -1,122 +1,122 @@
-## 05 Native 模式
+# Native 模式
 
 如果你编写的是**大 QMT 原生策略**（使用 `ContextInfo`、`init`、`handlebar`、`passorder` 等），但希望在 VS Code / PyCharm 中获得现代化编辑、保存即热重载、历史回测与断点调试体验，只需在策略脚本顶部调用 `native.run(...)` 即可。
 
-### 5.1 实盘 / 模拟盘热重载（Push 模式）
+基本用法：[大 QMT Native 模式](../README.md#大-qmt-native-模式)
 
-1. 在大 QMT 新建空白策略，粘贴 `xtbridge bootstrap` 输出的统一内核引导代码，保持默认端口 `PORT = 18766`（同一大 QMT 并行多个内核时设置不冲突的端口）后在实盘页启动。
-2. 在外部编辑器编写策略脚本并直接运行（`python strategy.py` 或 IDE 一键运行），无论是否写 `#coding:gbk`、文件为 UTF-8 或 GBK 编码均会自动处理执行：
+## 入口参数
+
+`native.run()` 是 xtBridge Native 模式的双态启动入口：把它写在策略脚本顶部后，你可以直接用 VS Code / PyCharm 等外部 IDE 运行这份大 QMT 原生策略文件，由它负责把代码送到大 QMT 中运行、热重载、回测或远程调试，而无需手动复制代码到大 QMT 编辑器。
+
+| 基础参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `ip` | `127.0.0.1` | 大 QMT 所在主机 IP，支持环境变量 `XTBRIDGE_IP` |
+| `port` | `18766` | 大 QMT 交易内核端口，支持环境变量 `XTBRIDGE_NATIVE_PORT` |
+| `token` | `""` | 大 QMT 中设置的鉴权令牌，支持环境变量 `XTBRIDGE_TOKEN` |
+| `watch` | `True` | 是否常驻监听文件变化（保存即热重载） |
+| `reinit` | `False` | 是否每次热重载都重新执行 `init()` |
+| `project_dir` | `None` | 多文件项目支持，默认值 `None`表示仅推送当前脚本文件 |
+| `backtest` | `False` | 是否启用回测模式 |
+| `debug` | `"off"` | 远程调试模式支持：`off` / `on` / `vscode` |
+| `debug_timeout` | `60` | 断点暂停无交互自动恢复超时时间（秒） |
+| `reset_on_exit` | `False` | 退出监听时是否卸载大 QMT 中当前运行的策略 |
+
+部分参数详解：
+
+- **port**
+  - 18766（默认）
+  - 大 QMT 中有多个内核时，应设置该参数，以连接对应内核
+- **watch**
+  - True（默认）：适合日常开发，保存脚本立即热重载并实时输出日志
+  - False：适合策略开发完成后，正式发布运行
+- **project_dir**
+  - None（默认）：仅推送当前单个 `.py` 文件
+  - True：打包当前脚本所在目录
+  - 相对路径：例如 `..` 表示可以引用当前脚本的上层目录的公共包
+  - 绝对路径：指定公共模块所在的目录，win写法：`r"D:\workspace\repo"` 或 `"D:/workspace/repo"`
+- **backtest**
+  - False（默认）：实盘与模拟盘模式
+  - True：回测模式，启用后大 QMT 中策略编辑面板中点击“回测”，会拉取编辑器的代码
+- **debug**
+  - off（默认）：关闭断点调试
+  - on：开启命令行断点调试（PDB），在目标代码行加入 `breakpoint()` 即可交互排查
+  - vscode：开启 VS Code 原生断点调试（DAP），可在 VS Code 中直接打红点、看调用栈和变量
+- **debug_timeout**
+  - 60（默认）：调试命中断点暂停后，无交互达到该秒数自动恢复大 QMT 执行，防止内核卡死，`debug=on/vscode` 时生效
+- **reset_on_exit**
+  - False（默认）：关闭本地脚本后策略继续留在大 QMT 中运行
+  - True：做高风险实验或临时联调、希望终端退出时立刻停机并卸载策略与定时任务
+
+## 热重载执行（Push 模式）
+
+大 QMT 内核在实盘 / 模拟盘中启动，内核启动常规 HTTP / SSE 服务，等待外部编辑器 Push 代码。执行外部编辑器中的策略脚本后，在编辑器中更新代码，每次保存都会自动将代码推送（push）到大 QMT 中执行。
 
 ```python
+# 可选导入：仅用于 IDE 类型补全与消除红线，不写并省略类型注解也能正常执行
+# from xtbridge.native import ContextInfo, passorder
 from xtbridge import native
 
-# 可选导入：仅用于 IDE 类型补全与消除红线，不写或省略类型注解也能 100% 正常执行
-from xtbridge.native import ContextInfo, passorder
-
-# 脚本与大 QMT 同机且使用默认端口 18766 时可空参调用；被推送到大 QMT 内执行时本行自动跳过
 native.run()
 
+# ---------- 以下按大 QMT 格式正常编码 ----------
 
-def init(ContextInfo: ContextInfo) -> None:
-    ContextInfo.account_id = "8880001"
-    ContextInfo.set_account(ContextInfo.account_id)
-    ContextInfo.stock = "000001.SZ"
-    ContextInfo.counter = 0
-    print("初始化完成:", ContextInfo.get_stock_name(ContextInfo.stock))
+
+def init(ContextInfo: ContextInfo) -> None: ...
 
 
 def on_reload(ContextInfo: ContextInfo) -> None:
-    # 可选钩子：保存热替换代码时触发，刷新参数同时保留 ContextInfo 已有运行状态
+    # 可选钩子：热更新代码时触发，刷新参数同时保留 ContextInfo 已有运行状态
     print("代码已热更新，当前计数:", ContextInfo.counter)
-
-
-def handlebar(ContextInfo: ContextInfo) -> None:
-    ContextInfo.counter += 1
-    tick = ContextInfo.get_full_tick([ContextInfo.stock])
-    print(f"bar={ContextInfo.barpos} count={ContextInfo.counter} tick={tick}")
 ```
 
-常见用法速览：
+## 历史回测（Pull 模式）
 
-- **默认持续热重载（`watch=True`）**：首次运行推送并执行 `init`，后续每次保存文件自动热替换函数（保留 `ContextInfo` 运行状态），终端实时输出大 QMT `print()` 与可直接点击跳转的本地路径异常堆栈，且检测到大 QMT 重启后自动重新推送。
-- **单次推送即退出**：`native.run(watch=False)`
-- **每次保存重跑 `init`**：`native.run(reinit=True)`
-- **多文件项目策略**：`native.run(project_dir=True)` 自动打包当前脚本所在目录（或传相对/绝对目录路径如 `project_dir="./my_strategy"`），通过纯内存模块钩子加载，支持子包与相对导入，完全绕过大 QMT 禁读本地文件限制，且多端口同名模块彼此隔离。
-- **指定端口 / 跨机推送**：并行多个内核时传入对应 `port`（如 `native.run(port=18768)`）；跨机访问使用 `native.run(ip="192.168.1.50", token="your-token")`（也支持环境变量 `XTBRIDGE_IP` / `XTBRIDGE_NATIVE_PORT` / `XTBRIDGE_TOKEN`）。
-
-### 5.2 历史回测（Pull 模式）
-
-模型研究（历史回测）点击“回测”后会在极短时间内连续跑完 `init` 与全量历史 `handlebar`，采用反向 **Pull-on-Start** 拉取机制无缝打通外部编辑器：
-
-1. 在大 QMT 模型研究（回测）策略中粘贴同一份 `xtbridge bootstrap` 引导代码，默认使用 `PORT = 18766`（若与实盘内核同时运行，改为不冲突的端口如 `PORT = 18769`，也可直接调用 `xtbridge.kernel.mount_pull(globals(), url="http://127.0.0.1:18766")`）。当大 QMT 以回测模式（`do_back_test=True`）运行时，内核会自动切换为 Pull 模式。
-2. 在外部编辑器策略顶部设为 `backtest=True` 并运行脚本：
+大 QMT 内核在模型研究/编辑区域启动，内核会自动切换为 Pull 模式，点击“回测”后会主动拉取（pull）外部编辑器代码来跑回测。
 
 ```python
 from xtbridge import native
 
-native.run(backtest=True)  # 若修改了内核 PORT 可传 port=...；多文件项目可加 project_dir=True
+native.run(backtest=True)
+
+# ---------- 以下按大 QMT 格式正常编码 ----------
 
 
-def init(ContextInfo):
-    ContextInfo.stock = "000001.SZ"
+def init(ContextInfo): ...
 
 
 def handlebar(ContextInfo):
     print("backtest bar:", ContextInfo.barpos)
 ```
 
-3. 保持外部脚本运行，在大 QMT 中修改完代码直接点击“回测”：大 QMT `init()` 会即时拉取最新源码在内存中编译执行，并按批次将 `print()`、变量快照与回测汇总实时回传到外部终端。原理细节见 [回测 Pull 模式文档](docs/native-backtest-pull.md)。
-
-### 5.3 远程调试与非阻塞探针
+## 远程调试与非阻塞探针
 
 所有调试开关均位于调用侧（内核无需额外配置），支持三种由轻到重的手段：
 
-1. **非阻塞变量快照（实盘与回测均安全可用）**：
+1. **非阻塞变量快照**
 
-```python
-def handlebar(ContextInfo):
-    price = 10.5
-    signal = "BUY"
-    native.snapshot(locals(), "check_signal")  # 不阻塞主线程，实时推送变量摘要到外部终端
-```
+    无需开启断点调试，实盘/模拟盘/回测模式均可使用。
 
-2. **零依赖远程 PDB 命令行调试**（支持标准 `breakpoint()` 与预设行号断点）：
+    ```python
+    def handlebar(ContextInfo):
+        ...
+        # 将局部变量快照以 check_signal 标签推到外部终端，不暂停主线程
+        native.snapshot(locals(), "check_signal")
+    ```
 
-```python
-native.run(debug="pdb", breakpoints=[15])  # 也可用环境变量 XTBRIDGE_NATIVE_DEBUG=pdb
-```
+2. **零依赖远程 PDB 命令行调试**
 
-命中断点后直接在外部终端使用标准 `n` / `s` / `c` / `p` / `bt` / `l` 交互排查（源码列表直接命中内存 `linecache`，零读盘报错）。
+    该模式直接在目标代码行需要的位置写 Python 标准 `breakpoint()` 即可，命中断点后直接在外部终端使用标准 `n` / `s` / `c` / `p` / `bt` / `l` 交互排查，提示符期间会自动暂停远端背景日志刷屏，继续执行后自动恢复。
 
-3. **VS Code 原生红点调试（轻量 DAP Server）**：
+    ```python
+    # 开启命令行断点调试（PDB）
+    native.run(debug="on")
+    ```
 
-```python
-native.run(debug="dap", debug_port=5678)
-```
+3. **VS Code 原生红点调试**
 
-运行后终端会输出可直接粘贴进 `.vscode/launch.json` 的 Attach 配置，点击 Attach 后即可在 VS Code 源码行直接打红点、单步（F10/F11）、查看调用栈/局部变量并在调试控制台安全求值 `ContextInfo` 方法（路径零映射，无需 `pathMappings`）。
+    在编辑器侧会启动一个轻量 DAP Server，默认监听 `5678` 端口（若被占用会自动分配空闲端口），运行后终端会输出可直接粘贴进 `.vscode/launch.json` 的 Attach 配置，点击 Attach 后即可在 VS Code 源码行直接打红点、单步（F10/F11）、查看调用栈/局部变量、并在 Debug Console 调试控制台中敲表达式临时查数据，例如 `ContextInfo.barpos`。
 
-> **防卡死护栏**：调试通信运行在独立 TCP Socket 上，默认断点驻留超时 `60s` 无交互自动恢复执行（可通过 `debug_timeout` 调整），调试连接断开时自动清理断点并恢复，防止大 QMT 主线程长时间挂起。架构细节见 [远程调试方案文档](docs/native-debug-design.md)。
-
-### 5.4 `native.run()` 参数一览与运行时保障
-
-| 参数 | 默认值 | 说明 |
-| --- | --- | --- |
-| `ip` / `port` / `token` | `127.0.0.1` / `18766` / `""` | 连接配置（支持 `XTBRIDGE_IP` / `XTBRIDGE_NATIVE_PORT` / `XTBRIDGE_TOKEN`） |
-| `watch` | `True` | `True` 保存即自动热重载并输出实时日志；`False` 单次推送后退出 |
-| `reinit` | `False` | `True` 每次热重载重跑 `init`；`False` 首次跑 `init`，后续热替换并触发 `on_reload` |
-| `project_dir` | `None` | 多文件项目支持：`True` 打包当前脚本所在目录，或传入指定目录路径 |
-| `backtest` | `False` | `True` 启动本地回测 Pull 服务，供大 QMT 模型研究拉取执行 |
-| `debug` | `None` | 远程调试开关：`True`/`"pdb"` 启动远程 PDB，`"dap"` 启动 VS Code DAP（默认读 `XTBRIDGE_NATIVE_DEBUG`） |
-| `debug_port` | `0` | 调试监听端口（DAP 默认 `5678`，PDB 默认随机端口） |
-| `debug_timeout` | `60.0` | 断点无交互自动恢复超时秒数 |
-| `breakpoints` | `None` | 初始断点列表，支持当前文件行号如 `[15, 28]` 或 `"utils.py:10"` |
-| `logs` | `True` | 是否流式输出大 QMT 实时日志 |
-| `reset_on_exit` | `False` | 退出监听时是否卸载大 QMT 中当前运行的策略 |
-
-运行时保障机制：
-- **源码编码自动兼容**：自动兼容 UTF-8（含 BOM）与 GBK/GB18030 文件，无论策略代码中是否保留 `#coding:gbk` 均可正常加载执行。
-- **原子热切换与失败回滚**：推送前先全量语法预检并在全新模块空间编译，任意错误均保留旧版本继续运行。
-- **状态保留与 `__deepcopy__` 避坑**：通过轻量代理壳透传 `ContextInfo`，不向真实 `ContextInfo.__dict__` 挂入 bound method，避免大 QMT 内部 `copy.deepcopy(ContextInfo)` 递归报错。
-- **定时器安全托管**：为 `run_time` 挂载永久 Trampoline 转发桩并按签名幂等去重（防止大 QMT 缓存旧函数引用与重复叠加定时器）；对 `schedule_run` 自动追踪并在 `reinit` / `reset` 时调用 `cancel_schedule_run` 清理。
-- **异常隔离与连续报错熔断**：高频回调连续异常达到阈值（默认 50 次）自动熔断暂停回调，修复代码重新热重载后自动恢复。
+    ```python
+    # 开启 VS Code 原生红点调试（DAP）
+    native.run(debug="vscode")
+    ```

@@ -10,16 +10,17 @@ from __future__ import annotations
 
 import contextlib
 import inspect
+import math
 import os
 import pathlib
 import sys
 import time
-from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from ..client import BridgeError as _BridgeError
 from ._client import DEFAULT_PULL_PORT as _DEFAULT_PULL_PORT
 from ._client import NativeClient as _NativeClient
+from ._client import NativeLogEvent as _NativeLogEvent
 from ._client import resolve_native_config as _resolve_native_config
 from ._debug_client import RemotePdbClient as _RemotePdbClient
 from ._debug_client import format_dap_launch_hint as _format_dap_launch_hint
@@ -71,25 +72,34 @@ from .stubs import (
     timetag_to_datetime,
 )
 
+_DEFAULT_DAP_PORT = 5678
+_DEFAULT_DEBUG_TIMEOUT = 60.0
 
-def _resolve_debug_mode(debug: bool | Literal["pdb", "dap"] | None) -> str:
-    if debug is False:
-        return ""
-    if debug is True:
-        return "pdb"
-    if isinstance(debug, str):
-        cleaned = debug.strip().lower()
-        if cleaned in ("", "0", "false", "off", "none"):
-            return ""
-        if cleaned in ("pdb", "dap"):
-            return cleaned
-        raise ValueError(f"debug 仅支持 True / False / 'pdb' / 'dap'，收到: {debug!r}")
-    env_val = os.environ.get("XTBRIDGE_NATIVE_DEBUG", "").strip().lower()
-    if env_val in ("1", "true", "yes", "pdb"):
-        return "pdb"
-    if env_val == "dap":
-        return "dap"
-    return ""
+type DebugMode = Literal["off", "on", "vscode"]
+
+_DEBUG_MODE_MAP: dict[str, str] = {
+    "off": "",
+    "on": "pdb",
+    "vscode": "dap",
+}
+
+
+def _resolve_debug_mode(debug: Any) -> str:
+    if not isinstance(debug, str):
+        raise ValueError(f"debug 仅支持 'off' / 'on' / 'vscode'，收到: {debug!r}")
+    cleaned = debug.strip().lower()
+    if cleaned in _DEBUG_MODE_MAP:
+        return _DEBUG_MODE_MAP[cleaned]
+    raise ValueError(f"debug 仅支持 'off' / 'on' / 'vscode'，收到: {debug!r}")
+
+
+def _resolve_debug_timeout(debug_timeout: Any) -> float:
+    if isinstance(debug_timeout, bool) or not isinstance(debug_timeout, int | float):
+        raise ValueError(f"debug_timeout 必须为正数秒数，收到: {debug_timeout!r}")
+    val = float(debug_timeout)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"debug_timeout 必须大于 0，收到: {debug_timeout!r}")
+    return val
 
 
 def _resolve_target_and_entry(
@@ -110,35 +120,24 @@ def _resolve_target_and_entry(
     return root, rel_entry
 
 
-def _parse_breakpoints(
-    breakpoints: Sequence[int | str] | None,
-    script_path: pathlib.Path,
-    root_dir: pathlib.Path,
-) -> list[dict[str, Any]]:
-    if not breakpoints:
-        return []
-    result: list[dict[str, Any]] = []
-    for item in breakpoints:
-        if isinstance(item, int) and not isinstance(item, bool):
-            result.append({"file": str(script_path), "line": item})
-            continue
-        text = str(item).strip()
-        if not text:
-            continue
-        if text.isdigit():
-            result.append({"file": str(script_path), "line": int(text)})
-            continue
-        file_part, sep, line_part = text.rpartition(":")
-        if not sep or not line_part.strip().isdigit():
-            raise ValueError(f"断点格式应为行号或 '文件:行号'，收到: {item!r}")
-        fp = file_part.strip()
-        candidate = pathlib.Path(fp)
-        if not candidate.is_absolute():
-            in_root = (root_dir / candidate).resolve()
-            if in_root.is_file():
-                fp = str(in_root)
-        result.append({"file": fp, "line": int(line_part.strip())})
-    return result
+class _DebugStarter(Protocol):
+    def start_debug(self, *, mode: str, timeout: float, port: int) -> dict[str, Any]: ...
+
+
+def _start_debug_session(
+    client: _DebugStarter,
+    *,
+    debug_mode: str,
+    timeout: float = _DEFAULT_DEBUG_TIMEOUT,
+) -> dict[str, Any]:
+    if debug_mode != "dap":
+        return client.start_debug(mode=debug_mode, timeout=timeout, port=0)
+    try:
+        return client.start_debug(mode=debug_mode, timeout=timeout, port=_DEFAULT_DAP_PORT)
+    except _BridgeError as exc:
+        if exc.code != "NATIVE_DEBUG_ERROR":
+            raise
+        return client.start_debug(mode=debug_mode, timeout=timeout, port=0)
 
 
 def _run_backtest_pull(
@@ -170,22 +169,16 @@ def _run_push_with_optional_debug(
     target: pathlib.Path,
     *,
     entry: str,
-    script_path: pathlib.Path,
     ip: str | None,
     port: int | None,
     token: str | None,
     watch: bool,
     reinit: bool,
     debug_mode: str,
-    debug_port: int,
     debug_timeout: float,
-    breakpoints: Sequence[int | str] | None,
-    logs: bool,
     reset_on_exit: bool,
 ) -> int:
     mode = "reinit" if reinit else "hot"
-    root_dir = target if target.is_dir() else script_path.parent
-    bp_specs = _parse_breakpoints(breakpoints, script_path, root_dir)
 
     with contextlib.closing(_NativeClient(ip=ip, port=port, token=token)) as client:
         client.ping()
@@ -198,7 +191,6 @@ def _run_push_with_optional_debug(
                         target,
                         entry=entry,
                         mode=mode,
-                        enable_logs=logs,
                     )
                     return watcher.run()
 
@@ -225,12 +217,10 @@ def _run_push_with_optional_debug(
             f"[xtbridge.native] 已推送 gen={res.generation} entry={res.entry} "
             f"hash={res.code_hash} ({res.elapsed_ms}ms)"
         )
-        eff_dbg_port = debug_port if debug_port > 0 else (5678 if debug_mode == "dap" else 0)
-        dbg_info = client.start_debug(
-            mode=debug_mode,
-            breakpoints=bp_specs,
+        dbg_info = _start_debug_session(
+            client,
+            debug_mode=debug_mode,
             timeout=debug_timeout,
-            port=eff_dbg_port,
         )
         if warning := dbg_info.get("warning"):
             print(f"[xtbridge.native] WARNING: {warning}")
@@ -238,17 +228,21 @@ def _run_push_with_optional_debug(
         log_stream = None
         try:
             if debug_mode == "pdb":
-                if logs:
-                    log_stream = client.start_log_stream(lambda ev: print(_format_log_event(ev)))
-                    log_stream.wait_connected(timeout=1.5)
-                print(
-                    f"[xtbridge.native] RemotePdb 已就绪 -> {client.config.ip}:{dbg_info['port']} "
-                    f"(断点超时自动恢复: {dbg_info['timeout']}s，输入 c 继续，:q 断开)"
-                )
                 pdb_client = _RemotePdbClient(
                     client.config.ip,
                     int(dbg_info["port"]),
                     str(dbg_info["token"]),
+                )
+
+                def _on_pdb_log(ev: _NativeLogEvent) -> None:
+                    if not pdb_client.in_prompt:
+                        print(_format_log_event(ev))
+
+                log_stream = client.start_log_stream(_on_pdb_log)
+                log_stream.wait_connected(timeout=1.5)
+                print(
+                    f"[xtbridge.native] RemotePdb 已就绪 -> {client.config.ip}:{dbg_info['port']} "
+                    f"(断点超时自动恢复: {dbg_info['timeout']}s，输入 c 继续，:q 断开)"
                 )
                 return pdb_client.interact()
 
@@ -265,12 +259,10 @@ def _run_push_with_optional_debug(
                     target,
                     entry=entry,
                     mode=mode,
-                    enable_logs=logs,
                 )
                 return watcher.run(initial_push=False)
-            if logs:
-                log_stream = client.start_log_stream(lambda ev: print(_format_log_event(ev)))
-                log_stream.wait_connected(timeout=1.5)
+            log_stream = client.start_log_stream(lambda ev: print(_format_log_event(ev)))
+            log_stream.wait_connected(timeout=1.5)
             print("[xtbridge.native] 等待 VS Code DAP 调试连接（Ctrl+C 停止）...")
             try:
                 while True:
@@ -297,11 +289,8 @@ def run(
     reinit: bool = False,
     project_dir: str | os.PathLike[str] | bool | None = None,
     backtest: bool = False,
-    debug: bool | Literal["pdb", "dap"] | None = None,
-    debug_port: int = 0,
-    debug_timeout: float = 60.0,
-    breakpoints: Sequence[int | str] | None = None,
-    logs: bool = True,
+    debug: DebugMode = "off",
+    debug_timeout: float = 60,
     reset_on_exit: bool = False,
 ) -> None:
     """在策略脚本顶部调用，直接运行当前脚本即可推送到大 QMT 执行、回测或远程调试。
@@ -337,20 +326,17 @@ def run(
             )
         else:
             debug_mode = _resolve_debug_mode(debug)
+            eff_debug_timeout = _resolve_debug_timeout(debug_timeout)
             rc = _run_push_with_optional_debug(
                 target,
                 entry=entry,
-                script_path=script_path,
                 ip=ip,
                 port=port,
                 token=token,
                 watch=watch,
                 reinit=reinit,
                 debug_mode=debug_mode,
-                debug_port=debug_port,
-                debug_timeout=debug_timeout,
-                breakpoints=breakpoints,
-                logs=logs,
+                debug_timeout=eff_debug_timeout,
                 reset_on_exit=reset_on_exit,
             )
     except (_BridgeError, FileNotFoundError, ValueError, RuntimeError) as exc:

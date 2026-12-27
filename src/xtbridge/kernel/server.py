@@ -113,11 +113,26 @@ _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_CANCEL_REQ_CACHE = 4096
 
 
+DEFAULT_ALLOWED_IPS: frozenset[str] = frozenset({"127.0.0.1"})
+
+
 def _normalize_account_ids(account_ids: str | Iterable[str]) -> tuple[str, ...]:
     if isinstance(account_ids, str):
         cleaned = account_ids.strip()
         return (cleaned,) if cleaned else ()
     return tuple(dict.fromkeys(s for item in account_ids if (s := str(item).strip())))
+
+
+def _normalize_allowed_ips(allowed_ips: Iterable[str]) -> frozenset[str]:
+    if isinstance(allowed_ips, str):
+        cleaned = frozenset((s,)) if (s := allowed_ips.strip()) else frozenset()
+    else:
+        cleaned = frozenset(s for item in allowed_ips if (s := str(item).strip()))
+    if not cleaned:
+        raise ValueError(
+            'ALLOWED_IPS 不能为空，请至少配置一个允许连接的 IP（如 ["127.0.0.1"] 或 ["0.0.0.0"]）'
+        )
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -127,7 +142,7 @@ class KernelConfig:
     account_ids: tuple[str, ...] = ()
     port: int = 18766
     token: str = ""
-    allowed_ips: frozenset[str] = field(default_factory=frozenset)
+    allowed_ips: frozenset[str] = DEFAULT_ALLOWED_IPS
     read_only: bool = False
     poll_interval: str = "10nMilliSecond"
     pending_cancel_timeout: float = 10.0
@@ -286,19 +301,17 @@ def _with_client_req_id(mapped: dict[str, Any], rec: Any) -> dict[str, Any]:
     return mapped
 
 
-def _resolve_ip_policy(allowed_ips: frozenset[str]) -> tuple[str, frozenset[str], bool]:
+def _resolve_ip_policy(allowed_ips: Iterable[str]) -> tuple[str, frozenset[str], bool]:
     """根据 ``ALLOWED_IPS`` 解析 ``(bind_host, effective_allowed_ips, allow_all)``。
 
-    - 空集合等价于仅允许 ``127.0.0.1``（仅绑定回环地址）
+    - 不能为空，否则抛出 ``ValueError``
     - 包含 ``"0.0.0.0"`` 表示不限制来源 IP（绑定 ``0.0.0.0``）
     - 仅包含 ``127.0.0.1`` 时绑定 ``127.0.0.1``；含其他 IP 时绑定 ``0.0.0.0`` 并校验白名单
     """
-    cleaned = frozenset(ip.strip() for ip in allowed_ips if ip and ip.strip())
-    if not cleaned:
-        return "127.0.0.1", frozenset({"127.0.0.1"}), False
+    cleaned = _normalize_allowed_ips(allowed_ips)
     if "0.0.0.0" in cleaned:
         return "0.0.0.0", frozenset(), True
-    bind_host = "127.0.0.1" if cleaned == frozenset({"127.0.0.1"}) else "0.0.0.0"
+    bind_host = "127.0.0.1" if cleaned == DEFAULT_ALLOWED_IPS else "0.0.0.0"
     return bind_host, cleaned, False
 
 

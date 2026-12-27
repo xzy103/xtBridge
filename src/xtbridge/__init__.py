@@ -8,7 +8,6 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from ._bootstrap import print_bootstrap
 from ._config import BridgeConfig, connect, get_config
 
 if TYPE_CHECKING:
@@ -24,7 +23,6 @@ __all__ = [
     "dry_run",
     "get_config",
     "native",
-    "print_bootstrap",
     "xtdata",
 ]
 

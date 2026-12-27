@@ -90,14 +90,13 @@ def test_bootstrap_is_gbk_clean_and_valid_python() -> None:
     ast.parse(text)
 
 
-def test_print_bootstrap_and_cli(capsys: pytest.CaptureFixture[str]) -> None:
-    assert xtbridge.print_bootstrap() is None
+def test_bootstrap_cli(capsys: pytest.CaptureFixture[str]) -> None:
+    assert not hasattr(xtbridge, "print_bootstrap")
+
+    assert _bootstrap.main(["bootstrap"]) == 0
     out = capsys.readouterr().out
     assert "大 QMT" in out
     assert _bootstrap.BOOTSTRAP_SCRIPT.rstrip() in out
-
-    assert _bootstrap.main(["bootstrap"]) == 0
-    assert capsys.readouterr().out == out
 
     assert _bootstrap.main([]) == 0
     assert capsys.readouterr().out == out

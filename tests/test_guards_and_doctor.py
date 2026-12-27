@@ -135,8 +135,8 @@ def test_cancel_error_callback_emits_sse_and_preserves_async_order() -> None:
 
 
 def test_allowed_ips_bind_policy_and_dual_side_insecure_warnings() -> None:
-    # 1. 默认 ALLOWED_IPS=[] 等价于仅本机 127.0.0.1，不触发不安全告警
-    with MockQmtKernel(allowed_ips=()) as k_local:
+    # 1. 默认 ALLOWED_IPS=["127.0.0.1"] 仅本机可连，不触发不安全告警
+    with MockQmtKernel() as k_local:
         assert k_local.server is not None
         assert k_local.server.bind_host == "127.0.0.1"
         assert k_local.server.insecure_open is False
@@ -182,7 +182,7 @@ def test_allowed_ips_bind_policy_and_dual_side_insecure_warnings() -> None:
 
 def test_host_and_origin_header_protection() -> None:
     # 仅本机内核：拒绝非本机 Host（防 DNS Rebinding）与浏览器 Origin 头
-    with MockQmtKernel(allowed_ips=()) as k_local:
+    with MockQmtKernel() as k_local:
         status, payload = raw_http(
             k_local, "GET", "/v1/ping", headers={"Host": "evil.example:18766"}
         )
@@ -342,10 +342,11 @@ def test_bootstrap_script_config_surface_and_version_validation() -> None:
     assert "MAX_ORDERS_PER_DAY" not in script
     assert 'XTBRIDGE_VERSION = "latest"' in script
     assert '"" 或 "latest"' not in script
-    assert "ALLOWED_IPS = []" in script
+    assert 'ALLOWED_IPS = ["127.0.0.1"]' in script
     assert "READ_ONLY = False" in script
 
     cfg = KernelConfig()
+    assert cfg.allowed_ips == frozenset({"127.0.0.1"})
     for removed_attr in (
         "host",
         "max_order_value",
@@ -358,6 +359,13 @@ def test_bootstrap_script_config_surface_and_version_validation() -> None:
     for bad_ver in ("", "   "):
         with pytest.raises(ValueError, match="XTBRIDGE_VERSION 不能为空"):
             mount({}, version=bad_ver, skip_upgrade=True)
+
+    for bad_ips in ((), [], ("",), ("   ",)):
+        with pytest.raises(ValueError, match="ALLOWED_IPS 不能为空"):
+            mount({}, allowed_ips=bad_ips, skip_upgrade=True)
+
+    with pytest.raises(ValueError, match="ALLOWED_IPS 不能为空"):
+        KernelServer(KernelConfig(account_ids=("8880001",), port=0, allowed_ips=frozenset()))
 
     with contextlib.closing(KernelServer(KernelConfig(account_ids=("8880001",), port=0))) as srv:
         assert srv.bind_host == "127.0.0.1"

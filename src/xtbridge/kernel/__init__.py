@@ -20,11 +20,13 @@ from typing import Any
 
 from .pull_runner import PullRunner, mount_pull
 from .server import (
+    DEFAULT_ALLOWED_IPS,
     SSE_BUFFER_MAX_EVENTS,
     SSE_HEARTBEAT_SEC,
     KernelConfig,
     KernelServer,
     _normalize_account_ids,
+    _normalize_allowed_ips,
 )
 
 RUNTIMES_ATTR = "_xtbridge_runtimes"
@@ -175,7 +177,7 @@ def create_kernel(
     account_ids: str | Iterable[str] = (),
     port: int = 18766,
     token: str = "",
-    allowed_ips: Iterable[str] = (),
+    allowed_ips: Iterable[str] = DEFAULT_ALLOWED_IPS,
     read_only: bool = False,
     poll_interval: str = "10nMilliSecond",
     pending_cancel_timeout: float = 10.0,
@@ -192,7 +194,7 @@ def create_kernel(
 ) -> KernelServer:
     """直接从策略全局命名空间提取内置 API 并创建 ``KernelServer`` 实例。"""
     accts = _normalize_account_ids(account_ids)
-    ips = frozenset(ip.strip() for ip in allowed_ips if ip and ip.strip())
+    ips = _normalize_allowed_ips(allowed_ips)
     config = KernelConfig(
         account_ids=accts,
         port=port,
@@ -245,7 +247,7 @@ def mount(
     version: str = "latest",
     port: int = 18766,
     token: str = "",
-    allowed_ips: Iterable[str] = (),
+    allowed_ips: Iterable[str] = DEFAULT_ALLOWED_IPS,
     read_only: bool = False,
     pull_url: str = "",
     poll_interval: str = "10nMilliSecond",
@@ -271,7 +273,7 @@ def mount(
     """
     want_version = _normalize_target_version(version)
     accts = _normalize_account_ids(account_ids)
-    ips_tuple = tuple(allowed_ips)
+    ips_tuple = tuple(sorted(_normalize_allowed_ips(allowed_ips)))
     kernel_kwargs: dict[str, Any] = {
         "account_ids": accts,
         "port": port,

@@ -9,6 +9,9 @@ import sys
 import threading
 from typing import TextIO
 
+_PDB_PROMPT_MARKER = "(qmt-pdb)"
+_PDB_RESUME_COMMANDS: frozenset[str] = frozenset({"c", "cont", "continue", "q", "quit", "exit"})
+
 
 class RemotePdbClient:
     """零依赖 TCP 远程 PDB 交互终端客户端。"""
@@ -30,7 +33,13 @@ class RemotePdbClient:
         self._stdout = stdout if stdout is not None else sys.stdout
         self._timeout = timeout
         self._stop_event = threading.Event()
+        self._in_prompt = threading.Event()
         self._sock: socket.socket | None = None
+
+    @property
+    def in_prompt(self) -> bool:
+        """当前是否正停留在远程 PDB 交互提示符等待用户输入。"""
+        return self._in_prompt.is_set()
 
     def connect(self) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=self._timeout)
@@ -63,8 +72,14 @@ class RemotePdbClient:
                 break
             if not chunk:
                 break
-            self._stdout.write(chunk.decode("utf-8", errors="replace"))
+            text = chunk.decode("utf-8", errors="replace")
+            if _PDB_PROMPT_MARKER in text:
+                self._in_prompt.set()
+            elif "[xtbridge.debug]" in text:
+                self._in_prompt.clear()
+            self._stdout.write(text)
             self._stdout.flush()
+        self._in_prompt.clear()
         self._stop_event.set()
 
     def interact(self) -> int:
@@ -82,13 +97,17 @@ class RemotePdbClient:
                 line = self._stdin.readline()
                 if not line:
                     break
-                if line.strip() in (":quit", ":q"):
+                cmd = line.strip()
+                if cmd in (":quit", ":q"):
                     break
+                if cmd in _PDB_RESUME_COMMANDS:
+                    self._in_prompt.clear()
                 try:
                     self._sock.sendall(line.encode("utf-8"))
                 except OSError:
                     break
         except KeyboardInterrupt:
+            self._in_prompt.clear()
             with contextlib.suppress(OSError):
                 self._sock.sendall(b"c\n")
         finally:
@@ -97,6 +116,7 @@ class RemotePdbClient:
         return 0
 
     def close(self) -> None:
+        self._in_prompt.clear()
         self._stop_event.set()
         sock = self._sock
         self._sock = None
