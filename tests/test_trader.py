@@ -645,7 +645,7 @@ def test_mount_closes_previous_runtime_and_registers_handlers() -> None:
     mount(
         ns,
         account_ids=("8880001",),
-        version="0.1.0",
+        version=xtbridge.__version__,
         port=0,
         skip_upgrade=True,
         enable_audit_log=False,

@@ -4,30 +4,39 @@ from __future__ import annotations
 
 import codecs
 import contextlib
-import http.client
 import json
 import logging
 import os
 import pathlib
 import re
-import socket
 import threading
-import warnings
-from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
+from typing import Any, Self
 
-from .. import __version__
-from .._config import DEFAULT_IP, DEFAULT_TRADE_PORT, get_config, is_loopback_ip
-from ..client import BridgeError, BridgeHttpClient, open_nodelay_connection
+from .._config import (
+    DEFAULT_IP,
+    DEFAULT_TRADE_PORT,
+    get_config,
+    parse_env_port,
+    validate_port,
+    warn_non_loopback_without_token,
+)
+from ..client import BridgeHttpClient
+from ..sse import (
+    DEFAULT_RECONNECT_DELAYS as DEFAULT_SSE_RECONNECT_DELAYS,
+)
+from ..sse import (
+    DEFAULT_SSE_READ_TIMEOUT,
+    SseStreamConnection,
+    build_sse_headers,
+)
 
 logger = logging.getLogger("xtbridge.native")
 
 DEFAULT_NATIVE_PORT = DEFAULT_TRADE_PORT
 DEFAULT_PULL_PORT = DEFAULT_TRADE_PORT
 DEFAULT_DEPLOY_TIMEOUT = 15.0
-DEFAULT_SSE_READ_TIMEOUT = 25.0
-DEFAULT_SSE_RECONNECT_DELAYS: tuple[float, ...] = (0.5, 1.0, 2.0, 5.0)
 
 _CODING_COOKIE_RE = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
 _GB_ENCODINGS: frozenset[str] = frozenset({"gbk", "gb2312", "gb18030", "cp936", "ms936"})
@@ -81,7 +90,7 @@ class DeployResult:
     elapsed_ms: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class NativeLogEvent:
     """大 QMT 远端实时日志事件。"""
 
@@ -92,20 +101,18 @@ class NativeLogEvent:
     generation: int
     ts: float
     event_id: str = ""
-    raw: dict[str, Any] = field(default_factory=dict)
 
-
-def _parse_env_native_port() -> int | None:
-    raw = os.environ.get("XTBRIDGE_NATIVE_PORT", "").strip()
-    if not raw:
-        return None
-    try:
-        port = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"环境变量 XTBRIDGE_NATIVE_PORT 必须为整数端口: {raw!r}") from exc
-    if not (1 <= port <= 65535):
-        raise ValueError(f"环境变量 XTBRIDGE_NATIVE_PORT 必须为 1~65535: {raw!r}")
-    return port
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any], *, event_id: str = "") -> Self:
+        return cls(
+            seq=int(payload.get("seq", 0)),
+            level=str(payload.get("level", "info")),
+            source=str(payload.get("source", "strategy")),
+            text=str(payload.get("text", "")),
+            generation=int(payload.get("generation", 0)),
+            ts=float(payload.get("ts", 0.0)),
+            event_id=event_id,
+        )
 
 
 def resolve_native_config(
@@ -118,12 +125,12 @@ def resolve_native_config(
     """按「显式传参 > 环境变量 > 全局 xtbridge 配置 > 默认值」解析连接配置。"""
     base = get_config()
     eff_ip = (ip or "").strip() or base.ip or DEFAULT_IP
-    if port is not None:
-        if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
-            raise ValueError(f"port 必须为 1~65535 之间的整数: {port!r}")
-        eff_port = port
-    else:
-        eff_port = _parse_env_native_port() or default_port
+    validated = validate_port(port, "port")
+    eff_port = (
+        validated
+        if validated is not None
+        else (parse_env_port("XTBRIDGE_NATIVE_PORT") or default_port)
+    )
     eff_token = token if token is not None else base.token
     return NativeConfig(ip=eff_ip, port=eff_port, token=eff_token)
 
@@ -172,38 +179,47 @@ def _detect_coding_cookie(raw: bytes) -> str | None:
     return None
 
 
+def _normalize_source_text(text: str) -> str:
+    return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+
+
 def decode_python_source(raw: bytes) -> str:
     """自动兼容 UTF-8（含 BOM）与 GBK/GB18030 源码，无论是否声明 ``#coding:gbk``。"""
     if raw.startswith(codecs.BOM_UTF8):
-        text = raw.decode("utf-8-sig")
-    else:
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError as utf8_err:
-            cookie = _detect_coding_cookie(raw)
-            candidates: list[str] = []
-            if cookie:
-                candidates.append("gb18030" if cookie in _GB_ENCODINGS else cookie)
-            if "gb18030" not in candidates:
-                candidates.append("gb18030")
-            decoded: str | None = None
-            last_exc: Exception | None = None
-            for enc in candidates:
-                try:
-                    decoded = raw.decode(enc)
-                    break
-                except (LookupError, UnicodeDecodeError) as exc:
-                    last_exc = exc
-            if decoded is None:
-                assert last_exc is not None
-                raise last_exc from utf8_err
-            text = decoded
-    return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        return _normalize_source_text(raw.decode("utf-8-sig"))
+    try:
+        return _normalize_source_text(raw.decode("utf-8"))
+    except UnicodeDecodeError as utf8_err:
+        cookie = _detect_coding_cookie(raw)
+        candidates: list[str] = []
+        if cookie:
+            candidates.append("gb18030" if cookie in _GB_ENCODINGS else cookie)
+        if "gb18030" not in candidates:
+            candidates.append("gb18030")
+        last_exc: Exception = utf8_err
+        for enc in candidates:
+            try:
+                return _normalize_source_text(raw.decode(enc))
+            except (LookupError, UnicodeDecodeError) as exc:
+                last_exc = exc
+        raise last_exc from utf8_err
 
 
 def read_python_source(path: pathlib.Path) -> str:
     """读取本地 Python 源码文件并自动解码为统一换行符的 UTF-8 文本。"""
     return decode_python_source(path.read_bytes())
+
+
+def iter_python_files(root: pathlib.Path) -> Iterator[pathlib.Path]:
+    """遍历目录下全部有效 ``.py`` 源码文件（自动过滤缓存与隐藏目录）。"""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in _IGNORED_DIR_NAMES and not d.startswith(".")
+        )
+        cur_dir = pathlib.Path(dirpath)
+        for fname in sorted(filenames):
+            if fname.endswith(".py") and not fname.startswith("."):
+                yield cur_dir / fname
 
 
 def collect_source_bundle(
@@ -224,19 +240,11 @@ def collect_source_bundle(
         return {mod_name: {"path": str(target_path), "code": code}}, mod_name
 
     files: dict[str, dict[str, str]] = {}
-    for dirpath, dirnames, filenames in os.walk(target_path):
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in _IGNORED_DIR_NAMES and not d.startswith(".")
-        )
-        cur_dir = pathlib.Path(dirpath)
-        for fname in sorted(filenames):
-            if not fname.endswith(".py") or fname.startswith("."):
-                continue
-            fpath = cur_dir / fname
-            mod_name = _path_to_module_name(target_path, fpath)
-            if not mod_name:
-                continue
-            files[mod_name] = {"path": str(fpath), "code": read_python_source(fpath)}
+    for fpath in iter_python_files(target_path):
+        mod_name = _path_to_module_name(target_path, fpath)
+        if not mod_name:
+            continue
+        files[mod_name] = {"path": str(fpath), "code": read_python_source(fpath)}
 
     if not files:
         raise ValueError(f"目录 {target_path} 中未找到任何 .py 文件")
@@ -253,24 +261,19 @@ class NativeLogStream:
         config: NativeConfig,
         *,
         on_log: Callable[[NativeLogEvent], None],
-        on_hello: Callable[[dict[str, Any]], None] | None = None,
         on_restart: Callable[[str, str], None] | None = None,
         read_timeout: float = DEFAULT_SSE_READ_TIMEOUT,
         reconnect_delays: tuple[float, ...] = DEFAULT_SSE_RECONNECT_DELAYS,
     ) -> None:
         self.config = config
         self._on_log = on_log
-        self._on_hello = on_hello
         self._on_restart = on_restart
         self._read_timeout = read_timeout
         self._reconnect_delays = reconnect_delays or DEFAULT_SSE_RECONNECT_DELAYS
 
         self._stop_event = threading.Event()
         self._connected_event = threading.Event()
-        self._lock = threading.Lock()
-        self._conn: http.client.HTTPConnection | None = None
-        self._sock: socket.socket | None = None
-        self._resp: http.client.HTTPResponse | None = None
+        self._stream = SseStreamConnection()
         self._last_event_id: str = ""
         self._last_boot_id: str = ""
         self._thread: threading.Thread | None = None
@@ -291,28 +294,9 @@ class NativeLogStream:
 
     def stop(self) -> None:
         self._stop_event.set()
-        with self._lock:
-            conn = self._conn
-            sock = self._sock
-            resp = self._resp
-            self._conn = None
-            self._sock = None
-            self._resp = None
-        if sock is None and conn is not None:
-            sock = conn.sock
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
-        if resp is not None:
-            with contextlib.suppress(OSError):
-                resp.close()
-        if conn is not None:
-            with contextlib.suppress(OSError):
-                conn.close()
+        self._stream.abort()
         thread = self._thread
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2.0)
         self._thread = None
 
@@ -331,74 +315,19 @@ class NativeLogStream:
                 self._stop_event.wait(delay)
 
     def _connect_and_consume(self) -> None:
-        conn = open_nodelay_connection("http", self.config.ip, self.config.port, self._read_timeout)
-        with self._lock:
-            if self._stop_event.is_set():
-                conn.close()
-                return
-            self._conn = conn
-        try:
-            headers = {
-                "Accept": "text/event-stream",
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Bridge-Version": __version__,
-            }
-            if self.config.token:
-                headers["X-Bridge-Token"] = self.config.token
-            if self._last_event_id:
-                headers["Last-Event-ID"] = self._last_event_id
-
-            conn.request("GET", "/v1/native/logs", headers=headers)
-            with self._lock:
-                if self._conn is conn:
-                    self._sock = conn.sock
-            resp = conn.getresponse()
-            with self._lock:
-                if self._conn is conn:
-                    self._resp = resp
-            if resp.status != 200:
-                body = resp.read().decode("utf-8", errors="replace")[:200]
-                raise BridgeError(f"HTTP_{resp.status}", body, status=resp.status)
-
-            ctype = (resp.getheader("Content-Type") or "").lower()
-            if "text/event-stream" not in ctype:
-                raw = resp.read().decode("utf-8", errors="replace")
-                raise BridgeError("NATIVE_SSE_ERROR", raw[:200], status=resp.status)
-
-            event_name = ""
-            event_id = ""
-            data_lines: list[str] = []
-            while not self._stop_event.is_set():
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line:
-                    if data_lines:
-                        self._dispatch_frame(
-                            event_name or "message", event_id, "\n".join(data_lines)
-                        )
-                    event_name = ""
-                    event_id = ""
-                    data_lines.clear()
-                    continue
-                if line.startswith(":"):
-                    continue
-                if line.startswith("event:"):
-                    event_name = line[6:].strip()
-                elif line.startswith("id:"):
-                    event_id = line[3:].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[5:].lstrip(" "))
-        finally:
-            with self._lock:
-                if self._conn is conn:
-                    self._conn = None
-                    self._sock = None
-                    self._resp = None
-            with contextlib.suppress(OSError):
-                conn.close()
+        headers = build_sse_headers(self.config.token, last_event_id=self._last_event_id or None)
+        for frame in self._stream.stream(
+            scheme="http",
+            host=self.config.ip,
+            port=self.config.port,
+            target="/v1/native/logs",
+            headers=headers,
+            read_timeout=self._read_timeout,
+            stop_event=self._stop_event,
+            reject_label="native log sse",
+            require_event_stream=True,
+        ):
+            self._dispatch_frame(frame.event, frame.event_id or "", frame.data)
 
     def _dispatch_frame(self, event_name: str, event_id: str, data_text: str) -> None:
         try:
@@ -415,25 +344,13 @@ class NativeLogStream:
             new_boot = str(payload.get("boot_id", ""))
             old_boot = self._last_boot_id
             self._last_boot_id = new_boot
-            if self._on_hello is not None:
-                with contextlib.suppress(Exception):
-                    self._on_hello(payload)
             if old_boot and new_boot and old_boot != new_boot and self._on_restart is not None:
                 with contextlib.suppress(Exception):
                     self._on_restart(old_boot, new_boot)
             return
 
         if event_name == "log":
-            ev = NativeLogEvent(
-                seq=int(payload.get("seq", 0)),
-                level=str(payload.get("level", "info")),
-                source=str(payload.get("source", "strategy")),
-                text=str(payload.get("text", "")),
-                generation=int(payload.get("generation", 0)),
-                ts=float(payload.get("ts", 0.0)),
-                event_id=event_id,
-                raw=payload,
-            )
+            ev = NativeLogEvent.from_dict(payload, event_id=event_id)
             with contextlib.suppress(Exception):
                 self._on_log(ev)
 
@@ -450,13 +367,16 @@ class NativeClient:
         timeout: float = DEFAULT_DEPLOY_TIMEOUT,
     ) -> None:
         self.config = resolve_native_config(ip=ip, port=port, token=token)
-        if not is_loopback_ip(self.config.ip) and not self.config.token:
-            msg = (
+        warn_non_loopback_without_token(
+            self.config.ip,
+            self.config.token,
+            message=(
                 f"安全警告: xtbridge.native 目标为非本机地址 ({self.config.ip}) 且未配置 token，"
                 "跨机访问强烈建议在内核与客户端同时配置 token。"
-            )
-            logger.warning(msg)
-            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            ),
+            log=logger,
+            stacklevel=3,
+        )
         self._http = BridgeHttpClient(
             self.config.base_url,
             token=self.config.token,
@@ -464,7 +384,7 @@ class NativeClient:
             order_timeout=timeout,
         )
 
-    def __enter__(self) -> NativeClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -476,15 +396,10 @@ class NativeClient:
     def ping(self) -> dict[str, Any]:
         return self._http.ping(warn_insecure=True)
 
-    def health(self) -> dict[str, Any]:
-        return self._http.health()
-
     def status(self) -> dict[str, Any]:
-        payload = self._http.request_json("GET", "/v1/native/status")
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "native status missing data")
-        return data
+        return self._http.request_data(
+            "GET", "/v1/native/status", error_msg="native status missing data"
+        )
 
     def push_bundle(
         self,
@@ -494,17 +409,12 @@ class NativeClient:
         mode: str = "hot",
         run_init: bool | None = None,
     ) -> DeployResult:
-        body: dict[str, Any] = {
-            "files": files,
-            "entry": entry,
-            "mode": mode,
-        }
+        body: dict[str, Any] = {"files": files, "entry": entry, "mode": mode}
         if run_init is not None:
             body["run_init"] = bool(run_init)
-        payload = self._http.request_json("POST", "/v1/native/deploy", json_body=body)
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "native deploy missing data")
+        data = self._http.request_data(
+            "POST", "/v1/native/deploy", json_body=body, error_msg="native deploy missing data"
+        )
         return DeployResult(
             generation=int(data.get("generation", 0)),
             entry=str(data.get("entry", "")),
@@ -532,11 +442,9 @@ class NativeClient:
         return self.push_bundle(files, entry=entry_mod, mode=mode, run_init=run_init)
 
     def reset(self) -> dict[str, Any]:
-        payload = self._http.request_json("POST", "/v1/native/reset", json_body={})
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "native reset missing data")
-        return data
+        return self._http.request_data(
+            "POST", "/v1/native/reset", json_body={}, error_msg="native reset missing data"
+        )
 
     def start_debug(
         self,
@@ -552,22 +460,12 @@ class NativeClient:
             "timeout": float(timeout),
             "port": int(port),
         }
-        payload = self._http.request_json("POST", "/v1/native/debug/start", json_body=body)
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "native debug start missing data")
-        return data
-
-    def set_debug_breakpoints(self, breakpoints: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        payload = self._http.request_json(
+        return self._http.request_data(
             "POST",
-            "/v1/native/debug/breakpoints",
-            json_body={"breakpoints": breakpoints},
+            "/v1/native/debug/start",
+            json_body=body,
+            error_msg="native debug start missing data",
         )
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "native debug breakpoints missing data")
-        return list(data.get("breakpoints") or [])
 
     def stop_debug(self) -> dict[str, Any]:
         payload = self._http.request_json("POST", "/v1/native/debug/stop", json_body={})
@@ -575,17 +473,14 @@ class NativeClient:
         return data if isinstance(data, dict) else {}
 
     def debug_status(self) -> dict[str, Any]:
-        payload = self._http.request_json("GET", "/v1/native/debug/status")
-        data = payload.get("data")
-        if not isinstance(data, dict):
-            raise BridgeError("BAD_RESPONSE", "native debug status missing data")
-        return data
+        return self._http.request_data(
+            "GET", "/v1/native/debug/status", error_msg="native debug status missing data"
+        )
 
     def start_log_stream(
         self,
         on_log: Callable[[NativeLogEvent], None],
         *,
-        on_hello: Callable[[dict[str, Any]], None] | None = None,
         on_restart: Callable[[str, str], None] | None = None,
         read_timeout: float = DEFAULT_SSE_READ_TIMEOUT,
         reconnect_delays: tuple[float, ...] = DEFAULT_SSE_RECONNECT_DELAYS,
@@ -593,7 +488,6 @@ class NativeClient:
         stream = NativeLogStream(
             self.config,
             on_log=on_log,
-            on_hello=on_hello,
             on_restart=on_restart,
             read_timeout=read_timeout,
             reconnect_delays=reconnect_delays,

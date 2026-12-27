@@ -1055,8 +1055,8 @@ DIRECTION_FLAG_BUY = 48  # 买入
 DIRECTION_FLAG_SELL = 49  # 卖出
 
 
-def getDirectionByOpType(opt):
-    if opt in (
+_BUY_OP_TYPES = frozenset(
+    {
         OPT_BUY,
         OPT_OPEN_LONG,
         OPT_CLOSE_SHORT_TODAY_HISTORY_THEN_OPEN_LONG,
@@ -1143,10 +1143,12 @@ def getDirectionByOpType(opt):
         OPT_FICC_BINDDING_DECLARE_BUY,
         OPT_FICC_BINDDING_PRICE_DECLARE_BUY,
         OPT_FUND_TRANSFER_IN,
-    ):
-        return DIRECTION_FLAG_BUY
-    else:
-        return DIRECTION_FLAG_SELL
+    }
+)
+
+
+def getDirectionByOpType(opt):
+    return DIRECTION_FLAG_BUY if opt in _BUY_OP_TYPES else DIRECTION_FLAG_SELL
 
 
 """执行顺序"""

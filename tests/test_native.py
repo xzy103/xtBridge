@@ -452,7 +452,7 @@ def test_backtest_pull_mode_end_to_end_and_auto_switch(tmp_path: pathlib.Path) -
         mount(
             g_auto,
             account_ids=("8880001",),  # 回测模式下配置了账号自动忽略
-            version="0.1.0",
+            version=xtbridge.__version__,
             port=pull_srv.port,
             token="bt-tok",
             skip_upgrade=True,

@@ -69,6 +69,19 @@ class _BodyBuffer:
         return b"".join(self._parts)
 
 
+def _sanitize_external_value(obj: Any) -> Any:
+    if type(obj).__module__.startswith("numpy"):
+        if hasattr(obj, "tolist"):
+            return sanitize_json_value(obj.tolist())
+        if hasattr(obj, "item"):
+            return sanitize_json_value(obj.item())
+    if _is_pandas_na(obj):
+        return None
+    if hasattr(obj, "isoformat") and callable(obj.isoformat):
+        return str(obj.isoformat())
+    return str(obj)
+
+
 def sanitize_json_value(obj: Any) -> Any:
     """将任意 Python/numpy/datetime 对象清洗为严格 JSON 可序列化值（NaN/Inf 转 None）。"""
     if obj is None or isinstance(obj, (bool, int, str)):
@@ -83,18 +96,7 @@ def sanitize_json_value(obj: Any) -> Any:
         return {str(k): sanitize_json_value(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [sanitize_json_value(v) for v in obj]
-
-    # 避免顶层依赖 numpy/pandas：按鸭子类型兼容 numpy 标量、ndarray、pandas NA
-    if type(obj).__module__.startswith("numpy"):
-        if hasattr(obj, "tolist"):
-            return sanitize_json_value(obj.tolist())
-        if hasattr(obj, "item"):
-            return sanitize_json_value(obj.item())
-    if _is_pandas_na(obj):
-        return None
-    if hasattr(obj, "isoformat") and callable(obj.isoformat):
-        return str(obj.isoformat())
-    return str(obj)
+    return _sanitize_external_value(obj)
 
 
 def _is_missing(val: Any) -> bool:
@@ -186,7 +188,7 @@ def _encode_datetime_spec(
 
 
 def _decode_datetime_values(spec: dict[str, Any], body_mv: memoryview) -> Any:
-    import pandas as pd
+    pd = _import_pandas("Datetime")
 
     vals = _decode_node(spec["data"], body_mv)
     dt = pd.to_datetime(vals, unit=spec["unit"])
@@ -228,7 +230,7 @@ def _encode_index(index: Any, buf: _BodyBuffer) -> dict[str, Any]:
 
 
 def _decode_index(spec: dict[str, Any], body_mv: memoryview) -> Any:
-    import pandas as pd
+    pd = _import_pandas("Index")
 
     name = spec.get("name")
     match spec["kind"]:
@@ -267,7 +269,7 @@ def _encode_series_values(series: Any, buf: _BodyBuffer) -> dict[str, Any]:
 
 
 def _decode_series_values(spec: dict[str, Any], body_mv: memoryview) -> Any:
-    import pandas as pd
+    pd = _import_pandas("Series")
 
     match spec["kind"]:
         case "ndarray":
@@ -281,9 +283,7 @@ def _decode_series_values(spec: dict[str, Any], body_mv: memoryview) -> Any:
             return [_decode_node(v, body_mv) for v in spec["values"]]
 
 
-def _encode_node(obj: Any, buf: _BodyBuffer) -> Any:
-    if obj is None or isinstance(obj, (bool, int, str)):
-        return obj
+def _encode_special_scalar(obj: Any) -> Any:
     if isinstance(obj, float):
         if math.isfinite(obj):
             return obj
@@ -294,20 +294,21 @@ def _encode_node(obj: Any, buf: _BodyBuffer) -> Any:
         return {_TAG_KEY: "datetime", "v": obj.isoformat()}
     if isinstance(obj, datetime.date):
         return {_TAG_KEY: "date", "v": obj.isoformat()}
-    if isinstance(obj, bytes):
-        return {_TAG_KEY: "bytes", "v": obj.decode("latin-1")}
+    return {_TAG_KEY: "bytes", "v": obj.decode("latin-1")}
 
+
+def _encode_array_or_frame(obj: Any, buf: _BodyBuffer) -> tuple[bool, Any]:
     cls = type(obj)
     mod = cls.__module__
     name = cls.__name__
     if mod.startswith("numpy"):
         if name == "ndarray":
-            return _append_ndarray(obj, buf)
+            return True, _append_ndarray(obj, buf)
         if hasattr(obj, "item"):
-            return _encode_node(obj.item(), buf)
+            return True, _encode_node(obj.item(), buf)
     elif mod.startswith("pandas"):
         if name == "DataFrame":
-            return {
+            return True, {
                 _TAG_KEY: "dataframe",
                 "index": _encode_index(obj.index, buf),
                 "columns": [
@@ -319,12 +320,24 @@ def _encode_node(obj: Any, buf: _BodyBuffer) -> Any:
                 ],
             }
         if name == "Series":
-            return {
+            return True, {
                 _TAG_KEY: "series",
                 "name": _encode_node(obj.name, buf),
                 "index": _encode_index(obj.index, buf),
                 "data": _encode_series_values(obj, buf),
             }
+    return False, None
+
+
+def _encode_node(obj: Any, buf: _BodyBuffer) -> Any:
+    if obj is None or isinstance(obj, (bool, int, str)):
+        return obj
+    if isinstance(obj, (float, datetime.datetime, datetime.date, bytes)):
+        return _encode_special_scalar(obj)
+
+    handled, encoded = _encode_array_or_frame(obj, buf)
+    if handled:
+        return encoded
 
     if isinstance(obj, dict):
         # 含保留标记键或非 str key 时走 pairs，避免与 XTB1 元数据冲突并保留 key 类型
@@ -338,10 +351,7 @@ def _encode_node(obj: Any, buf: _BodyBuffer) -> Any:
         return {_TAG_KEY: "tuple", "items": [_encode_node(v, buf) for v in obj]}
     if isinstance(obj, list):
         return [_encode_node(v, buf) for v in obj]
-
-    if _is_missing(obj):
-        return None
-    return sanitize_json_value(obj)
+    return None if _is_missing(obj) else sanitize_json_value(obj)
 
 
 def _decode_dataframe(node: dict[str, Any], body_mv: memoryview) -> Any:
@@ -383,6 +393,36 @@ def _decode_series(node: dict[str, Any], body_mv: memoryview) -> Any:
     return pd.Series(vals, index=index, name=name)
 
 
+def _decode_ndarray(node: dict[str, Any], body_mv: memoryview) -> Any:
+    np = _import_numpy()
+    dtype = _decode_dtype(np, node["dtype"])
+    offset = int(node["offset"])
+    nbytes = int(node["nbytes"])
+    arr = np.frombuffer(body_mv[offset : offset + nbytes], dtype=dtype).copy()
+    return arr.reshape(tuple(node["shape"]))
+
+
+def _decode_ndarray_obj(node: dict[str, Any], body_mv: memoryview) -> Any:
+    np = _import_numpy()
+    items = [_decode_node(v, body_mv) for v in node["items"]]
+    arr = np.array(items, dtype=object if node["dtype"] == "object" else node["dtype"])
+    return arr.reshape(tuple(node["shape"]))
+
+
+_TAG_DECODERS: dict[str, Any] = {
+    "float": lambda node, _: float(node["v"]),
+    "datetime": lambda node, _: datetime.datetime.fromisoformat(node["v"]),
+    "date": lambda node, _: datetime.date.fromisoformat(node["v"]),
+    "bytes": lambda node, _: node["v"].encode("latin-1"),
+    "tuple": lambda node, mv: tuple(_decode_node(v, mv) for v in node["items"]),
+    "dict": lambda node, mv: {_decode_node(k, mv): _decode_node(v, mv) for k, v in node["items"]},
+    "ndarray": _decode_ndarray,
+    "ndarray_obj": _decode_ndarray_obj,
+    "dataframe": _decode_dataframe,
+    "series": _decode_series,
+}
+
+
 def _decode_node(node: Any, body_mv: memoryview) -> Any:
     if isinstance(node, list):
         return [_decode_node(v, body_mv) for v in node]
@@ -391,38 +431,10 @@ def _decode_node(node: Any, body_mv: memoryview) -> Any:
     tag = node.get(_TAG_KEY)
     if tag is None:
         return {k: _decode_node(v, body_mv) for k, v in node.items()}
-
-    match tag:
-        case "float":
-            return float(node["v"])
-        case "datetime":
-            return datetime.datetime.fromisoformat(node["v"])
-        case "date":
-            return datetime.date.fromisoformat(node["v"])
-        case "bytes":
-            return node["v"].encode("latin-1")
-        case "tuple":
-            return tuple(_decode_node(v, body_mv) for v in node["items"])
-        case "dict":
-            return {_decode_node(k, body_mv): _decode_node(v, body_mv) for k, v in node["items"]}
-        case "ndarray":
-            np = _import_numpy()
-            dtype = _decode_dtype(np, node["dtype"])
-            offset = int(node["offset"])
-            nbytes = int(node["nbytes"])
-            arr = np.frombuffer(body_mv[offset : offset + nbytes], dtype=dtype).copy()
-            return arr.reshape(tuple(node["shape"]))
-        case "ndarray_obj":
-            np = _import_numpy()
-            items = [_decode_node(v, body_mv) for v in node["items"]]
-            arr = np.array(items, dtype=object if node["dtype"] == "object" else node["dtype"])
-            return arr.reshape(tuple(node["shape"]))
-        case "dataframe":
-            return _decode_dataframe(node, body_mv)
-        case "series":
-            return _decode_series(node, body_mv)
-        case _:
-            raise ValueError(f"unknown XTB1 tag: {tag!r}")
+    decoder = _TAG_DECODERS.get(tag)
+    if decoder is None:
+        raise ValueError(f"unknown XTB1 tag: {tag!r}")
+    return decoder(node, body_mv)
 
 
 def _maybe_zlib(data: bytes, *, enabled: bool) -> tuple[bytes, bool]:

@@ -979,7 +979,7 @@ class MockQmtKernel:
         mount(
             self._globals,
             account_ids=self.account_ids,
-            version="0.1.0",
+            version=xtbridge.__version__,
             port=self.requested_port,
             token=self.token,
             allowed_ips=self.allowed_ips,

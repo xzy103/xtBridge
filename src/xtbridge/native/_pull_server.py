@@ -13,10 +13,9 @@ import pathlib
 import sys
 import threading
 import time
-import warnings
-from typing import Any, TextIO, cast
+from typing import Any, Self, TextIO, cast
 
-from .._config import is_loopback_ip
+from .._config import warn_non_loopback_without_token
 from ._client import DEFAULT_PULL_PORT, NativeLogEvent, collect_source_bundle
 from ._watcher import format_log_event
 
@@ -31,6 +30,8 @@ def _bundle_hash(entry: str, files: dict[str, dict[str, str]]) -> str:
         item = files[mod]
         h.update(b"\x00")
         h.update(mod.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(item.get("path", "")).encode("utf-8"))
         h.update(b"\x00")
         h.update(str(item.get("code", "")).encode("utf-8"))
     return h.hexdigest()[:16]
@@ -131,8 +132,8 @@ class _PullRequestHandler(http.server.BaseHTTPRequestHandler):
         if not isinstance(req, dict):
             self._send_json(400, {"ok": False, "code": "INVALID_PARAM", "msg": "expected object"})
             return
-        self._owner()._handle_logs(req)
-        self._send_json(200, {"ok": True, "data": {"received": len(req.get("logs") or [])}})
+        received = self._owner()._handle_logs(req)
+        self._send_json(200, {"ok": True, "data": {"received": received}})
 
 
 class NativePullServer:
@@ -159,13 +160,15 @@ class NativePullServer:
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
 
-        if not is_loopback_ip(self.host) and not self.token:
-            warnings.warn(
+        warn_non_loopback_without_token(
+            self.host,
+            self.token,
+            message=(
                 f"安全警告: 回测代码服务监听非本机地址 ({self.host}) 且未配置 token，"
-                "跨机使用强烈建议配置 token。",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+                "跨机使用强烈建议配置 token。"
+            ),
+            stacklevel=3,
+        )
 
         self._httpd = _PullHttpServer((self.host, int(port)), self)
         self.port: int = int(self._httpd.server_address[1])
@@ -194,24 +197,18 @@ class NativePullServer:
             f"entry={entry_mod} files={file_count} hash={code_hash}"
         )
 
-    def _handle_logs(self, req: dict[str, Any]) -> None:
-        raw_logs = req.get("logs") or []
+    def _handle_logs(self, req: dict[str, Any]) -> int:
+        raw_logs = req.get("logs")
+        received = 0
         if isinstance(raw_logs, list):
             for item in raw_logs:
                 if not isinstance(item, dict):
                     continue
-                ev = NativeLogEvent(
-                    seq=int(item.get("seq", 0)),
-                    level=str(item.get("level", "info")),
-                    source=str(item.get("source", "strategy")),
-                    text=str(item.get("text", "")),
-                    generation=int(item.get("generation", 0)),
-                    ts=float(item.get("ts", 0.0)),
-                    raw=item,
-                )
+                ev = NativeLogEvent.from_dict(item)
                 with self._state_lock:
                     self.received_logs.append(ev)
                 self._write_line(format_log_event(ev))
+                received += 1
 
         if req.get("done"):
             summary = req.get("summary")
@@ -224,6 +221,7 @@ class NativePullServer:
                     f"elapsed={summary.get('elapsed_ms', 0)}ms "
                     f"errors={summary.get('consecutive_errors', 0)}"
                 )
+        return received
 
     def start_background(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -248,6 +246,12 @@ class NativePullServer:
         finally:
             self.close()
         return 0
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def close(self) -> None:
         with contextlib.suppress(Exception):

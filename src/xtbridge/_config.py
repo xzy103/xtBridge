@@ -75,7 +75,7 @@ def _normalize_token(value: str | None) -> str | None:
     return str(value) or None
 
 
-def _validate_port(value: int | None, name: str) -> int | None:
+def validate_port(value: int | None, name: str) -> int | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int) or not (1 <= value <= 65535):
@@ -83,7 +83,7 @@ def _validate_port(value: int | None, name: str) -> int | None:
     return value
 
 
-def _parse_env_port(env_name: str) -> int | None:
+def parse_env_port(env_name: str) -> int | None:
     raw = os.environ.get(env_name, "").strip()
     if not raw:
         return None
@@ -91,7 +91,23 @@ def _parse_env_port(env_name: str) -> int | None:
         port = int(raw)
     except ValueError as exc:
         raise ValueError(f"环境变量 {env_name} 必须为整数端口: {raw!r}") from exc
-    return _validate_port(port, env_name)
+    return validate_port(port, env_name)
+
+
+def warn_non_loopback_without_token(
+    ip: str,
+    token: str,
+    *,
+    message: str,
+    log: logging.Logger = logger,
+    stacklevel: int = 2,
+) -> bool:
+    """当目标或监听地址非本机且未配置 token 时发出日志与 ``RuntimeWarning``。"""
+    if is_loopback_ip(ip) or token:
+        return False
+    log.warning(message)
+    warnings.warn(message, RuntimeWarning, stacklevel=stacklevel)
+    return True
 
 
 def _set_explicit(
@@ -170,18 +186,20 @@ def connect(
     """
     _set_explicit(
         ip=_normalize_ip(ip),
-        trade_port=_validate_port(trade_port, "trade_port"),
-        data_port=_validate_port(data_port, "data_port"),
+        trade_port=validate_port(trade_port, "trade_port"),
+        data_port=validate_port(data_port, "data_port"),
         token=_normalize_token(token),
     )
     cfg = get_config()
-    if not is_loopback_ip(cfg.ip) and not cfg.token:
-        msg = (
+    warn_non_loopback_without_token(
+        cfg.ip,
+        cfg.token,
+        message=(
             f"安全警告: xtbridge.connect() 目标为非本机地址 ({cfg.ip}) 且未配置 token，"
             "跨机实盘强烈建议设置 API_TOKEN 与 token 鉴权。"
-        )
-        logger.warning(msg)
-        warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        ),
+        stacklevel=3,
+    )
     return cfg
 
 
@@ -195,8 +213,8 @@ def get_config() -> BridgeConfig:
         exp_token = state.explicit_token
 
     eff_ip = exp_ip or _normalize_ip(os.environ.get("XTBRIDGE_IP")) or DEFAULT_IP
-    eff_trade_port = exp_trade_port or _parse_env_port("XTBRIDGE_TRADE_PORT") or DEFAULT_TRADE_PORT
-    eff_data_port = exp_data_port or _parse_env_port("XTBRIDGE_DATA_PORT")
+    eff_trade_port = exp_trade_port or parse_env_port("XTBRIDGE_TRADE_PORT") or DEFAULT_TRADE_PORT
+    eff_data_port = exp_data_port or parse_env_port("XTBRIDGE_DATA_PORT")
     eff_token = exp_token if exp_token is not None else os.environ.get("XTBRIDGE_TOKEN", "")
     return BridgeConfig(
         ip=eff_ip,

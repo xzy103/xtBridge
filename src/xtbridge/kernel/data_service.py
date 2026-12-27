@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 from ..codec import (
     FRAME_CONTENT_TYPE,
@@ -28,6 +28,7 @@ from ..codec import (
     maybe_gzip,
     sanitize_json_value,
 )
+from ._http import drain_queue
 from .audit import AuditLogger
 
 DEFAULT_DATA_QUEUE_SIZE = 64
@@ -35,8 +36,10 @@ WHOLE_QUOTE_WARN_THRESHOLD = 200
 SLOW_TASK_WARN_MS = 3000.0
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
 
+type PushKind = Literal["quote", "whole_quote"]
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class DataTask:
     req_id: int
     action: str
@@ -44,7 +47,7 @@ class DataTask:
     accept_gzip: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DataResult:
     req_id: int
     http_status: int
@@ -57,20 +60,20 @@ class DataResult:
     encode_ms: float = 0.0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _QuotePush:
     client_id: str
     sub_id: int
-    kind: str  # "quote" | "whole_quote"
+    kind: PushKind
     data: dict[str, Any]
 
 
-@dataclass
+@dataclass(slots=True)
 class _SubRecord:
     sub_id: int
     client_id: str
     remote_seq: int
-    kind: str
+    kind: PushKind
 
 
 def _parse_time_arg(val: Any) -> Any:
@@ -99,15 +102,6 @@ def _time_range_parsed(p: dict[str, Any]) -> dict[str, Any]:
         "start_time": _parse_time_arg(p.get("start_time", "")),
         "end_time": _parse_time_arg(p.get("end_time", "")),
     }
-
-
-def _drain_queue[T](q: queue.Queue[T] | queue.SimpleQueue[T]) -> list[T]:
-    items: list[T] = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
 
 
 def _market_query_kwargs(p: dict[str, Any]) -> dict[str, Any]:
@@ -194,10 +188,6 @@ class XtDataService:
         with self._lock:
             return len(self._subs_by_id)
 
-    def has_client_subscriptions(self, client_id: str) -> bool:
-        with self._lock:
-            return bool(self._client_subs.get(client_id))
-
     def _ensure_worker(self) -> bool:
         with self._lock:
             if self._closed:
@@ -256,12 +246,12 @@ class XtDataService:
             return False
 
     def drain_results(self) -> list[DataResult]:
-        return _drain_queue(self._done_queue)
+        return drain_queue(self._done_queue)
 
     def drain_pushes(self) -> list[tuple[str, int, str, dict[str, Any]]]:
         """排空订阅回调队列并按 ``(client_id, sub_id, kind)`` 合批。"""
         grouped: dict[tuple[str, int, str], dict[str, Any]] = {}
-        for item in _drain_queue(self._push_queue):
+        for item in drain_queue(self._push_queue):
             bucket = grouped.setdefault((item.client_id, item.sub_id, item.kind), {})
             if item.kind == "whole_quote":
                 for code, tick in item.data.items():
@@ -288,7 +278,7 @@ class XtDataService:
                 return
             self._closed = True
             worker = self._worker
-        _drain_queue(self._req_queue)
+        drain_queue(self._req_queue)
         if worker is not None and worker.is_alive():
             # 清空待办队列后投递哨兵，唤醒工作线程立即退出并清理全部订阅
             with contextlib.suppress(queue.Full):
@@ -330,15 +320,16 @@ class XtDataService:
                 task = self._req_queue.get()
                 if task is None or self._closed:
                     break
-                if task.action == "_prewarm":
-                    try:
-                        self._load_xtdata()
-                    except Exception as exc:
-                        self.logger.error(f"xtdata prewarm failed: {exc}")
-                    continue
-                if task.action == "_cleanup_client":
-                    self._do_cleanup_client(str(task.params.get("client_id", "")))
-                    continue
+                match task.action:
+                    case "_prewarm":
+                        try:
+                            self._load_xtdata()
+                        except Exception as exc:
+                            self.logger.error(f"xtdata prewarm failed: {exc}")
+                        continue
+                    case "_cleanup_client":
+                        self._do_cleanup_client(str(task.params.get("client_id", "")))
+                        continue
                 if task.req_id > 0 and self._consume_cancelled(task.req_id):
                     self.logger.warning(
                         f"xtdata skipped cancelled queued task req_id={task.req_id} "
@@ -608,7 +599,7 @@ class XtDataService:
             self._sub_seq += 1
             sub_id = self._sub_seq
 
-        push_kind = "whole_quote" if kind == "whole_quote" else "quote"
+        push_kind: PushKind = "whole_quote" if kind == "whole_quote" else "quote"
 
         def _cb(datas: Any) -> None:
             if isinstance(datas, dict) and datas:
@@ -617,28 +608,29 @@ class XtDataService:
                 )
 
         cb_arg = _cb if bool(p.get("need_callback", True)) else None
-        if kind == "whole_quote":
-            code_list = _list_param(p, "code_list")
-            if _is_heavy_whole_quote(code_list):
-                self.logger.warning(
-                    f"subscribe_whole_quote heavy payload detected (count={len(code_list)}, "
-                    f"sample={code_list[:3]}); consider narrowing stock list or using a dedicated "
-                    "xtdata strategy instance."
-                )
-            remote_seq = int(mod.subscribe_whole_quote(code_list, callback=cb_arg))
-        else:
-            kwargs: dict[str, Any] = {
-                "period": _parse_period_arg(p.get("period", "1d")),
-                **_time_range_parsed(p),
-                "count": int(p.get("count", 0)),
-                "callback": cb_arg,
-            }
-            if kind == "quote2":
-                kwargs["dividend_type"] = p.get("dividend_type")
-                fn = mod.subscribe_quote2
-            else:
-                fn = mod.subscribe_quote
-            remote_seq = int(fn(str(p.get("stock_code", "")), **kwargs))
+        match kind:
+            case "whole_quote":
+                code_list = _list_param(p, "code_list")
+                if _is_heavy_whole_quote(code_list):
+                    self.logger.warning(
+                        f"subscribe_whole_quote heavy payload detected (count={len(code_list)}, "
+                        f"sample={code_list[:3]}); consider narrowing stock list or using a "
+                        "dedicated xtdata strategy instance."
+                    )
+                remote_seq = int(mod.subscribe_whole_quote(code_list, callback=cb_arg))
+            case "quote" | "quote2":
+                kwargs: dict[str, Any] = {
+                    "period": _parse_period_arg(p.get("period", "1d")),
+                    **_time_range_parsed(p),
+                    "count": int(p.get("count", 0)),
+                    "callback": cb_arg,
+                }
+                if kind == "quote2":
+                    kwargs["dividend_type"] = p.get("dividend_type")
+                    fn = mod.subscribe_quote2
+                else:
+                    fn = mod.subscribe_quote
+                remote_seq = int(fn(str(p.get("stock_code", "")), **kwargs))
 
         if remote_seq <= 0:
             return self._json_ok(task.req_id, {"sub_id": remote_seq}, accept_gzip=task.accept_gzip)

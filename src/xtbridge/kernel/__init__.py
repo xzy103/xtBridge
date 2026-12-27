@@ -18,15 +18,13 @@ import sys
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from .pull_runner import PullRunner, mount_pull
+from ._http import DEFAULT_ALLOWED_IPS, normalize_account_ids, normalize_allowed_ips
+from .pull_runner import PullRunner, install_qmt_callbacks, mount_pull
 from .server import (
-    DEFAULT_ALLOWED_IPS,
     SSE_BUFFER_MAX_EVENTS,
     SSE_HEARTBEAT_SEC,
     KernelConfig,
     KernelServer,
-    _normalize_account_ids,
-    _normalize_allowed_ips,
 )
 
 RUNTIMES_ATTR = "_xtbridge_runtimes"
@@ -193,8 +191,8 @@ def create_kernel(
     qmt_globals_snapshot: dict[str, Any] | None = None,
 ) -> KernelServer:
     """直接从策略全局命名空间提取内置 API 并创建 ``KernelServer`` 实例。"""
-    accts = _normalize_account_ids(account_ids)
-    ips = _normalize_allowed_ips(allowed_ips)
+    accts = normalize_account_ids(account_ids)
+    ips = normalize_allowed_ips(allowed_ips)
     config = KernelConfig(
         account_ids=accts,
         port=port,
@@ -272,8 +270,8 @@ def mount(
     - 模型研究/历史回测（``do_back_test=True``）：自动切换至 Pull 模式，启动时拉取外部最新策略执行
     """
     want_version = _normalize_target_version(version)
-    accts = _normalize_account_ids(account_ids)
-    ips_tuple = tuple(sorted(_normalize_allowed_ips(allowed_ips)))
+    accts = normalize_account_ids(account_ids)
+    ips_tuple = tuple(sorted(normalize_allowed_ips(allowed_ips)))
     kernel_kwargs: dict[str, Any] = {
         "account_ids": accts,
         "port": port,
@@ -314,9 +312,6 @@ def mount(
     qmt_globals_snapshot = dict(target_globals)
     active_server: KernelServer | None = None
     active_pull: PullRunner | None = None
-
-    def _get_runtime() -> KernelServer | None:
-        return active_server
 
     def init(ContextInfo: Any) -> None:
         nonlocal active_server, active_pull
@@ -366,13 +361,6 @@ def mount(
             f"poll={poll_interval} boot_id={srv.boot_id}"
         )
 
-    def after_init(ContextInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_after_init(ContextInfo)
-            return
-        if active_server is not None:
-            active_server.on_after_init(ContextInfo)
-
     def poll_io(ContextInfo: Any) -> None:
         if (srv := active_server) is None:
             return
@@ -380,13 +368,6 @@ def mount(
             srv.poll(ContextInfo)
         except Exception as exc:
             srv.logger.error(f"poll_io error: {exc}")
-
-    def handlebar(ContextInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_handlebar(ContextInfo)
-            return
-        if active_server is not None:
-            active_server.on_handlebar(ContextInfo)
 
     def stop(ContextInfo: Any) -> None:
         nonlocal active_server, active_pull
@@ -397,69 +378,14 @@ def mount(
         _close_server(active_server, log_prefix="stop")
         active_server = None
 
-    def account_callback(ContextInfo: Any, accountInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("account_callback", ContextInfo, accountInfo)
-            return
-        if active_server is not None:
-            active_server.on_account_callback(ContextInfo, accountInfo)
-
-    def order_callback(ContextInfo: Any, orderInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("order_callback", ContextInfo, orderInfo)
-            return
-        if active_server is not None:
-            active_server.on_order_callback(ContextInfo, orderInfo)
-
-    def deal_callback(ContextInfo: Any, dealInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("deal_callback", ContextInfo, dealInfo)
-            return
-        if active_server is not None:
-            active_server.on_deal_callback(ContextInfo, dealInfo)
-
-    def position_callback(ContextInfo: Any, positionInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("position_callback", ContextInfo, positionInfo)
-            return
-        if active_server is not None:
-            active_server.on_position_callback(ContextInfo, positionInfo)
-
-    def orderError_callback(
-        ContextInfo: Any,
-        passOrderInfo: Any,
-        msg: str = "",
-    ) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("orderError_callback", ContextInfo, passOrderInfo, msg)
-            return
-        if active_server is not None:
-            active_server.on_order_error_callback(ContextInfo, passOrderInfo, msg)
-
-    def cancelError_callback(
-        ContextInfo: Any,
-        cancelInfo: Any,
-        msg: str = "",
-    ) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("cancelError_callback", ContextInfo, cancelInfo, msg)
-            return
-        if active_server is not None:
-            active_server.on_cancel_error_callback(ContextInfo, cancelInfo, msg)
-
-    target_globals.update(
-        {
-            "init": init,
-            "after_init": after_init,
+    install_qmt_callbacks(
+        target_globals,
+        init_fn=init,
+        stop_fn=stop,
+        get_pull=lambda: active_pull,
+        get_server=lambda: active_server,
+        extra={
             "poll_io": poll_io,
-            "handlebar": handlebar,
-            "stop": stop,
-            "account_callback": account_callback,
-            "order_callback": order_callback,
-            "deal_callback": deal_callback,
-            "position_callback": position_callback,
-            "orderError_callback": orderError_callback,
-            "cancelError_callback": cancelError_callback,
-            "_xtbridge_get_runtime": _get_runtime,
-        }
+            "_xtbridge_get_runtime": lambda: active_server,
+        },
     )

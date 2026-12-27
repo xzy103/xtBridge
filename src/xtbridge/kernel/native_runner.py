@@ -22,10 +22,11 @@ import sys
 import time
 import traceback
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._http import compute_replay
 from .audit import AuditLogger
 from .native_debug import (
     DEFAULT_DEBUG_TIMEOUT,
@@ -139,14 +140,14 @@ _RUNTIME_STRUCT_PLACEHOLDERS: tuple[str, ...] = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class NativeLogRecord:
     seq: int
     event_id: str
     payload: dict[str, Any]
 
 
-@dataclass
+@dataclass(slots=True)
 class _StrategyGeneration:
     generation: int
     entry_module: str
@@ -174,6 +175,9 @@ class _NativeContextProxy:
         object.__setattr__(self, "_target", target)
         object.__setattr__(self, "_runner", runner)
 
+    def _parts(self) -> tuple[NativeRunner, Any]:
+        return object.__getattribute__(self, "_runner"), object.__getattribute__(self, "_target")
+
     def run_time(
         self,
         funcname: str,
@@ -181,8 +185,7 @@ class _NativeContextProxy:
         time_str: str,
         exchange: str = "SH",
     ) -> Any:
-        runner: NativeRunner = object.__getattribute__(self, "_runner")
-        target = object.__getattribute__(self, "_target")
+        runner, target = self._parts()
         return runner._register_run_time(target, funcname, intervalday, time_str, exchange)
 
     def schedule_run(
@@ -193,13 +196,11 @@ class _NativeContextProxy:
         interval: Any = None,
         name: str = "",
     ) -> Any:
-        runner: NativeRunner = object.__getattribute__(self, "_runner")
-        target = object.__getattribute__(self, "_target")
+        runner, target = self._parts()
         return runner._register_schedule_run(target, func, time_point, repeat_times, interval, name)
 
     def cancel_schedule_run(self, key: int | str) -> Any:
-        runner: NativeRunner = object.__getattribute__(self, "_runner")
-        target = object.__getattribute__(self, "_target")
+        runner, target = self._parts()
         return runner._cancel_schedule_run(target, key)
 
     def __getattr__(self, name: str) -> Any:
@@ -309,6 +310,119 @@ def _resolve_relative_module(name: str, package: str, level: int) -> str:
     if name:
         base.append(name)
     return ".".join(base)
+
+
+class _VirtualModuleLoader:
+    """实例隔离的内存多文件虚拟模块导入器（替代深层嵌套闭包）。"""
+
+    def __init__(
+        self,
+        runner: NativeRunner,
+        gen: _StrategyGeneration,
+        local_print: Callable[..., None],
+    ) -> None:
+        self._runner = runner
+        self._gen = gen
+        self._orig_import = builtins.__import__
+        self.builtins_dict: dict[str, Any] = dict(builtins.__dict__)
+        self.builtins_dict["__import__"] = self.import_module
+        self.builtins_dict["print"] = local_print
+
+    def _is_virtual_package(self, mod_name: str) -> bool:
+        prefix = f"{mod_name}."
+        return any(k.startswith(prefix) for k in self._gen.sources)
+
+    def _load_virtual(self, fullname: str) -> types.ModuleType:
+        gen = self._gen
+        if (cached := gen.loaded_modules.get(fullname)) is not None:
+            return cached
+        if fullname not in gen.sources:
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+
+        filepath, source = gen.sources[fullname]
+        is_pkg = self._is_virtual_package(fullname)
+        internal_name = f"_xtbridge_native_{self._runner.instance_tag}_g{gen.generation}.{fullname}"
+
+        mod = types.ModuleType(fullname)
+        mod.__file__ = filepath
+        mod.__package__ = fullname if is_pkg else fullname.rpartition(".")[0]
+        if is_pkg:
+            mod.__path__ = []  # type: ignore[assignment]
+        mod.__dict__.update(self._runner._qmt_base)
+        mod.__dict__["__builtins__"] = self.builtins_dict
+
+        gen.loaded_modules[fullname] = mod
+        sys.modules[internal_name] = mod
+        gen.sys_module_keys.append(internal_name)
+        _register_linecache(filepath, source, gen.linecache_keys)
+
+        try:
+            code_obj = compile(source, filepath, "exec")
+            exec(code_obj, mod.__dict__, mod.__dict__)
+        except Exception:
+            gen.loaded_modules.pop(fullname, None)
+            sys.modules.pop(internal_name, None)
+            raise
+        return mod
+
+    def _ensure_chain(self, fullname: str) -> types.ModuleType:
+        gen = self._gen
+        cur_name = ""
+        top_mod: types.ModuleType | None = None
+        parent_mod: types.ModuleType | None = None
+        for part in fullname.split("."):
+            cur_name = f"{cur_name}.{part}" if cur_name else part
+            if cur_name in gen.sources:
+                mod = self._load_virtual(cur_name)
+            elif self._is_virtual_package(cur_name):
+                # 支持无 __init__.py 的隐式命名空间包
+                if (mod := gen.loaded_modules.get(cur_name)) is None:
+                    mod = types.ModuleType(cur_name)
+                    mod.__package__ = cur_name
+                    mod.__path__ = []  # type: ignore[assignment]
+                    gen.loaded_modules[cur_name] = mod
+            else:
+                raise ModuleNotFoundError(f"No module named {cur_name!r}", name=cur_name)
+            if parent_mod is not None:
+                setattr(parent_mod, part, mod)
+            if top_mod is None:
+                top_mod = mod
+            parent_mod = mod
+        assert top_mod is not None
+        return top_mod
+
+    def import_module(
+        self,
+        name: str,
+        globals_dict: dict[str, Any] | None = None,
+        locals_dict: Any = None,
+        fromlist: tuple[str, ...] | list[str] = (),
+        level: int = 0,
+    ) -> Any:
+        bridged = self._runner._try_import_native_bridge(
+            self._orig_import, name, globals_dict, locals_dict, fromlist, level
+        )
+        if bridged is not None:
+            return bridged
+
+        pkg = str((globals_dict or {}).get("__package__") or "")
+        target = _resolve_relative_module(name, pkg, level) if level > 0 else name
+
+        if target not in self._gen.sources and not self._is_virtual_package(target):
+            return self._orig_import(name, globals_dict, locals_dict, fromlist, level)
+
+        top_mod = self._ensure_chain(target)
+        target_mod = self._gen.loaded_modules[target]
+        if not fromlist:
+            return top_mod if level == 0 else target_mod
+
+        for attr in fromlist:
+            if attr == "*" or hasattr(target_mod, attr):
+                continue
+            sub_name = f"{target}.{attr}"
+            if sub_name in self._gen.sources or self._is_virtual_package(sub_name):
+                self._ensure_chain(sub_name)
+        return target_mod
 
 
 class NativeRunner:
@@ -442,6 +556,29 @@ class NativeRunner:
                     top.__dict__[attr] = getattr(real_pkg, attr)
         return top
 
+    def _try_import_native_bridge(
+        self,
+        orig_import: Callable[..., Any],
+        name: str,
+        globals_dict: dict[str, Any] | None,
+        locals_dict: Any,
+        fromlist: tuple[str, ...] | list[str],
+        level: int,
+    ) -> types.ModuleType | None:
+        if level != 0:
+            return None
+        if name == "xtbridge.native":
+            if fromlist:
+                return self._native_bridge_mod
+            top = types.ModuleType("xtbridge")
+            top.__dict__["native"] = self._native_bridge_mod
+            return top
+        if name == "xtbridge" and fromlist and "native" in fromlist:
+            return self._build_xtbridge_bridge_module(
+                orig_import, globals_dict, locals_dict, fromlist
+            )
+        return None
+
     def snapshot(self, data: Any, label: str = "") -> None:
         """非阻塞变量快照探针：将局部变量或对象摘要推送至外部日志流。"""
         summary, rendered = format_snapshot_vars(data)
@@ -466,10 +603,6 @@ class NativeRunner:
         if ctx is not self._active_ctx:
             self._active_ctx = ctx
             self._active_proxy = _NativeContextProxy(ctx, self)
-
-    @property
-    def active_proxy(self) -> _NativeContextProxy | None:
-        return self._active_proxy
 
     # ======================== 日志与事件推送 ========================
 
@@ -501,19 +634,14 @@ class NativeRunner:
         return rec
 
     def compute_log_replay(self, last_event_id: str) -> tuple[bool, list[NativeLogRecord]]:
-        if not last_event_id:
-            return False, []
-        prefix, sep, raw_seq = last_event_id.rpartition("-n")
-        if not sep or prefix != self.boot_id or not raw_seq.isdigit():
-            return True, []
-        seq_num = int(raw_seq)
-        if seq_num > self._log_seq:
-            return True, []
-        if seq_num == self._log_seq:
-            return False, []
-        if self.log_buffer and seq_num < self.log_buffer[0].seq - 1:
-            return True, []
-        return False, [rec for rec in self.log_buffer if rec.seq > seq_num]
+        return compute_replay(
+            last_event_id,
+            boot_id=self.boot_id,
+            sep="-n",
+            cur_seq=self._log_seq,
+            buffer=self.log_buffer,
+            seq_of=lambda rec: rec.seq,
+        )
 
     def _make_local_print(self, capture_sink: list[str] | None = None) -> Callable[..., None]:
         real_print = builtins.print
@@ -526,8 +654,7 @@ class NativeRunner:
             sep = kwargs.get("sep", " ")
             end = kwargs.get("end", "\n")
             real_print(*args, sep=sep, end=end, file=buf)
-            rendered = buf.getvalue()
-            text = rendered[:-1] if rendered.endswith("\n") else rendered
+            text = buf.getvalue().removesuffix("\n")
             if capture_sink is not None:
                 capture_sink.append(text)
             self.emit_log("stdout", text, source="print")
@@ -543,115 +670,8 @@ class NativeRunner:
         gen: _StrategyGeneration,
         capture_sink: list[str] | None = None,
     ) -> dict[str, Any]:
-        orig_import = builtins.__import__
-        local_print = self._make_local_print(capture_sink)
-
-        def _is_virtual_package(mod_name: str) -> bool:
-            prefix = f"{mod_name}."
-            return any(k.startswith(prefix) for k in gen.sources)
-
-        def _load_virtual(fullname: str) -> types.ModuleType:
-            if (cached := gen.loaded_modules.get(fullname)) is not None:
-                return cached
-            if fullname not in gen.sources:
-                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
-
-            filepath, source = gen.sources[fullname]
-            is_pkg = _is_virtual_package(fullname)
-            internal_name = f"_xtbridge_native_{self.instance_tag}_g{gen.generation}.{fullname}"
-
-            mod = types.ModuleType(fullname)
-            mod.__file__ = filepath
-            mod.__package__ = fullname if is_pkg else fullname.rpartition(".")[0]
-            if is_pkg:
-                mod.__path__ = []  # type: ignore[assignment]
-            mod.__dict__.update(self._qmt_base)
-            mod.__dict__["__builtins__"] = local_builtins
-
-            gen.loaded_modules[fullname] = mod
-            sys.modules[internal_name] = mod
-            gen.sys_module_keys.append(internal_name)
-            _register_linecache(filepath, source, gen.linecache_keys)
-
-            try:
-                code_obj = compile(source, filepath, "exec")
-                exec(code_obj, mod.__dict__, mod.__dict__)
-            except Exception:
-                gen.loaded_modules.pop(fullname, None)
-                sys.modules.pop(internal_name, None)
-                raise
-            return mod
-
-        def _ensure_chain(fullname: str) -> types.ModuleType:
-            parts = fullname.split(".")
-            cur_name = ""
-            top_mod: types.ModuleType | None = None
-            parent_mod: types.ModuleType | None = None
-            for part in parts:
-                cur_name = f"{cur_name}.{part}" if cur_name else part
-                if cur_name in gen.sources:
-                    mod = _load_virtual(cur_name)
-                elif _is_virtual_package(cur_name):
-                    # 支持无 __init__.py 的隐式命名空间包
-                    if (mod := gen.loaded_modules.get(cur_name)) is None:
-                        mod = types.ModuleType(cur_name)
-                        mod.__package__ = cur_name
-                        mod.__path__ = []  # type: ignore[assignment]
-                        gen.loaded_modules[cur_name] = mod
-                else:
-                    raise ModuleNotFoundError(f"No module named {cur_name!r}", name=cur_name)
-                if parent_mod is not None:
-                    setattr(parent_mod, part, mod)
-                if top_mod is None:
-                    top_mod = mod
-                parent_mod = mod
-            assert top_mod is not None
-            return top_mod
-
-        def _local_import(
-            name: str,
-            globals_dict: dict[str, Any] | None = None,
-            locals_dict: Any = None,
-            fromlist: tuple[str, ...] | list[str] = (),
-            level: int = 0,
-        ) -> Any:
-            if level == 0 and name == "xtbridge.native":
-                if fromlist:
-                    return self._native_bridge_mod
-                top = types.ModuleType("xtbridge")
-                top.__dict__["native"] = self._native_bridge_mod
-                return top
-            if level == 0 and name == "xtbridge" and fromlist and "native" in fromlist:
-                return self._build_xtbridge_bridge_module(
-                    orig_import, globals_dict, locals_dict, fromlist
-                )
-
-            pkg = str((globals_dict or {}).get("__package__") or "")
-            target = _resolve_relative_module(name, pkg, level) if level > 0 else name
-
-            in_virtual = target in gen.sources or _is_virtual_package(target)
-            if not in_virtual:
-                return orig_import(name, globals_dict, locals_dict, fromlist, level)
-
-            top_mod = _ensure_chain(target)
-            target_mod = gen.loaded_modules[target]
-            if not fromlist:
-                return top_mod if level == 0 else target_mod
-
-            for attr in fromlist:
-                if attr == "*":
-                    continue
-                if hasattr(target_mod, attr):
-                    continue
-                sub_name = f"{target}.{attr}"
-                if sub_name in gen.sources or _is_virtual_package(sub_name):
-                    _ensure_chain(sub_name)
-            return target_mod
-
-        local_builtins = dict(builtins.__dict__)
-        local_builtins["__import__"] = _local_import
-        local_builtins["print"] = local_print
-        return local_builtins
+        loader = _VirtualModuleLoader(self, gen, self._make_local_print(capture_sink))
+        return loader.builtins_dict
 
     def _cleanup_generation(
         self,
@@ -798,6 +818,29 @@ class NativeRunner:
 
     # ======================== 对外控制面操作 ========================
 
+    def _run_deploy_hooks(
+        self,
+        entry_obj: types.ModuleType,
+        *,
+        mode: str,
+        had_prev: bool,
+        run_init: bool | None,
+    ) -> tuple[list[str], str]:
+        if self._active_proxy is None:
+            return [], ""
+        should_init = (mode == "reinit") or (not had_prev) if run_init is None else bool(run_init)
+        hook_names = ("init", "after_init") if should_init else (("on_reload",) if had_prev else ())
+        hooks_called: list[str] = []
+        for name in hook_names:
+            fn = getattr(entry_obj, name, None)
+            if not callable(fn):
+                continue
+            ok, _, err = self._run_guarded(name, fn, self._active_proxy)
+            hooks_called.append(name)
+            if not ok:
+                return hooks_called, err
+        return hooks_called, ""
+
     def deploy(
         self,
         raw_files: dict[str, Any],
@@ -812,7 +855,7 @@ class NativeRunner:
 
         sources, entry_mod = _normalize_sources(raw_files, entry)
         # 第一阶段：先校验全部文件语法，提前暴露 SyntaxError 且不递增版本号、不产生任何副作用
-        for _mod_name, (fp, code) in sources.items():
+        for fp, code in sources.values():
             compile(code, fp, "exec")
 
         code_hash = _compute_bundle_hash(entry_mod, sources)
@@ -833,8 +876,7 @@ class NativeRunner:
         captured_output: list[str] = []
         local_builtins = self._make_builtins_dict(new_gen, capture_sink=captured_output)
         try:
-            entry_obj = local_builtins["__import__"](entry_mod, {}, {}, (), 0)
-            # 若入口在子包中（如 pkg.main），取出真实叶子模块
+            local_builtins["__import__"](entry_mod, {}, {}, (), 0)
             entry_obj = new_gen.loaded_modules[entry_mod]
             new_gen.entry_obj = entry_obj
         except Exception:
@@ -855,34 +897,13 @@ class NativeRunner:
         self._circuit_open = False
         self._last_error = ""
 
-        cancelled_sched = 0
-        if mode == "reinit":
-            cancelled_sched = self._cancel_all_scheduled()
-
+        cancelled_sched = self._cancel_all_scheduled() if mode == "reinit" else 0
         self._cleanup_generation(prev_gen, keep_linecache_keys=set(new_gen.linecache_keys))
 
         # 第三阶段：按模式执行生命周期钩子（init / after_init / on_reload）
-        hooks_called: list[str] = []
-        hook_error = ""
-        should_init = (mode == "reinit") or (not had_prev) if run_init is None else bool(run_init)
-
-        if self._active_proxy is not None:
-            if should_init:
-                if callable(init_fn := getattr(entry_obj, "init", None)):
-                    ok, _, err = self._run_guarded("init", init_fn, self._active_proxy)
-                    hooks_called.append("init")
-                    if not ok:
-                        hook_error = err
-                if not hook_error and callable(after_fn := getattr(entry_obj, "after_init", None)):
-                    ok, _, err = self._run_guarded("after_init", after_fn, self._active_proxy)
-                    hooks_called.append("after_init")
-                    if not ok:
-                        hook_error = err
-            elif had_prev and callable(reload_fn := getattr(entry_obj, "on_reload", None)):
-                ok, _, err = self._run_guarded("on_reload", reload_fn, self._active_proxy)
-                hooks_called.append("on_reload")
-                if not ok:
-                    hook_error = err
+        hooks_called, hook_error = self._run_deploy_hooks(
+            entry_obj, mode=mode, had_prev=had_prev, run_init=run_init
+        )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         self._last_deploy_ms = elapsed_ms
@@ -924,16 +945,14 @@ class NativeRunner:
             "elapsed_ms": elapsed_ms,
         }
 
-    def eval_code(self, code: str, *, filename: str = "<native-eval>") -> dict[str, Any]:
-        """在当前策略上下文与 ``ContextInfo`` 中执行表达式或语句片段。"""
-        if not isinstance(code, str) or not code.strip():
-            raise ValueError("code must be a non-empty string")
-        code = _normalize_source_text(code)
-
-        t0 = time.perf_counter()
-        captured: list[str] = []
+    @contextlib.contextmanager
+    def _eval_scope(
+        self,
+        code: str,
+        filename: str,
+        captured: list[str],
+    ) -> Generator[dict[str, Any], None, None]:
         local_print = self._make_local_print(capture_sink=captured)
-
         if self._active_gen is not None and self._active_gen.entry_obj is not None:
             env = self._active_gen.entry_obj.__dict__
             prev_builtins = env.get("__builtins__")
@@ -955,23 +974,8 @@ class NativeRunner:
 
         lc_keys: list[str] = []
         _register_linecache(filename, code, lc_keys)
-
-        result_repr: str | None = None
-        error_tb = ""
         try:
-            try:
-                expr_code = compile(code, filename, "eval")
-            except SyntaxError:
-                exec_code = compile(code, filename, "exec")
-                exec(exec_code, env, env)
-            else:
-                val = eval(expr_code, env, env)
-                if val is not None:
-                    result_repr = repr(val)
-        except Exception:
-            error_tb = traceback.format_exc()
-            self._last_error = error_tb
-            self.emit_log("error", f"[eval] 执行异常:\n{error_tb.rstrip()}", source="eval")
+            yield env
         finally:
             if prev_builtins is not None:
                 env["__builtins__"] = prev_builtins
@@ -981,6 +985,31 @@ class NativeRunner:
                 env.pop("ContextInfo", None)
             for k in lc_keys:
                 linecache.cache.pop(k, None)
+
+    def eval_code(self, code: str, *, filename: str = "<native-eval>") -> dict[str, Any]:
+        """在当前策略上下文与 ``ContextInfo`` 中执行表达式或语句片段。"""
+        if not isinstance(code, str) or not code.strip():
+            raise ValueError("code must be a non-empty string")
+        code = _normalize_source_text(code)
+
+        t0 = time.perf_counter()
+        captured: list[str] = []
+        result_repr: str | None = None
+        error_tb = ""
+        with self._eval_scope(code, filename, captured) as env:
+            try:
+                try:
+                    expr_code = compile(code, filename, "eval")
+                except SyntaxError:
+                    exec(compile(code, filename, "exec"), env, env)
+                else:
+                    val = eval(expr_code, env, env)
+                    if val is not None:
+                        result_repr = repr(val)
+            except Exception:
+                error_tb = traceback.format_exc()
+                self._last_error = error_tb
+                self.emit_log("error", f"[eval] 执行异常:\n{error_tb.rstrip()}", source="eval")
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         self.logger.info(f"native eval len={len(code)} ok={not error_tb} ms={elapsed_ms}")
@@ -1002,16 +1031,11 @@ class NativeRunner:
             fromlist: tuple[str, ...] | list[str] = (),
             level: int = 0,
         ) -> Any:
-            if level == 0 and name == "xtbridge.native":
-                if fromlist:
-                    return self._native_bridge_mod
-                top = types.ModuleType("xtbridge")
-                top.__dict__["native"] = self._native_bridge_mod
-                return top
-            if level == 0 and name == "xtbridge" and fromlist and "native" in fromlist:
-                return self._build_xtbridge_bridge_module(
-                    orig_import, globals_dict, locals_dict, fromlist
-                )
+            bridged = self._try_import_native_bridge(
+                orig_import, name, globals_dict, locals_dict, fromlist, level
+            )
+            if bridged is not None:
+                return bridged
             return orig_import(name, globals_dict, locals_dict, fromlist, level)
 
         return _standalone_import

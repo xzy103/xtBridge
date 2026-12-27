@@ -21,7 +21,7 @@ import urllib.parse
 import uuid
 import weakref
 from collections.abc import Callable, Iterable
-from typing import Any
+from typing import Any, Self
 
 from . import __version__
 from ._state import warn_insecure_open
@@ -218,6 +218,12 @@ class BridgeHttpClient:
             with contextlib.suppress(OSError):
                 conn.close()
 
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
     def _full_path(self, path: str, params: dict[str, Any] | None = None) -> str:
         full = f"{self.base_path}{path}"
         if not params:
@@ -390,14 +396,38 @@ class BridgeHttpClient:
         _check_response(status, payload, "request failed")
         return payload
 
-    def ping(self, *, warn_insecure: bool = True) -> dict[str, Any]:
+    def request_data(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        include_version: bool = True,
+        retry_on_disconnect: bool = False,
+        error_msg: str = "response data missing",
+    ) -> dict[str, Any]:
+        """发起 JSON 请求并校验顶层 ``data`` 字段为字典对象。"""
         payload = self.request_json(
+            method,
+            path,
+            params=params,
+            json_body=json_body,
+            timeout=timeout,
+            include_version=include_version,
+            retry_on_disconnect=retry_on_disconnect,
+        )
+        return _require_dict_data(payload, error_msg)
+
+    def ping(self, *, warn_insecure: bool = True) -> dict[str, Any]:
+        data = self.request_data(
             "GET",
             "/v1/ping",
             timeout=self.query_timeout,
             include_version=False,
+            error_msg="ping data missing",
         )
-        data = _require_dict_data(payload, "ping data missing")
 
         kernel_ver = str(data.get("version", ""))
         if kernel_ver != self.version:
@@ -421,37 +451,76 @@ class BridgeHttpClient:
 
     def health(self) -> dict[str, Any]:
         """请求内核 ``GET /v1/health`` 诊断快照。"""
-        payload = self.request_json("GET", "/v1/health", timeout=self.query_timeout)
-        return _require_dict_data(payload, "health data missing")
+        return self.request_data(
+            "GET",
+            "/v1/health",
+            timeout=self.query_timeout,
+            error_msg="health data missing",
+        )
 
     def pause_trading(self, paused: bool = True) -> dict[str, Any]:
         """调用内核 ``POST /v1/admin/pause`` 暂停或恢复新报单。"""
-        payload = self.request_json(
+        return self.request_data(
             "POST",
             "/v1/admin/pause",
             json_body={"paused": bool(paused)},
             timeout=self.order_timeout,
+            error_msg="pause response missing data",
         )
-        return _require_dict_data(payload, "pause response missing data")
 
     def cancel_all_orders(self, account_id: str | None = None) -> dict[str, Any]:
         """调用内核 ``POST /v1/admin/cancel_all`` 撤销全部或指定账号的可撤委托。"""
         body: dict[str, Any] = {"account_id": account_id} if account_id else {}
-        payload = self.request_json(
+        return self.request_data(
             "POST",
             "/v1/admin/cancel_all",
             json_body=body,
             timeout=self.order_timeout,
+            error_msg="cancel_all response missing data",
         )
-        return _require_dict_data(payload, "cancel_all response missing data")
+
+    def _retry_place_order(
+        self,
+        body: dict[str, Any],
+        *,
+        client_req_id: str,
+        req_boot_id: str | None,
+        timeout: float,
+        first_exc: Exception,
+    ) -> tuple[int, dict[str, Any]]:
+        cur_boot_id = self.boot_id
+        if req_boot_id is not None and cur_boot_id != req_boot_id:
+            logger.warning(
+                "order timeout/disconnect and boot_id changed (%s -> %s), abort retry "
+                "client_req_id=%s",
+                req_boot_id,
+                cur_boot_id,
+                client_req_id,
+            )
+            raise BridgeError("BOOT_ID_MISMATCH", str(first_exc)) from first_exc
+
+        retry_body = {**body, "expected_boot_id": req_boot_id} if req_boot_id is not None else body
+        logger.warning(
+            "order timeout/disconnect, retrying once with same client_req_id=%s err=%s",
+            client_req_id,
+            first_exc,
+        )
+        try:
+            return self._request_once(
+                "POST",
+                "/v1/orders",
+                json_body=retry_body,
+                timeout=timeout,
+                force_new_conn=True,
+            )
+        except (http.client.HTTPException, OSError) as retry_exc:
+            logger.warning("order retry failed client_req_id=%s err=%s", client_req_id, retry_exc)
+            raise BridgeError("ORDER_TIMEOUT", str(retry_exc)) from retry_exc
 
     def place_order(self, order_payload: dict[str, Any], *, wait_ms: int = 0) -> dict[str, Any]:
         """发送报单请求，支持同 ``boot_id`` 超时/断连自动幂等重发一次。"""
         client_req_id = str(order_payload.get("client_req_id") or uuid.uuid4().hex)
-        body = dict(order_payload)
-        body["client_req_id"] = client_req_id
-        body["wait_ms"] = max(0, int(wait_ms))
-
+        body = {**order_payload, "client_req_id": client_req_id, "wait_ms": max(0, int(wait_ms))}
         req_boot_id = self.boot_id
         timeout = self.order_timeout + body["wait_ms"] / 1000.0
 
@@ -463,41 +532,13 @@ class BridgeHttpClient:
                 timeout=timeout,
             )
         except (http.client.HTTPException, OSError) as first_exc:
-            # 首次超时或断连：先丢弃旧连接（已在 _request_once 完成）
-            cur_boot_id = self.boot_id
-            if req_boot_id is not None and cur_boot_id != req_boot_id:
-                logger.warning(
-                    "order timeout/disconnect and boot_id changed (%s -> %s), abort retry "
-                    "client_req_id=%s",
-                    req_boot_id,
-                    cur_boot_id,
-                    client_req_id,
-                )
-                raise BridgeError("BOOT_ID_MISMATCH", str(first_exc)) from first_exc
-
-            retry_body = (
-                {**body, "expected_boot_id": req_boot_id} if req_boot_id is not None else body
+            status, payload = self._retry_place_order(
+                body,
+                client_req_id=client_req_id,
+                req_boot_id=req_boot_id,
+                timeout=timeout,
+                first_exc=first_exc,
             )
-            logger.warning(
-                "order timeout/disconnect, retrying once with same client_req_id=%s err=%s",
-                client_req_id,
-                first_exc,
-            )
-            try:
-                status, payload = self._request_once(
-                    "POST",
-                    "/v1/orders",
-                    json_body=retry_body,
-                    timeout=timeout,
-                    force_new_conn=True,
-                )
-            except (http.client.HTTPException, OSError) as retry_exc:
-                logger.warning(
-                    "order retry failed client_req_id=%s err=%s",
-                    client_req_id,
-                    retry_exc,
-                )
-                raise BridgeError("ORDER_TIMEOUT", str(retry_exc)) from retry_exc
 
         try:
             _check_response(status, payload, "order failed")

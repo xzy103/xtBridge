@@ -13,12 +13,12 @@ from typing import TextIO
 
 from ..client import BridgeError
 from ._client import (
-    _IGNORED_DIR_NAMES,
     DEFAULT_SSE_RECONNECT_DELAYS,
     DeployResult,
     NativeClient,
     NativeLogEvent,
     NativeLogStream,
+    iter_python_files,
 )
 
 
@@ -32,20 +32,12 @@ def _snapshot_tree(target: pathlib.Path) -> dict[str, tuple[int, int]]:
         return {str(target): (st.st_mtime_ns, st.st_size)}
 
     snap: dict[str, tuple[int, int]] = {}
-    for dirpath, dirnames, filenames in os.walk(target):
-        dirnames[:] = sorted(
-            d for d in dirnames if d not in _IGNORED_DIR_NAMES and not d.startswith(".")
-        )
-        cur = pathlib.Path(dirpath)
-        for fname in filenames:
-            if not fname.endswith(".py") or fname.startswith("."):
-                continue
-            fpath = cur / fname
-            try:
-                st = fpath.stat()
-            except OSError:
-                continue
-            snap[str(fpath)] = (st.st_mtime_ns, st.st_size)
+    for fpath in iter_python_files(target):
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        snap[str(fpath)] = (st.st_mtime_ns, st.st_size)
     return snap
 
 
@@ -95,13 +87,16 @@ class NativeWatcher:
 
         self._stop_event = threading.Event()
         self._push_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._stream_lock = threading.Lock()
         self._log_stream: NativeLogStream | None = None
         self.push_count: int = 0
         self.last_result: DeployResult | None = None
 
     def _write_line(self, msg: str) -> None:
-        self._out.write(msg + "\n")
-        self._out.flush()
+        with self._write_lock:
+            self._out.write(msg + "\n")
+            self._out.flush()
 
     def _on_remote_log(self, ev: NativeLogEvent) -> None:
         if self.show_logs:
@@ -137,9 +132,11 @@ class NativeWatcher:
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._log_stream is not None:
-            self._log_stream.stop()
+        with self._stream_lock:
+            stream = self._log_stream
             self._log_stream = None
+        if stream is not None:
+            stream.stop()
 
     def run(self, *, initial_push: bool = True) -> int:
         """阻塞运行监听循环，直到收到 ``KeyboardInterrupt`` 或外部调用 ``stop()``。"""
@@ -148,12 +145,14 @@ class NativeWatcher:
             f"[xtbridge.native] 正在监听 {self.target} -> {self.client.config.base_url} "
             f"(mode={self.mode}, Ctrl+C 退出)"
         )
-        self._log_stream = self.client.start_log_stream(
+        stream = self.client.start_log_stream(
             self._on_remote_log,
             on_restart=self._on_kernel_restart,
             reconnect_delays=self._reconnect_delays,
         )
-        self._log_stream.wait_connected(timeout=2.0)
+        with self._stream_lock:
+            self._log_stream = stream
+        stream.wait_connected(timeout=2.0)
 
         prev_snap = _snapshot_tree(self.target)
         if initial_push:

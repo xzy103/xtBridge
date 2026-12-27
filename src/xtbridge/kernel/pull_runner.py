@@ -13,6 +13,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 from .. import __version__
@@ -99,7 +100,7 @@ class PullRunner:
 
         try:
             parsed = json.loads(raw)
-        except Exception as exc:
+        except json.JSONDecodeError as exc:
             raise RuntimeError(f"回测代码服务返回了无效 JSON ({url}): {exc}") from exc
 
         if not isinstance(parsed, dict) or not parsed.get("ok"):
@@ -187,6 +188,71 @@ class PullRunner:
         self.flush_logs(done=True)
 
 
+def install_qmt_callbacks(
+    target_globals: dict[str, Any],
+    *,
+    init_fn: Callable[[Any], None],
+    stop_fn: Callable[[Any], None],
+    get_pull: Callable[[], PullRunner | None],
+    get_server: Callable[[], Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    """将大 QMT 生命周期与 6 个交易回调统一绑定到策略全局命名空间。"""
+
+    def after_init(ContextInfo: Any) -> None:
+        if (pull := get_pull()) is not None:
+            pull.on_after_init(ContextInfo)
+        elif get_server is not None and (srv := get_server()) is not None:
+            srv.on_after_init(ContextInfo)
+
+    def handlebar(ContextInfo: Any) -> None:
+        if (pull := get_pull()) is not None:
+            pull.on_handlebar(ContextInfo)
+        elif get_server is not None and (srv := get_server()) is not None:
+            srv.on_handlebar(ContextInfo)
+
+    def _make_cb(cb_name: str, srv_method: str, *, with_msg: bool = False) -> Callable[..., None]:
+        if with_msg:
+
+            def _cb_with_msg(ContextInfo: Any, info: Any, msg: str = "") -> None:
+                if (pull := get_pull()) is not None:
+                    pull.on_callback(cb_name, ContextInfo, info, msg)
+                elif get_server is not None and (srv := get_server()) is not None:
+                    getattr(srv, srv_method)(ContextInfo, info, msg)
+
+            _cb_with_msg.__name__ = cb_name
+            return _cb_with_msg
+
+        def _cb(ContextInfo: Any, info: Any) -> None:
+            if (pull := get_pull()) is not None:
+                pull.on_callback(cb_name, ContextInfo, info)
+            elif get_server is not None and (srv := get_server()) is not None:
+                getattr(srv, srv_method)(ContextInfo, info)
+
+        _cb.__name__ = cb_name
+        return _cb
+
+    bindings: dict[str, Any] = {
+        "init": init_fn,
+        "after_init": after_init,
+        "handlebar": handlebar,
+        "stop": stop_fn,
+        "account_callback": _make_cb("account_callback", "on_account_callback"),
+        "order_callback": _make_cb("order_callback", "on_order_callback"),
+        "deal_callback": _make_cb("deal_callback", "on_deal_callback"),
+        "position_callback": _make_cb("position_callback", "on_position_callback"),
+        "orderError_callback": _make_cb(
+            "orderError_callback", "on_order_error_callback", with_msg=True
+        ),
+        "cancelError_callback": _make_cb(
+            "cancelError_callback", "on_cancel_error_callback", with_msg=True
+        ),
+    }
+    if extra:
+        bindings.update(extra)
+    target_globals.update(bindings)
+
+
 def mount_pull(
     target_globals: dict[str, Any],
     *,
@@ -215,55 +281,15 @@ def mount_pull(
         )
         active_pull.on_init(ContextInfo)
 
-    def after_init(ContextInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_after_init(ContextInfo)
-
-    def handlebar(ContextInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_handlebar(ContextInfo)
-
     def stop(ContextInfo: Any) -> None:
         nonlocal active_pull
         if active_pull is not None:
             active_pull.on_stop(ContextInfo)
             active_pull = None
 
-    def account_callback(ContextInfo: Any, accountInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("account_callback", ContextInfo, accountInfo)
-
-    def order_callback(ContextInfo: Any, orderInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("order_callback", ContextInfo, orderInfo)
-
-    def deal_callback(ContextInfo: Any, dealInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("deal_callback", ContextInfo, dealInfo)
-
-    def position_callback(ContextInfo: Any, positionInfo: Any) -> None:
-        if active_pull is not None:
-            active_pull.on_callback("position_callback", ContextInfo, positionInfo)
-
-    def orderError_callback(ContextInfo: Any, passOrderInfo: Any, msg: str = "") -> None:
-        if active_pull is not None:
-            active_pull.on_callback("orderError_callback", ContextInfo, passOrderInfo, msg)
-
-    def cancelError_callback(ContextInfo: Any, cancelInfo: Any, msg: str = "") -> None:
-        if active_pull is not None:
-            active_pull.on_callback("cancelError_callback", ContextInfo, cancelInfo, msg)
-
-    target_globals.update(
-        {
-            "init": init,
-            "after_init": after_init,
-            "handlebar": handlebar,
-            "stop": stop,
-            "account_callback": account_callback,
-            "order_callback": order_callback,
-            "deal_callback": deal_callback,
-            "position_callback": position_callback,
-            "orderError_callback": orderError_callback,
-            "cancelError_callback": cancelError_callback,
-        }
+    install_qmt_callbacks(
+        target_globals,
+        init_fn=init,
+        stop_fn=stop,
+        get_pull=lambda: active_pull,
     )

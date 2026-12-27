@@ -10,7 +10,8 @@ import logging
 import socket
 import threading
 import urllib.parse
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 from . import __version__
@@ -33,7 +34,137 @@ DEFAULT_RECONNECT_DELAYS: tuple[float, ...] = (0.5, 1.0, 2.0, 5.0)
 RECONCILE_RETRY_DELAY = 0.2
 RECONCILE_MAX_ATTEMPTS = 15
 
-OrderStateSig = tuple[int, int, str, str]
+type OrderStateSig = tuple[int, int, str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class SseFrame:
+    """解析后的单条 SSE 事件帧。"""
+
+    event: str
+    data: str
+    event_id: str | None = None
+
+
+def build_sse_headers(token: str = "", *, last_event_id: str | None = None) -> dict[str, str]:
+    """构造标准 SSE 订阅请求头。"""
+    headers = {
+        "Accept": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "X-Bridge-Version": __version__,
+    }
+    if token:
+        headers["X-Bridge-Token"] = token
+    if last_event_id:
+        headers["Last-Event-ID"] = last_event_id
+    return headers
+
+
+def iter_sse_frames(
+    resp: http.client.HTTPResponse,
+    stop_event: threading.Event,
+) -> Iterator[SseFrame]:
+    """按 SSE 规范逐行读取响应流并产出完整事件帧。"""
+    event_id: str | None = None
+    event_name = "message"
+    data_lines: list[str] = []
+
+    while not stop_event.is_set():
+        raw_line = resp.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        if not line:
+            if data_lines:
+                yield SseFrame(event=event_name, data="\n".join(data_lines), event_id=event_id)
+            event_id = None
+            event_name = "message"
+            data_lines = []
+            continue
+        if line.startswith(":"):
+            continue
+        field, sep, value = line.partition(":")
+        if sep and value.startswith(" "):
+            value = value[1:]
+        match field:
+            case "id":
+                event_id = value
+            case "event":
+                event_name = value
+            case "data":
+                data_lines.append(value)
+
+
+class SseStreamConnection:
+    """线程安全的单连接 SSE HTTP 传输封装，供交易、行情与 Native 日志流共用。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conn: http.client.HTTPConnection | None = None
+        self._sock: socket.socket | None = None
+        self._resp: http.client.HTTPResponse | None = None
+
+    def abort(self) -> None:
+        """强制关闭当前活跃套接字与 HTTP 响应以解除阻塞读。"""
+        with self._lock:
+            conn, sock, resp = self._conn, self._sock, self._resp
+            self._conn = self._sock = self._resp = None
+        if sock is None and conn is not None:
+            sock = conn.sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+        for resource in (resp, conn):
+            if resource is not None:
+                with contextlib.suppress(OSError):
+                    resource.close()
+
+    def stream(
+        self,
+        *,
+        scheme: str,
+        host: str,
+        port: int,
+        target: str,
+        headers: dict[str, str],
+        read_timeout: float,
+        stop_event: threading.Event,
+        reject_label: str = "sse",
+        require_event_stream: bool = False,
+    ) -> Iterator[SseFrame]:
+        """建立一次 SSE 连接并逐帧迭代，退出时自动清理底层资源。"""
+        conn = open_nodelay_connection(scheme, host, port, read_timeout)
+        with self._lock:
+            if stop_event.is_set():
+                conn.close()
+                return
+            self._conn = conn
+        try:
+            conn.request("GET", target, headers=headers)
+            with self._lock:
+                if self._conn is conn:
+                    self._sock = conn.sock
+            resp = conn.getresponse()
+            with self._lock:
+                if self._conn is conn:
+                    self._resp = resp
+            if resp.status != 200:
+                body = resp.read().decode("utf-8", errors="replace")
+                raise BridgeError(
+                    f"HTTP_{resp.status}",
+                    f"{reject_label} rejected (status={resp.status}): {body[:200]}",
+                    status=resp.status,
+                )
+            if require_event_stream:
+                ctype = (resp.getheader("Content-Type") or "").lower()
+                if "text/event-stream" not in ctype:
+                    raise BridgeError("BAD_RESPONSE", f"{reject_label} content-type={ctype!r}")
+            yield from iter_sse_frames(resp, stop_event)
+        finally:
+            self.abort()
+
 
 _SIMPLE_EVENT_MODELS: dict[str, type[Any]] = {
     "stock_asset": XtAsset,
@@ -106,10 +237,7 @@ class SseEventConsumer:
 
         self._stop_event = threading.Event()
         self._state_lock = threading.Lock()
-        self._conn_lock = threading.Lock()
-        self._active_conn: http.client.HTTPConnection | None = None
-        self._active_sock: socket.socket | None = None
-        self._active_resp: http.client.HTTPResponse | None = None
+        self._stream = SseStreamConnection()
         self._thread: threading.Thread | None = None
 
         self._last_event_id: str | None = None
@@ -142,7 +270,7 @@ class SseEventConsumer:
 
     def stop(self, timeout: float = 3.0) -> None:
         self._stop_event.set()
-        self._abort_active_conn()
+        self._stream.abort()
         thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=timeout)
@@ -150,7 +278,7 @@ class SseEventConsumer:
 
     def abort_connection(self) -> None:
         """主动断开当前 SSE 连接（测试或重连辅助）。"""
-        self._abort_active_conn()
+        self._stream.abort()
 
     def record_submitted_order(self, account_id: str, order_id: int) -> None:
         """在 ``order_stock`` 返回后登记未回报基线，避免 ``sync_wait_ms > 0`` 吞掉已报回调。"""
@@ -170,28 +298,6 @@ class SseEventConsumer:
     @property
     def is_connected(self) -> bool:
         return self._connected
-
-    def _abort_active_conn(self) -> None:
-        with self._conn_lock:
-            conn = self._active_conn
-            sock = self._active_sock
-            resp = self._active_resp
-            self._active_conn = None
-            self._active_sock = None
-            self._active_resp = None
-        if sock is None and conn is not None:
-            sock = conn.sock
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
-        if resp is not None:
-            with contextlib.suppress(OSError):
-                resp.close()
-        if conn is not None:
-            with contextlib.suppress(OSError):
-                conn.close()
 
     def _clear_baseline_unlocked(self) -> None:
         self._initialized_accounts.clear()
@@ -230,113 +336,34 @@ class SseEventConsumer:
             backoff_idx += 1
             self._stop_event.wait(delay)
 
-    def _build_sse_headers(self) -> dict[str, str]:
-        headers = {
-            "Accept": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "X-Bridge-Version": __version__,
-        }
-        if self.client.token:
-            headers["X-Bridge-Token"] = self.client.token
-        if last_id := self.last_event_id:
-            headers["Last-Event-ID"] = last_id
-        return headers
-
-    def _consume_stream(self, resp: http.client.HTTPResponse) -> bool:
-        event_id: str | None = None
-        event_name = "message"
-        data_lines: list[str] = []
-        connected_fired = False
-
-        while not self._stop_event.is_set():
-            raw_line = resp.readline()
-            if not raw_line:
-                break
-
-            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-            if not line:
-                if data_lines:
-                    connected_fired = (
-                        self._handle_frame(event_name, "\n".join(data_lines), event_id)
-                        or connected_fired
-                    )
-                event_id = None
-                event_name = "message"
-                data_lines = []
-                continue
-
-            if line.startswith(":"):
-                continue
-
-            field, sep, value = line.partition(":")
-            if sep and value.startswith(" "):
-                value = value[1:]
-
-            if field == "id":
-                event_id = value
-            elif field == "event":
-                event_name = value
-            elif field == "data":
-                data_lines.append(value)
-
-        return connected_fired
-
     def _stream_once(self) -> bool:
-        conn = open_nodelay_connection(
-            self.client.scheme,
-            self.client.host,
-            self.client.port,
-            self.read_timeout,
-        )
-        with self._conn_lock:
-            if self._stop_event.is_set():
-                conn.close()
-                return False
-            self._active_conn = conn
-
         target = f"{self.client.base_path}/v1/events"
         if self._filter_account_ids:
             query = urllib.parse.urlencode({"account_id": ",".join(self._filter_account_ids)})
             target = f"{target}?{query}"
-        try:
-            conn.request(
-                "GET",
-                target,
-                headers=self._build_sse_headers(),
+        headers = build_sse_headers(self.client.token, last_event_id=self.last_event_id)
+        connected_fired = False
+        for frame in self._stream.stream(
+            scheme=self.client.scheme,
+            host=self.client.host,
+            port=self.client.port,
+            target=target,
+            headers=headers,
+            read_timeout=self.read_timeout,
+            stop_event=self._stop_event,
+            reject_label="sse",
+        ):
+            connected_fired = (
+                self._handle_frame(frame.event, frame.data, frame.event_id) or connected_fired
             )
-            with self._conn_lock:
-                if self._active_conn is conn:
-                    self._active_sock = conn.sock
-            resp = conn.getresponse()
-            with self._conn_lock:
-                if self._active_conn is conn:
-                    self._active_resp = resp
-            if resp.status != 200:
-                body = resp.read().decode("utf-8", errors="replace")
-                raise BridgeError(
-                    f"HTTP_{resp.status}",
-                    f"sse rejected (status={resp.status}): {body[:200]}",
-                    status=resp.status,
-                )
-            return self._consume_stream(resp)
-        finally:
-            self._abort_active_conn()
+        return connected_fired
 
     def _target_accounts(self) -> tuple[str, ...]:
         if self._filter_account_ids:
             return self._filter_account_ids
         return self._account_ids or self.client.account_ids
 
-    def _handle_hello(self, payload: dict[str, Any]) -> bool:
-        hello_ver = str(payload.get("version", ""))
-        if hello_ver and hello_ver != __version__:
-            logger.error(
-                "sse version mismatch: client=%s kernel=%s",
-                __version__,
-                hello_ver,
-            )
-            raise BridgeError("VERSION_MISMATCH", f"sse kernel version {hello_ver}")
-
+    def _sync_hello_metadata(self, payload: dict[str, Any]) -> str:
         boot_id = str(payload.get("boot_id", ""))
         if boot_id:
             self.client.set_boot_id(boot_id)
@@ -344,16 +371,24 @@ class SseEventConsumer:
             raw_sub = payload.get("subscribed_account_ids") or payload.get("account_ids")
             if isinstance(raw_sub, list) and (accts := normalize_account_ids(raw_sub)):
                 self._account_ids = accts
-        last_seq = int(payload.get("last_seq", 0))
-        gap = bool(payload.get("gap", False))
-        trading_date = str(payload.get("trading_date", "")).strip()
-        if trading_date:
+        if trading_date := str(payload.get("trading_date", "")).strip():
             with self._state_lock:
                 if self._kernel_trading_date and trading_date != self._kernel_trading_date:
                     self._clear_baseline_unlocked()
                 with contextlib.suppress(ValueError):
                     self._baseline_date = datetime.date.fromisoformat(trading_date)
                 self._kernel_trading_date = trading_date
+        return boot_id
+
+    def _handle_hello(self, payload: dict[str, Any]) -> bool:
+        hello_ver = str(payload.get("version", ""))
+        if hello_ver and hello_ver != __version__:
+            logger.error("sse version mismatch: client=%s kernel=%s", __version__, hello_ver)
+            raise BridgeError("VERSION_MISMATCH", f"sse kernel version {hello_ver}")
+
+        boot_id = self._sync_hello_metadata(payload)
+        last_seq = int(payload.get("last_seq", 0))
+        gap = bool(payload.get("gap", False))
 
         targets = self._target_accounts()
         ready_targets, unready_targets = _partition_ready_accounts(
@@ -438,17 +473,18 @@ class SseEventConsumer:
             with self._state_lock:
                 self._last_event_id = event_id
 
-        if event_name == "stock_order":
-            self._handle_order_event(payload)
-        elif event_name == "stock_trade":
-            self._handle_trade_event(payload)
-        elif event_name == "account_status":
-            self._handle_account_status_event(payload)
-        elif (err_cls := _ERROR_EVENT_MODELS.get(event_name)) is not None:
-            client_req_id = str(payload.get("client_req_id", "")).strip()
-            self._dispatch(event_name, err_cls.from_dict(payload), client_req_id)
-        elif (model_cls := _SIMPLE_EVENT_MODELS.get(event_name)) is not None:
-            self._dispatch(event_name, model_cls.from_dict(payload), "")
+        match event_name:
+            case "stock_order":
+                self._handle_order_event(payload)
+            case "stock_trade":
+                self._handle_trade_event(payload)
+            case "account_status":
+                self._handle_account_status_event(payload)
+            case _ if (err_cls := _ERROR_EVENT_MODELS.get(event_name)) is not None:
+                client_req_id = str(payload.get("client_req_id", "")).strip()
+                self._dispatch(event_name, err_cls.from_dict(payload), client_req_id)
+            case _ if (model_cls := _SIMPLE_EVENT_MODELS.get(event_name)) is not None:
+                self._dispatch(event_name, model_cls.from_dict(payload), "")
         return False
 
     def _reconcile_pending_gap_account(self, account_id: str) -> None:

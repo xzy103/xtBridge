@@ -7,7 +7,7 @@ import json
 import socket
 import sys
 import threading
-from typing import TextIO
+from typing import Self, TextIO
 
 _PDB_PROMPT_MARKER = "(qmt-pdb)"
 _PDB_RESUME_COMMANDS: frozenset[str] = frozenset({"c", "cont", "continue", "q", "quit", "exit"})
@@ -126,6 +126,12 @@ class RemotePdbClient:
             self.close()
             recv_thread.join(timeout=1.0)
         return 0
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
 
     def close(self) -> None:
         self._in_prompt.clear()

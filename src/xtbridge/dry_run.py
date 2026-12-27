@@ -20,445 +20,32 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import __version__, _config, _state
+from . import xtconstant as _xtconst
+from ._dry_run_data import (
+    DEFAULT_DRY_RUN_PRICE as DEFAULT_DRY_RUN_PRICE,
+)
+from ._dry_run_data import (
+    DryRunXtDataBackend as DryRunXtDataBackend,
+)
+from ._dry_run_data import split_stock_code
+from .client import normalize_account_ids
 from .kernel import RUNTIMES_ATTR, KernelServer, mount
-from .kernel.server import _normalize_allowed_ips
+from .kernel._http import drain_queue, normalize_allowed_ips
+from .kernel.mapper import BROKER_PRICE_TYPE_TO_MINI, TERMINAL_ORDER_STATUSES
 
 DEFAULT_DRY_RUN_PORT = 18766
 DEFAULT_DRY_RUN_ACCOUNT = "8880001"
 DEFAULT_DRY_RUN_CASH = 1_000_000.0
-DEFAULT_DRY_RUN_PRICE = 10.0
 DEFAULT_DRY_RUN_ALLOWED_IPS: tuple[str, ...] = ("127.0.0.1",)
 DEFAULT_COMMISSION_RATE = 0.0003
 
-_OP_BUY = 23
-_OFFSET_OPEN = 48
-_OFFSET_CLOSE = 49
-_DIRECTION_LONG = 48
-_ORDER_REPORTED = 50
-_ORDER_PART_CANCEL = 53
-_ORDER_CANCELED = 54
-_ORDER_PART_SUCC = 55
-_ORDER_SUCCEEDED = 56
-_ORDER_JUNK = 57
-_TERMINAL_ORDER_STATUSES = frozenset(
-    {_ORDER_PART_CANCEL, _ORDER_CANCELED, _ORDER_SUCCEEDED, _ORDER_JUNK}
-)
-
-
-def _recent_days(count: int, *, default: int = 5) -> list[datetime.date]:
-    n = count if count > 0 else default
-    today = datetime.date.today()
-    return [today - datetime.timedelta(days=n - 1 - i) for i in range(n)]
-
-
-def _date_to_ms(day: datetime.date) -> int:
-    return int(datetime.datetime.combine(day, datetime.time()).timestamp() * 1000)
-
-
-def _split_code(stock_code: str) -> tuple[str, str]:
-    if "." in stock_code:
-        inst, exch = stock_code.rsplit(".", 1)
-        return inst, exch.upper()
-    return stock_code, "SH"
-
-
-def _normalize_accounts(account_id: str | Sequence[str]) -> tuple[str, ...]:
-    if isinstance(account_id, str):
-        cleaned = account_id.strip()
-        return (cleaned,) if cleaned else ()
-    return tuple(dict.fromkeys(s for item in account_id if (s := str(item).strip())))
-
-
-_PRICE_TYPE_MAP = {11: 50, 5: 49}
+_MINI_TO_BROKER_PRICE_TYPE: dict[int, int] = {
+    mini_pt: broker_pt for broker_pt, mini_pt in BROKER_PRICE_TYPE_TO_MINI.items()
+}
 
 
 def _mini_to_broker_price_type(pr_type: int) -> int:
-    return _PRICE_TYPE_MAP.get(pr_type, pr_type)
-
-
-class DryRunXtDataBackend:
-    """离线仿真 ``xtquant.xtdata`` 后端，仅在实际调用 DataFrame 接口时懒加载 pandas/numpy。"""
-
-    def __init__(self, prices: Mapping[str, float] | None = None) -> None:
-        self.enable_hello = True
-        self.connected = False
-        self._lock = threading.Lock()
-        self._prices: dict[str, float] = {
-            str(k).strip().upper(): float(v) for k, v in (prices or {}).items()
-        }
-        self._sub_seq = 0
-        self.active_subs: dict[int, tuple[str, Any, Callable[[dict[str, Any]], None] | None]] = {}
-
-    def connect(self) -> DryRunXtDataBackend:
-        self.connected = True
-        return self
-
-    def has_price(self, stock_code: str) -> bool:
-        code = stock_code.strip().upper()
-        with self._lock:
-            return code in self._prices
-
-    def get_price(self, stock_code: str) -> float:
-        code = stock_code.strip().upper()
-        with self._lock:
-            return self._prices.get(code, DEFAULT_DRY_RUN_PRICE)
-
-    def set_price(self, stock_code: str, price: float) -> None:
-        code = stock_code.strip().upper()
-        with self._lock:
-            self._prices[code] = float(price)
-
-    def _tick_dict(self, stock_code: str, *, volume: int = 1000) -> dict[str, Any]:
-        price = self.get_price(stock_code)
-        now_ms = int(time.time() * 1000)
-        timetag = datetime.datetime.now().strftime("%Y%m%d %H:%M:%S")
-        return {
-            "time": now_ms,
-            "timetag": timetag,
-            "lastPrice": price,
-            "open": round(price * 0.99, 4),
-            "high": round(price * 1.02, 4),
-            "low": round(price * 0.98, 4),
-            "lastClose": price,
-            "volume": volume,
-            "amount": round(price * volume, 2),
-            "askPrice": [round(price + 0.01 * i, 4) for i in range(1, 6)],
-            "bidPrice": [round(max(0.01, price - 0.01 * i), 4) for i in range(1, 6)],
-            "askVol": [100, 200, 300, 400, 500],
-            "bidVol": [100, 200, 300, 400, 500],
-        }
-
-    def get_full_tick(self, code_list: Sequence[str]) -> dict[str, Any]:
-        return {str(code): self._tick_dict(str(code)) for code in code_list}
-
-    def get_market_data_ex(
-        self,
-        field_list: Sequence[str] = (),
-        stock_list: Sequence[str] = (),
-        period: Any = "1d",
-        start_time: Any = "",
-        end_time: Any = "",
-        count: int = -1,
-        dividend_type: str = "none",
-        fill_data: bool = True,
-    ) -> dict[str, Any]:
-        del start_time, end_time, dividend_type, fill_data
-        import numpy as np
-        import pandas as pd
-
-        fields = list(field_list)
-        out: dict[str, Any] = {}
-        if period == "tick":
-            now_ms = int(time.time() * 1000)
-            for code in stock_list:
-                code_s = str(code)
-                base_price = self.get_price(code_s)
-                df = pd.DataFrame(
-                    {
-                        "time": np.array([now_ms - 3000, now_ms], dtype=np.int64),
-                        "lastPrice": np.array([base_price, base_price], dtype=np.float64),
-                        "volume": np.array([100, 200], dtype=np.int64),
-                    }
-                )
-                out[code_s] = df[[c for c in fields if c in df.columns]] if fields else df
-            return out
-
-        days = _recent_days(count)
-        n = len(days)
-        dates = [d.strftime("%Y%m%d") for d in days]
-        ts = np.array([_date_to_ms(d) for d in days], dtype=np.int64)
-        for code in stock_list:
-            code_s = str(code)
-            closes = np.full(n, self.get_price(code_s), dtype=np.float64)
-            df = pd.DataFrame(
-                {
-                    "time": ts.copy(),
-                    "open": closes,
-                    "high": np.round(closes * 1.01, 4),
-                    "low": np.round(closes * 0.99, 4),
-                    "close": closes,
-                    "volume": np.full(n, 1000, dtype=np.int64),
-                    "amount": np.round(closes * 1000, 2),
-                },
-                index=dates,
-            )
-            out[code_s] = df[[c for c in fields if c in df.columns]] if fields else df
-        return out
-
-    def get_local_data(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        return self.get_market_data_ex(*args, **kwargs)
-
-    def get_market_data(
-        self,
-        field_list: Sequence[str] = (),
-        stock_list: Sequence[str] = (),
-        period: Any = "1d",
-        start_time: Any = "",
-        end_time: Any = "",
-        count: int = -1,
-        dividend_type: str = "none",
-        fill_data: bool = True,
-    ) -> dict[str, Any]:
-        del start_time, end_time, dividend_type, fill_data
-        import numpy as np
-        import pandas as pd
-
-        stocks = [str(s) for s in stock_list]
-        fields = list(field_list) or ["open", "high", "low", "close", "volume"]
-        if period == "tick":
-            dt = np.dtype([("time", "<i8"), ("lastPrice", "<f8"), ("volume", "<i8")])
-            now_ms = int(time.time() * 1000)
-            return {
-                code: np.array([(now_ms, self.get_price(code), 100)], dtype=dt) for code in stocks
-            }
-        days = _recent_days(count)
-        n = len(days)
-        cols = [d.strftime("%Y%m%d") for d in days]
-        prices = [self.get_price(code) for code in stocks]
-        res: dict[str, Any] = {}
-        for f in fields:
-            if f == "volume":
-                data = np.full((len(stocks), n), 1000, dtype=np.int64)
-            elif prices:
-                data = np.array([[p] * n for p in prices], dtype=np.float64)
-            else:
-                data = np.empty((0, n), dtype=np.float64)
-            res[f] = pd.DataFrame(data, index=stocks, columns=cols)
-        return res
-
-    def get_instrument_detail(self, stock_code: str, iscomplete: bool = False) -> dict[str, Any]:
-        inst, exch = _split_code(stock_code)
-        price = self.get_price(stock_code)
-        return {
-            "ExchangeID": exch,
-            "InstrumentID": inst,
-            "InstrumentName": f"仿真_{stock_code}",
-            "PreClose": price,
-            "UpStopPrice": round(price * 1.1, 4),
-            "DownStopPrice": round(price * 0.9, 4),
-            "IsComplete": bool(iscomplete),
-        }
-
-    def get_instrument_detail_list(
-        self, stock_list: Sequence[str], iscomplete: bool = False
-    ) -> dict[str, Any]:
-        return {
-            str(s): self.get_instrument_detail(str(s), iscomplete=iscomplete) for s in stock_list
-        }
-
-    def get_instrument_type(
-        self, stock_code: str, variety_list: Sequence[str] | None = None
-    ) -> dict[str, bool]:
-        del stock_code
-        if variety_list:
-            return {str(v): (str(v) == "stock") for v in variety_list}
-        return {"stock": True}
-
-    def get_stock_list_in_sector(self, sector_name: str, real_timetag: int | str = -1) -> list[str]:
-        del sector_name, real_timetag
-        with self._lock:
-            custom = list(self._prices.keys())
-        defaults = ["600000.SH", "000001.SZ", "601668.SH"]
-        return list(dict.fromkeys([*defaults, *custom]))
-
-    def get_sector_list(self) -> list[str]:
-        return ["沪深A股", "上证A股", "深证A股"]
-
-    def get_trading_dates(
-        self, market: str, start_time: str = "", end_time: str = "", count: int = -1
-    ) -> list[int]:
-        del market, start_time, end_time
-        return [_date_to_ms(d) for d in _recent_days(count)]
-
-    def get_trading_calendar(
-        self, market: str, start_time: str = "", end_time: str = ""
-    ) -> list[str]:
-        del market, start_time, end_time
-        return [d.strftime("%Y%m%d") for d in _recent_days(5)]
-
-    def get_holidays(self) -> list[str]:
-        return []
-
-    def get_market_last_trade_date(self, market: str) -> int:
-        del market
-        return _date_to_ms(datetime.date.today())
-
-    def get_divid_factors(self, stock_code: str, start_time: str = "", end_time: str = "") -> Any:
-        del stock_code, start_time, end_time
-        import pandas as pd
-
-        return pd.DataFrame(columns=["time", "interest", "stockBonus", "stockGift", "dr"])
-
-    def get_financial_data(
-        self,
-        stock_list: Sequence[str],
-        table_list: Sequence[str] = (),
-        start_time: str = "",
-        end_time: str = "",
-        report_type: str = "report_time",
-    ) -> dict[str, dict[str, Any]]:
-        del start_time, end_time, report_type
-        import pandas as pd
-
-        tables = list(table_list) or ["Income"]
-        return {str(s): {str(t): pd.DataFrame() for t in tables} for s in stock_list}
-
-    def get_index_weight(self, index_code: str) -> dict[str, float]:
-        del index_code
-        return {"600000.SH": 0.5, "000001.SZ": 0.5}
-
-    def get_etf_info(self) -> dict[str, Any]:
-        return {}
-
-    def get_cb_info(self, stockcode: str) -> dict[str, Any]:
-        return {"code": stockcode}
-
-    def get_ipo_info(self, start_time: str = "", end_time: str = "") -> dict[str, Any]:
-        del start_time, end_time
-        return {}
-
-    def get_his_st_data(self, stock_code: str) -> dict[str, Any]:
-        del stock_code
-        return {}
-
-    def get_main_contract(self, code_market: str, start_time: str = "", end_time: str = "") -> str:
-        del start_time, end_time
-        return code_market
-
-    def get_sec_main_contract(
-        self, code_market: str, start_time: str = "", end_time: str = ""
-    ) -> str:
-        del start_time, end_time
-        return code_market
-
-    def get_period_list(self) -> list[str]:
-        return ["tick", "1m", "5m", "15m", "30m", "60m", "1d"]
-
-    def get_markets(self) -> list[str]:
-        return ["SH", "SZ", "BJ"]
-
-    def is_stock_type(self, stock: str, tag: str) -> bool:
-        del stock
-        return tag == "stock"
-
-    def download_history_data(self, *args: Any, **kwargs: Any) -> None:
-        del args, kwargs
-
-    def download_history_data2(
-        self,
-        stock_list: Sequence[str],
-        *args: Any,
-        **kwargs: Any,
-    ) -> dict[str, Any]:
-        del args, kwargs
-        now = datetime.datetime.now()
-        return {str(s): {"start_time": now, "end_time": now} for s in stock_list}
-
-    def download_financial_data(self, *args: Any, **kwargs: Any) -> None:
-        del args, kwargs
-
-    def download_sector_data(self) -> None:
-        return None
-
-    def download_index_weight(self) -> None:
-        return None
-
-    def download_holiday_data(self, incrementally: bool = True) -> dict[str, Any]:
-        del incrementally
-        return {"ok": True}
-
-    def download_cb_data(self) -> dict[str, Any]:
-        return {"ok": True}
-
-    def download_etf_info(self) -> dict[str, Any]:
-        return {"ok": True}
-
-    def download_his_st_data(self) -> dict[str, Any]:
-        return {"ok": True}
-
-    def download_history_contracts(self, incrementally: bool = True) -> dict[str, Any]:
-        del incrementally
-        return {"ok": True}
-
-    def _register_sub(
-        self,
-        kind: str,
-        target: Any,
-        callback: Callable[[dict[str, Any]], None] | None,
-    ) -> int:
-        with self._lock:
-            self._sub_seq += 1
-            seq = self._sub_seq
-            self.active_subs[seq] = (kind, target, callback)
-        return seq
-
-    def subscribe_quote(
-        self,
-        stock_code: str,
-        period: Any = "1d",
-        start_time: Any = "",
-        end_time: Any = "",
-        count: int = 0,
-        callback: Callable[[dict[str, Any]], None] | None = None,
-    ) -> int:
-        del start_time, end_time, count
-        return self._register_sub("quote", (stock_code.upper(), period), callback)
-
-    def subscribe_quote2(
-        self,
-        stock_code: str,
-        period: Any = "1d",
-        start_time: Any = "",
-        end_time: Any = "",
-        count: int = 0,
-        dividend_type: str | None = None,
-        callback: Callable[[dict[str, Any]], None] | None = None,
-    ) -> int:
-        del start_time, end_time, count
-        return self._register_sub("quote2", (stock_code.upper(), period, dividend_type), callback)
-
-    def subscribe_whole_quote(
-        self,
-        code_list: Sequence[str],
-        callback: Callable[[dict[str, Any]], None] | None = None,
-    ) -> int:
-        codes = [str(c).upper() for c in code_list]
-        return self._register_sub("whole_quote", codes, callback)
-
-    def unsubscribe_quote(self, seq: int) -> None:
-        with self._lock:
-            self.active_subs.pop(seq, None)
-
-    def push_quote(self, stock_code: str, price: float, *, volume: int = 1000) -> int:
-        """更新标的最新价并向匹配的活跃行情订阅推送一次实时回调。"""
-        code = stock_code.strip().upper()
-        self.set_price(code, price)
-        tick = self._tick_dict(code, volume=volume)
-        bar = {
-            "time": tick["time"],
-            "open": tick["open"],
-            "high": tick["high"],
-            "low": tick["low"],
-            "close": price,
-            "volume": volume,
-            "amount": tick["amount"],
-        }
-        to_fire: list[tuple[Callable[[dict[str, Any]], None], dict[str, Any]]] = []
-        with self._lock:
-            for kind, target, cb in self.active_subs.values():
-                if cb is None:
-                    continue
-                if kind == "whole_quote":
-                    if not target or code in target or any("." not in c for c in target):
-                        to_fire.append((cb, {code: tick}))
-                elif isinstance(target, tuple) and target and target[0] == code:
-                    to_fire.append((cb, {code: [bar]}))
-
-        for cb, payload in to_fire:
-            t = threading.Thread(target=cb, args=(payload,), daemon=True)
-            t.start()
-            t.join(timeout=2.0)
-        return len(to_fire)
+    return _MINI_TO_BROKER_PRICE_TYPE.get(pr_type, pr_type)
 
 
 @dataclass
@@ -495,7 +82,7 @@ class _SimOrder:
     m_nVolumeTotalOriginal: int
     m_nVolumeTraded: int = 0
     m_dTradedPrice: float = 0.0
-    m_nOrderStatus: int = _ORDER_REPORTED
+    m_nOrderStatus: int = _xtconst.ORDER_REPORTED
     m_strInsertDate: str = ""
     m_strInsertTime: str = ""
     m_strCancelInfo: str = ""
@@ -525,7 +112,7 @@ class _SimPosition:
     m_nOnRoadVolume: int = 0
     m_nYesterdayVolume: int = 0
     m_dAvgOpenPrice: float = 0.0
-    m_nDirection: int = _DIRECTION_LONG
+    m_nDirection: int = _xtconst.DIRECTION_FLAG_LONG
     m_dLastPrice: float = 0.0
     m_dProfitRate: float = 0.0
     m_strStockHolder: str = "A000000001"
@@ -619,10 +206,10 @@ class DryRunEnv:
         auto_connect: bool = True,
         initial_dt: datetime.datetime | None = None,
     ) -> None:
-        self.account_ids: tuple[str, ...] = _normalize_accounts(account_id)
+        self.account_ids: tuple[str, ...] = normalize_account_ids(account_id)
         self.requested_port = int(port)
         self.token = str(token)
-        self.allowed_ips = tuple(sorted(_normalize_allowed_ips(allowed_ips)))
+        self.allowed_ips = tuple(sorted(normalize_allowed_ips(allowed_ips)))
         self.read_only = bool(read_only)
         self.auto_fill = bool(auto_fill)
         self.commission_rate = max(0.0, float(commission_rate))
@@ -653,9 +240,7 @@ class DryRunEnv:
         self._start_error: BaseException | None = None
         self._thread: threading.Thread | None = None
         self._globals: dict[str, Any] = {}
-        self._saved_config: tuple[str | None, int | None, int | None, str | None, bool] | None = (
-            None
-        )
+        self._saved_config: _config.ExplicitConfigSnapshot | None = None
         self._closed = False
         self._started = False
         self._atexit_registered = False
@@ -701,7 +286,7 @@ class DryRunEnv:
         code = str(item.get("stock_code", "")).strip().upper()
         if not code:
             return
-        inst, exch = _split_code(code)
+        inst, exch = split_stock_code(code)
         vol = int(item.get("volume", 0))
         can_use = int(item.get("can_use_volume", vol))
         avg_price = float(item.get("avg_price", self.xtdata_backend.get_price(code)))
@@ -803,17 +388,17 @@ class DryRunEnv:
         frozen_cash: float = 0.0,
         exec_price: float = 0.0,
     ) -> _SimOrder:
-        inst, exch = _split_code(stock_code)
+        inst, exch = split_stock_code(stock_code)
         now_dt = self._now_dt()
-        is_buy = op_type == _OP_BUY
+        is_buy = op_type == _xtconst.STOCK_BUY
         return _SimOrder(
             m_strAccountID=account_id,
             m_strInstrumentID=inst,
             m_strExchangeID=exch,
             m_strOrderSysID=order_sysid,
             m_nOpType=op_type,
-            m_nOffsetFlag=_OFFSET_OPEN if is_buy else _OFFSET_CLOSE,
-            m_nDirection=_DIRECTION_LONG,
+            m_nOffsetFlag=(_xtconst.OFFSET_FLAG_OPEN if is_buy else _xtconst.OFFSET_FLAG_CLOSE),
+            m_nDirection=_xtconst.DIRECTION_FLAG_LONG,
             m_nOrderPriceType=broker_pt,
             m_dLimitPrice=limit_price,
             m_nVolumeTotalOriginal=volume,
@@ -861,7 +446,7 @@ class DryRunEnv:
             broker_pt=broker_pt,
             limit_price=price,
             volume=volume,
-            status=_ORDER_JUNK,
+            status=_xtconst.ORDER_JUNK,
             strategy_name=strategy_name,
             user_order_id=user_order_id,
             error_msg=msg,
@@ -957,7 +542,7 @@ class DryRunEnv:
         fill_price: float,
         ctx: Any,
     ) -> bool:
-        if order.m_nOrderStatus in _TERMINAL_ORDER_STATUSES:
+        if order.m_nOrderStatus in TERMINAL_ORDER_STATUSES:
             return False
         remaining = order.m_nVolumeTotalOriginal - order.m_nVolumeTraded
         if remaining <= 0:
@@ -977,10 +562,10 @@ class DryRunEnv:
         )
         order.m_nVolumeTraded = new_traded
         is_complete = new_traded >= order.m_nVolumeTotalOriginal
-        order.m_nOrderStatus = _ORDER_SUCCEEDED if is_complete else _ORDER_PART_SUCC
+        order.m_nOrderStatus = _xtconst.ORDER_SUCCEEDED if is_complete else _xtconst.ORDER_PART_SUCC
 
         closed_pos: _SimPosition | None = None
-        if order.m_nOpType == _OP_BUY:
+        if order.m_nOpType == _xtconst.STOCK_BUY:
             self._settle_buy_fill(
                 order, acct, code, qty, remaining, price, amount, commission, is_complete
             )
@@ -995,7 +580,7 @@ class DryRunEnv:
             m_strExchangeID=order.m_strExchangeID,
             m_nOpType=order.m_nOpType,
             m_nOffsetFlag=order.m_nOffsetFlag,
-            m_nDirection=_DIRECTION_LONG,
+            m_nDirection=_xtconst.DIRECTION_FLAG_LONG,
             m_strTradeID=self._next_trade_id(),
             m_strTradeDate=now_dt.strftime("%Y%m%d"),
             m_strTradeTime=now_dt.strftime("%H%M%S"),
@@ -1063,7 +648,7 @@ class DryRunEnv:
             return _reject(f"未知账号: {account_id}")
 
         frozen_cash = 0.0
-        if op_type == _OP_BUY:
+        if op_type == _xtconst.STOCK_BUY:
             need = round(exec_price * volume * (1.0 + self.commission_rate), 2)
             if acct.m_dAvailable + 1e-6 < need:
                 return _reject(f"可用资金不足: 需要 {need:.2f}, 可用 {acct.m_dAvailable:.2f}")
@@ -1087,7 +672,7 @@ class DryRunEnv:
             broker_pt=broker_pt,
             limit_price=exec_price,
             volume=volume,
-            status=_ORDER_REPORTED,
+            status=_xtconst.ORDER_REPORTED,
             strategy_name=strategy_name,
             user_order_id=user_order_id,
             frozen_cash=frozen_cash,
@@ -1107,18 +692,20 @@ class DryRunEnv:
     def _handle_cancel(self, order_sysid: str, account_id: str, account_type: str, ctx: Any) -> Any:
         del account_type
         target = self._find_order(account_id, order_sysid)
-        if target is None or target.m_nOrderStatus in _TERMINAL_ORDER_STATUSES:
+        if target is None or target.m_nOrderStatus in TERMINAL_ORDER_STATUSES:
             return False
 
         def _emit_cancel() -> None:
-            if target.m_nOrderStatus in _TERMINAL_ORDER_STATUSES:
+            if target.m_nOrderStatus in TERMINAL_ORDER_STATUSES:
                 return
             rem_vol = target.m_nVolumeTotalOriginal - target.m_nVolumeTraded
             target.m_nOrderStatus = (
-                _ORDER_PART_CANCEL if target.m_nVolumeTraded > 0 else _ORDER_CANCELED
+                _xtconst.ORDER_PART_CANCEL
+                if target.m_nVolumeTraded > 0
+                else _xtconst.ORDER_CANCELED
             )
             acct = self._accounts[account_id]
-            if target.m_nOpType == _OP_BUY:
+            if target.m_nOpType == _xtconst.STOCK_BUY:
                 released = target._frozen_cash_remaining
                 target._frozen_cash_remaining = 0.0
                 acct.m_dFrozenCash = max(0.0, round(acct.m_dFrozenCash - released, 2))
@@ -1195,11 +782,7 @@ class DryRunEnv:
 
         try:
             while not self._stop_event.is_set():
-                while True:
-                    try:
-                        action = self._actions.get_nowait()
-                    except queue.Empty:
-                        break
+                for action in drain_queue(self._actions):
                     action()
 
                 now = time.monotonic()
@@ -1471,11 +1054,9 @@ def _build_cli_parser() -> argparse.ArgumentParser:
 def _parse_cli_accounts(raw_accounts: list[str] | None) -> tuple[str, ...]:
     if raw_accounts is None:
         return (DEFAULT_DRY_RUN_ACCOUNT,)
-    out: list[str] = []
-    for item in raw_accounts:
-        for part in item.split(","):
-            if cleaned := part.strip():
-                out.append(cleaned)
+    out = [
+        cleaned for item in raw_accounts for part in item.split(",") if (cleaned := part.strip())
+    ]
     return tuple(dict.fromkeys(out))
 
 

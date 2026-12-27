@@ -12,11 +12,9 @@ from __future__ import annotations
 
 import contextlib
 import datetime
-import http.client
 import json
 import logging
 import os
-import socket
 import threading
 import time
 import urllib.parse
@@ -30,9 +28,14 @@ from typing import Any
 from . import __version__
 from ._config import get_config_generation, resolve_remote_data_endpoint
 from ._state import notify_data_trader_active, register_data_instance, unregister_data_instance
-from .client import BridgeError, BridgeHttpClient, open_nodelay_connection
+from .client import BridgeError, BridgeHttpClient
 from .codec import FRAME_CONTENT_TYPE, decode_frame
-from .sse import DEFAULT_RECONNECT_DELAYS, DEFAULT_SSE_READ_TIMEOUT
+from .sse import (
+    DEFAULT_RECONNECT_DELAYS,
+    DEFAULT_SSE_READ_TIMEOUT,
+    SseStreamConnection,
+    build_sse_headers,
+)
 
 logger = logging.getLogger("xtbridge.xtdata")
 
@@ -203,10 +206,7 @@ class _DataSseConsumer:
 
         self._stop_event = threading.Event()
         self._first_hello_event = threading.Event()
-        self._conn_lock = threading.Lock()
-        self._active_conn: http.client.HTTPConnection | None = None
-        self._active_sock: socket.socket | None = None
-        self._active_resp: http.client.HTTPResponse | None = None
+        self._stream = SseStreamConnection()
         self._thread: threading.Thread | None = None
         self._ever_connected = False
         self._connected = False
@@ -230,7 +230,7 @@ class _DataSseConsumer:
 
     def stop(self, timeout: float = 3.0) -> None:
         self._stop_event.set()
-        self._abort_active_conn()
+        self._stream.abort()
         thread = self._thread
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=timeout)
@@ -239,23 +239,7 @@ class _DataSseConsumer:
 
     def abort_connection(self) -> None:
         """主动断开当前行情 SSE 连接（供测试断线重订阅使用）。"""
-        self._abort_active_conn()
-
-    def _abort_active_conn(self) -> None:
-        with self._conn_lock:
-            conn, sock, resp = self._active_conn, self._active_sock, self._active_resp
-            self._active_conn = self._active_sock = self._active_resp = None
-        if sock is None and conn is not None:
-            sock = conn.sock
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(OSError):
-                sock.close()
-        for resource in (resp, conn):
-            if resource is not None:
-                with contextlib.suppress(OSError):
-                    resource.close()
+        self._stream.abort()
 
     def _run_loop(self) -> None:
         backoff_idx = 0
@@ -278,74 +262,22 @@ class _DataSseConsumer:
             self._stop_event.wait(delay)
 
     def _stream_once(self) -> bool:
-        conn = open_nodelay_connection(
-            self.client.scheme,
-            self.client.host,
-            self.client.port,
-            self.read_timeout,
-        )
-        with self._conn_lock:
-            if self._stop_event.is_set():
-                conn.close()
-                return False
-            self._active_conn = conn
-
-        headers = {
-            "Accept": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "X-Bridge-Version": __version__,
-        }
-        if self.client.token:
-            headers["X-Bridge-Token"] = self.client.token
-
         query = urllib.parse.urlencode({"client_id": self.client_id})
         target = f"{self.client.base_path}/v1/data/events?{query}"
-        try:
-            conn.request("GET", target, headers=headers)
-            with self._conn_lock:
-                if self._active_conn is conn:
-                    self._active_sock = conn.sock
-            resp = conn.getresponse()
-            with self._conn_lock:
-                if self._active_conn is conn:
-                    self._active_resp = resp
-            if resp.status != 200:
-                body = resp.read().decode("utf-8", errors="replace")
-                raise BridgeError(
-                    f"HTTP_{resp.status}",
-                    f"data sse rejected (status={resp.status}): {body[:200]}",
-                    status=resp.status,
-                )
-
-            event_name = "message"
-            data_lines: list[str] = []
-            connected_fired = False
-
-            while not self._stop_event.is_set():
-                raw_line = resp.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line:
-                    if data_lines:
-                        connected_fired = (
-                            self._handle_frame(event_name, "\n".join(data_lines)) or connected_fired
-                        )
-                    event_name = "message"
-                    data_lines = []
-                    continue
-                if line.startswith(":"):
-                    continue
-                field, sep, value = line.partition(":")
-                if sep and value.startswith(" "):
-                    value = value[1:]
-                if field == "event":
-                    event_name = value
-                elif field == "data":
-                    data_lines.append(value)
-            return connected_fired
-        finally:
-            self._abort_active_conn()
+        headers = build_sse_headers(self.client.token)
+        connected_fired = False
+        for frame in self._stream.stream(
+            scheme=self.client.scheme,
+            host=self.client.host,
+            port=self.client.port,
+            target=target,
+            headers=headers,
+            read_timeout=self.read_timeout,
+            stop_event=self._stop_event,
+            reject_label="data sse",
+        ):
+            connected_fired = self._handle_frame(frame.event, frame.data) or connected_fired
+        return connected_fired
 
     def _handle_frame(self, event_name: str, raw_data: str) -> bool:
         try:
@@ -650,6 +582,35 @@ class RemoteXtData:
             lambda batch: self._post_json("/v1/data/full_tick", {"code_list": batch}),
         )
 
+    def _get_market_ex(
+        self,
+        *,
+        field_list: Sequence[str],
+        stock_list: Sequence[str],
+        period: Any,
+        start_time: Any,
+        end_time: Any,
+        count: int,
+        dividend_type: str,
+        fill_data: bool,
+        local_only: bool,
+    ) -> dict[str, Any]:
+        base = _build_market_base_body(
+            field_list,
+            period,
+            start_time,
+            end_time,
+            count,
+            dividend_type,
+            fill_data,
+            local_only=local_only,
+        )
+        return self._chunked_dict(
+            stock_list,
+            self._market_chunk_size,
+            lambda batch: self._post_frame("/v1/data/market_ex", {**base, "stock_list": batch}),
+        )
+
     def get_market_data_ex(
         self,
         field_list: Sequence[str] = (),
@@ -661,20 +622,16 @@ class RemoteXtData:
         dividend_type: str = "none",
         fill_data: bool = True,
     ) -> dict[str, Any]:
-        base = _build_market_base_body(
-            field_list,
-            period,
-            start_time,
-            end_time,
-            count,
-            dividend_type,
-            fill_data,
+        return self._get_market_ex(
+            field_list=field_list,
+            stock_list=stock_list,
+            period=period,
+            start_time=start_time,
+            end_time=end_time,
+            count=count,
+            dividend_type=dividend_type,
+            fill_data=fill_data,
             local_only=False,
-        )
-        return self._chunked_dict(
-            stock_list,
-            self._market_chunk_size,
-            lambda batch: self._post_frame("/v1/data/market_ex", {**base, "stock_list": batch}),
         )
 
     def get_local_data(
@@ -690,20 +647,16 @@ class RemoteXtData:
         data_dir: str | None = None,
     ) -> dict[str, Any]:
         del data_dir  # 远程模式使用大 QMT 宿主本地数据目录
-        base = _build_market_base_body(
-            field_list,
-            period,
-            start_time,
-            end_time,
-            count,
-            dividend_type,
-            fill_data,
+        return self._get_market_ex(
+            field_list=field_list,
+            stock_list=stock_list,
+            period=period,
+            start_time=start_time,
+            end_time=end_time,
+            count=count,
+            dividend_type=dividend_type,
+            fill_data=fill_data,
             local_only=True,
-        )
-        return self._chunked_dict(
-            stock_list,
-            self._market_chunk_size,
-            lambda batch: self._post_frame("/v1/data/market_ex", {**base, "stock_list": batch}),
         )
 
     def get_market_data(
@@ -1081,6 +1034,28 @@ class RemoteXtData:
             with contextlib.suppress(RuntimeError):
                 resub_exec.submit(self._resubscribe_all, same_boot=same_boot)
 
+    @staticmethod
+    def _subscribe_remote(
+        client: BridgeHttpClient,
+        *,
+        client_id: str,
+        kind: str,
+        params: dict[str, Any],
+        need_callback: bool,
+    ) -> int:
+        resp = client.request_json(
+            "POST",
+            "/v1/data/subscribe",
+            json_body={
+                **params,
+                "client_id": client_id,
+                "kind": kind,
+                "need_callback": need_callback,
+            },
+            retry_on_disconnect=False,
+        )
+        return int((resp.get("data") or {}).get("sub_id", -1))
+
     def _resubscribe_all(self, *, same_boot: bool = False) -> None:
         with self._lock:
             subs = list(self._subs.values())
@@ -1091,19 +1066,13 @@ class RemoteXtData:
         for sub in subs:
             old_remote = sub.remote_sub_id
             try:
-                resp = client.request_json(
-                    "POST",
-                    "/v1/data/subscribe",
-                    json_body={
-                        **sub.params,
-                        "client_id": client_id,
-                        "kind": sub.kind,
-                        "need_callback": sub.callback is not None,
-                    },
-                    retry_on_disconnect=False,
+                new_remote = self._subscribe_remote(
+                    client,
+                    client_id=client_id,
+                    kind=sub.kind,
+                    params=sub.params,
+                    need_callback=sub.callback is not None,
                 )
-                data = resp.get("data") or {}
-                new_remote = int(data.get("sub_id", -1))
                 if new_remote <= 0:
                     continue
                 with self._lock:
@@ -1138,20 +1107,14 @@ class RemoteXtData:
     ) -> int:
         if callback is not None:
             self._ensure_data_sse()
-        else:
-            self._ensure_client()
-
-        resp_data = self._post_json(
-            "/v1/data/subscribe",
-            {
-                **params,
-                "client_id": self._client_id,
-                "kind": kind,
-                "need_callback": callback is not None,
-            },
-            retry_on_disconnect=False,
+        client = self._ensure_client()
+        remote_sub_id = self._subscribe_remote(
+            client,
+            client_id=self._client_id,
+            kind=kind,
+            params=params,
+            need_callback=callback is not None,
         )
-        remote_sub_id = int((resp_data or {}).get("sub_id", -1))
         if remote_sub_id <= 0:
             return remote_sub_id
 
@@ -1168,6 +1131,22 @@ class RemoteXtData:
             self._remote_to_client[remote_sub_id] = client_seq
         return client_seq
 
+    @staticmethod
+    def _quote_params(
+        stock_code: str,
+        period: Any,
+        start_time: Any,
+        end_time: Any,
+        count: int,
+    ) -> dict[str, Any]:
+        return {
+            "stock_code": stock_code,
+            "period": period,
+            "start_time": _serialize_time_arg(start_time),
+            "end_time": _serialize_time_arg(end_time),
+            "count": int(count),
+        }
+
     def subscribe_quote(
         self,
         stock_code: str,
@@ -1179,13 +1158,7 @@ class RemoteXtData:
     ) -> int:
         return self._register_sub(
             kind="quote",
-            params={
-                "stock_code": stock_code,
-                "period": period,
-                "start_time": _serialize_time_arg(start_time),
-                "end_time": _serialize_time_arg(end_time),
-                "count": int(count),
-            },
+            params=self._quote_params(stock_code, period, start_time, end_time, count),
             callback=callback,
         )
 
@@ -1202,11 +1175,7 @@ class RemoteXtData:
         return self._register_sub(
             kind="quote2",
             params={
-                "stock_code": stock_code,
-                "period": period,
-                "start_time": _serialize_time_arg(start_time),
-                "end_time": _serialize_time_arg(end_time),
-                "count": int(count),
+                **self._quote_params(stock_code, period, start_time, end_time, count),
                 "dividend_type": dividend_type,
             },
             callback=callback,

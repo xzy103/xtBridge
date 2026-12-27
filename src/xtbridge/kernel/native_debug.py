@@ -24,8 +24,9 @@ import time
 import types
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any, Literal, cast
 
+from ._http import create_listen_socket, drain_queue
 from .audit import AuditLogger
 
 DEFAULT_DEBUG_TIMEOUT = 60.0
@@ -39,21 +40,19 @@ _DAP_OPEN_WARNING = (
     "同网段任意主机均可直连调试端口；跨机调试建议在 ALLOWED_IPS 中指定精确客户端 IP。"
 )
 
+type DebugSessionMode = Literal["pdb", "dap"]
+
 
 def _create_listen_socket(bind_host: str, port: int) -> tuple[socket.socket, int]:
     """创建并绑定调试监听 socket，失败时确保关闭句柄避免泄漏。"""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
-        sock.setsockopt(socket.SOL_SOCKET, sock_opt, 1)
-        sock.bind((bind_host, port))
-        sock.listen(4)
-        sock.settimeout(0.2)
-        return sock, int(sock.getsockname()[1])
-    except Exception:
-        with contextlib.suppress(OSError):
-            sock.close()
-        raise
+    return create_listen_socket(
+        bind_host,
+        port,
+        backlog=4,
+        blocking=True,
+        timeout=0.2,
+        socket_mod=socket,
+    )
 
 
 def canonical_path(path: str) -> str:
@@ -103,7 +102,7 @@ def format_snapshot_vars(
     return summary, ", ".join(parts)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BreakpointSpec:
     file: str
     line: int
@@ -209,8 +208,6 @@ class _ScopedBdb(bdb.Bdb):
         return res
 
     def _is_stepping(self) -> bool:
-        if not hasattr(self, "stopframe"):
-            return False
         return (
             self.stopframe is not self.botframe
             or self.stoplineno != -1
@@ -289,35 +286,32 @@ class _PdbSocketWriter:
         return None
 
 
-class _RemotePdbSession(_ScopedBdb, pdb.Pdb):
-    """基于标准库 ``pdb.Pdb`` 与独立 TCP Socket 的远程调试会话。"""
+class _BaseDebugSession(_ScopedBdb):
+    """RemotePdb 与 DAP 会话共享的监听、鉴权 IP 过滤、断点应用与主线程唤醒基类。"""
 
     def __init__(
         self,
         *,
         session_id: str,
+        mode: DebugSessionMode,
         bind_host: str,
         port: int,
         allowed_ips: frozenset[str],
         allow_all_ips: bool,
         timeout: float,
+        token: str,
         get_tracked_files: Callable[[], dict[str, str]],
         emit_log: Callable[[str, str, str], Any],
         logger: AuditLogger,
     ) -> None:
         _ScopedBdb.__init__(self, get_tracked_files)
-        pdb.Pdb.__init__(self, completekey="", nosigint=True)
-        self.reset()
-        self.stoplineno = -1
-        self.use_rawinput = False
-        self.prompt = "(qmt-pdb) "
         self.session_id = session_id
-        self.mode = "pdb"
+        self.mode: DebugSessionMode = mode
         self.bind_host = bind_host
         self.allowed_ips = allowed_ips
         self.allow_all_ips = allow_all_ips
         self.timeout = max(1.0, float(timeout))
-        self.token = secrets.token_hex(16)
+        self.token = token
         self._emit_log = emit_log
         self._logger = logger
 
@@ -327,77 +321,44 @@ class _RemotePdbSession(_ScopedBdb, pdb.Pdb):
         self._client_sock: socket.socket | None = None
         self.paused = False
         self.active = True
-
         self._listen_sock, self.port = _create_listen_socket(bind_host, port)
 
-        self._accept_thread = threading.Thread(
-            target=self._accept_loop,
-            name=f"xtbridge-pdb-{self.port}",
-            daemon=True,
-        )
-        self._accept_thread.start()
+    def _is_peer_allowed(self, peer_ip: str) -> bool:
+        return self.allow_all_ips or peer_ip in self.allowed_ips
 
-    def _accept_loop(self) -> None:
-        while not self._stop_event.is_set():
-            try:
-                conn, addr = self._listen_sock.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                break
-
-            peer_ip = str(addr[0])
-            if not self.allow_all_ips and peer_ip not in self.allowed_ips:
-                with contextlib.suppress(OSError):
-                    conn.sendall(b"ERR FORBIDDEN_IP\n")
-                    conn.close()
-                continue
-
-            if not self._authenticate_client(conn):
-                with contextlib.suppress(OSError):
-                    conn.close()
-                continue
-
-            with self._sock_lock:
-                old = self._client_sock
-                self._client_sock = conn
-            if old is not None:
-                with contextlib.suppress(OSError):
-                    old.close()
-            self._client_event.set()
-            self._emit_log("info", f"RemotePdb 调试客户端已连接 ({peer_ip})", "debug")
-
-    def _authenticate_client(self, conn: socket.socket) -> bool:
-        try:
-            conn.settimeout(5.0)
-            buf = bytearray()
-            while b"\n" not in buf and len(buf) < 256:
-                chunk = conn.recv(256)
-                if not chunk:
-                    return False
-                buf.extend(chunk)
-            line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-            expected = f"AUTH {self.token}"
-            if line != expected:
-                conn.sendall(b"ERR UNAUTHORIZED\n")
-                return False
-            conn.sendall(b"OK\n")
-            return True
-        except OSError:
-            return False
+    def _swap_client_sock(self, conn: socket.socket) -> None:
+        with self._sock_lock:
+            old = self._client_sock
+            self._client_sock = conn
+        if old is not None:
+            with contextlib.suppress(OSError):
+                old.close()
+        self._client_event.set()
 
     def _get_client_sock(self) -> socket.socket | None:
         with self._sock_lock:
             return self._client_sock
 
-    def _drop_client_sock(self) -> None:
-        with self._sock_lock:
-            sock = self._client_sock
-            self._client_sock = None
-            self._client_event.clear()
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.close()
+    def _wait_for_client(self, frame: types.FrameType, label: str) -> bool:
+        if self._client_event.is_set():
+            return True
+        wait_sec = min(self.timeout, DEFAULT_CONNECT_WAIT)
+        self._emit_log(
+            "info",
+            f"命中断点 {frame.f_code.co_filename}:{frame.f_lineno}，"
+            f"等待 {label} 客户端连接 ({wait_sec:.0f}s)...",
+            "debug",
+        )
+        if not self._client_event.wait(timeout=wait_sec):
+            self._emit_log("warning", f"等待 {label} 客户端超时，自动恢复执行", "debug")
+            self.set_continue()
+            return False
+        return True
+
+    def _rearm_trace(self, frame: types.FrameType) -> None:
+        if not self.quitting and (self.has_breakpoints() or self._is_stepping()):
+            frame.f_trace = self.trace_dispatch
+            sys.settrace(self.trace_dispatch)
 
     def apply_breakpoints(self, specs: Sequence[BreakpointSpec]) -> list[dict[str, Any]]:
         with self._breaks_lock:
@@ -438,28 +399,111 @@ class _RemotePdbSession(_ScopedBdb, pdb.Pdb):
                 )
             return results
 
+
+class _RemotePdbSession(_BaseDebugSession, pdb.Pdb):
+    """基于标准库 ``pdb.Pdb`` 与独立 TCP Socket 的远程调试会话。"""
+
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        bind_host: str,
+        port: int,
+        allowed_ips: frozenset[str],
+        allow_all_ips: bool,
+        timeout: float,
+        get_tracked_files: Callable[[], dict[str, str]],
+        emit_log: Callable[[str, str, str], Any],
+        logger: AuditLogger,
+    ) -> None:
+        _BaseDebugSession.__init__(
+            self,
+            session_id=session_id,
+            mode="pdb",
+            bind_host=bind_host,
+            port=port,
+            allowed_ips=allowed_ips,
+            allow_all_ips=allow_all_ips,
+            timeout=timeout,
+            token=secrets.token_hex(16),
+            get_tracked_files=get_tracked_files,
+            emit_log=emit_log,
+            logger=logger,
+        )
+        pdb.Pdb.__init__(self, completekey="", nosigint=True)
+        self.reset()
+        self.stoplineno = -1
+        self.use_rawinput = False
+        self.prompt = "(qmt-pdb) "
+
+        self._accept_thread = threading.Thread(
+            target=self._accept_loop,
+            name=f"xtbridge-pdb-{self.port}",
+            daemon=True,
+        )
+        self._accept_thread.start()
+
+    def _accept_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                conn, addr = self._listen_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+            peer_ip = str(addr[0])
+            if not self._is_peer_allowed(peer_ip):
+                with contextlib.suppress(OSError):
+                    conn.sendall(b"ERR FORBIDDEN_IP\n")
+                    conn.close()
+                continue
+
+            if not self._authenticate_client(conn):
+                with contextlib.suppress(OSError):
+                    conn.close()
+                continue
+
+            self._swap_client_sock(conn)
+            self._emit_log("info", f"RemotePdb 调试客户端已连接 ({peer_ip})", "debug")
+
+    def _authenticate_client(self, conn: socket.socket) -> bool:
+        try:
+            conn.settimeout(5.0)
+            buf = bytearray()
+            while b"\n" not in buf and len(buf) < 256:
+                chunk = conn.recv(256)
+                if not chunk:
+                    return False
+                buf.extend(chunk)
+            line = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+            if line != f"AUTH {self.token}":
+                conn.sendall(b"ERR UNAUTHORIZED\n")
+                return False
+            conn.sendall(b"OK\n")
+            return True
+        except OSError:
+            return False
+
+    def _drop_client_sock(self) -> None:
+        with self._sock_lock:
+            sock = self._client_sock
+            self._client_sock = None
+            self._client_event.clear()
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+
     def _attach_io_and_interact(self, frame: types.FrameType) -> None:
         if self._stop_event.is_set():
             self.set_continue()
             return
-
+        if not self._wait_for_client(frame, "RemotePdb"):
+            return
         sock = self._get_client_sock()
         if sock is None:
-            wait_sec = min(self.timeout, DEFAULT_CONNECT_WAIT)
-            self._emit_log(
-                "info",
-                f"命中断点 {frame.f_code.co_filename}:{frame.f_lineno}，"
-                f"等待调试客户端连接 ({wait_sec:.0f}s)...",
-                "debug",
-            )
-            if not self._client_event.wait(timeout=wait_sec):
-                self._emit_log("warning", "等待 RemotePdb 客户端超时，自动恢复执行", "debug")
-                self.set_continue()
-                return
-            sock = self._get_client_sock()
-            if sock is None:
-                self.set_continue()
-                return
+            self.set_continue()
+            return
 
         writer = _PdbSocketWriter(sock)
 
@@ -498,9 +542,7 @@ class _RemotePdbSession(_ScopedBdb, pdb.Pdb):
         self.botframe = frame
         self.set_step()
         self._attach_io_and_interact(frame)
-        if not self.quitting and (self.has_breakpoints() or self._is_stepping()):
-            frame.f_trace = self.trace_dispatch
-            sys.settrace(self.trace_dispatch)
+        self._rearm_trace(frame)
 
     def is_client_connected(self) -> bool:
         return self._get_client_sock() is not None
@@ -517,7 +559,7 @@ class _RemotePdbSession(_ScopedBdb, pdb.Pdb):
             self._accept_thread.join(timeout=1.0)
 
 
-class _DapDebugSession(_ScopedBdb):
+class _DapDebugSession(_BaseDebugSession):
     """纯标准库轻量 DAP（Debug Adapter Protocol）Server，支持 VS Code 原生红点调试。"""
 
     def __init__(
@@ -533,24 +575,22 @@ class _DapDebugSession(_ScopedBdb):
         emit_log: Callable[[str, str, str], Any],
         logger: AuditLogger,
     ) -> None:
-        super().__init__(get_tracked_files)
+        super().__init__(
+            session_id=session_id,
+            mode="dap",
+            bind_host=bind_host,
+            port=port,
+            allowed_ips=allowed_ips,
+            allow_all_ips=allow_all_ips,
+            timeout=timeout,
+            token="",
+            get_tracked_files=get_tracked_files,
+            emit_log=emit_log,
+            logger=logger,
+        )
         self.reset()
         self.stoplineno = -1
-        self.session_id = session_id
-        self.mode = "dap"
-        self.bind_host = bind_host
-        self.allowed_ips = allowed_ips
-        self.allow_all_ips = allow_all_ips
-        self.timeout = max(1.0, float(timeout))
-        self.token = ""
-        self._emit_log = emit_log
-        self._logger = logger
-
-        self._stop_event = threading.Event()
-        self._client_event = threading.Event()
-        self._sock_lock = threading.Lock()
         self._send_lock = threading.Lock()
-        self._client_sock: socket.socket | None = None
         self._seq = 0
 
         self._pause_lock = threading.Lock()
@@ -558,10 +598,6 @@ class _DapDebugSession(_ScopedBdb):
         self._var_refs: dict[int, Any] = {}
         self._next_var_ref = 1
         self._cmd_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
-        self.paused = False
-        self.active = True
-
-        self._listen_sock, self.port = _create_listen_socket(bind_host, port)
 
         self._io_thread = threading.Thread(
             target=self._serve_loop,
@@ -575,8 +611,7 @@ class _DapDebugSession(_ScopedBdb):
         return self._seq
 
     def _send_msg(self, msg: dict[str, Any]) -> None:
-        with self._sock_lock:
-            sock = self._client_sock
+        sock = self._get_client_sock()
         if sock is None:
             return
         with self._send_lock:
@@ -637,18 +672,12 @@ class _DapDebugSession(_ScopedBdb):
                 break
 
             peer_ip = str(addr[0])
-            if not self.allow_all_ips and peer_ip not in self.allowed_ips:
+            if not self._is_peer_allowed(peer_ip):
                 with contextlib.suppress(OSError):
                     conn.close()
                 continue
 
-            with self._sock_lock:
-                old = self._client_sock
-                self._client_sock = conn
-            if old is not None:
-                with contextlib.suppress(OSError):
-                    old.close()
-            self._client_event.set()
+            self._swap_client_sock(conn)
             self._emit_log("info", f"DAP 调试客户端已连接 ({peer_ip})", "debug")
             self._read_client_loop(conn)
 
@@ -692,13 +721,13 @@ class _DapDebugSession(_ScopedBdb):
         del buf[:total]
         try:
             parsed = json.loads(raw_body.decode("utf-8"))
-        except Exception:
+        except (UnicodeDecodeError, json.JSONDecodeError):
             return None
         return parsed if isinstance(parsed, dict) else None
 
     def _handle_dap_request(self, req: dict[str, Any]) -> None:
         cmd = str(req.get("command", ""))
-        args = req.get("arguments") or {}
+        args = req.get("arguments")
         if not isinstance(args, dict):
             args = {}
 
@@ -715,8 +744,6 @@ class _DapDebugSession(_ScopedBdb):
                     },
                 )
                 self._send_event("initialized")
-            case "attach" | "launch" | "configurationDone":
-                self._send_response(req)
             case "setBreakpoints":
                 self._handle_dap_set_breakpoints(req, args)
             case "threads":
@@ -732,14 +759,8 @@ class _DapDebugSession(_ScopedBdb):
             case "continue":
                 self._cmd_queue.put(("continue", None))
                 self._send_response(req, body={"allThreadsContinued": True})
-            case "next":
-                self._cmd_queue.put(("next", None))
-                self._send_response(req)
-            case "stepIn":
-                self._cmd_queue.put(("stepIn", None))
-                self._send_response(req)
-            case "stepOut":
-                self._cmd_queue.put(("stepOut", None))
+            case "next" | "stepIn" | "stepOut":
+                self._cmd_queue.put((cmd, None))
                 self._send_response(req)
             case "disconnect" | "terminate":
                 self._send_response(req)
@@ -751,42 +772,39 @@ class _DapDebugSession(_ScopedBdb):
         source = args.get("source") or {}
         raw_path = str(source.get("path", "") or source.get("name", ""))
         raw_bps = args.get("breakpoints") or []
-        tracked = self._get_tracked_files()
-        resolved = _resolve_breakpoint_file(raw_path, tracked)
+        resolved = _resolve_breakpoint_file(raw_path, self._get_tracked_files())
 
-        if resolved is not None:
-            canon, display = resolved
-            bp_results: list[dict[str, Any]] = []
-            with self._breaks_lock:
-                self.clear_all_file_breaks(canon)
-                for item in raw_bps:
-                    ln = int(item.get("line", 0)) if isinstance(item, dict) else 0
-                    cond = item.get("condition") if isinstance(item, dict) else None
-                    if _is_valid_cached_line(canon, ln):
-                        err = self.set_break(canon, ln, cond=cond or None)
-                        bp_results.append(
-                            {
-                                "verified": err is None,
-                                "line": ln,
-                                "source": {"path": display},
-                                "message": err or "",
-                            }
-                        )
-                    else:
-                        bp_results.append(
-                            {"verified": False, "line": ln, "message": "invalid line"}
-                        )
+        if resolved is None:
+            bp_results = [
+                {
+                    "verified": False,
+                    "line": int(item.get("line", 0)) if isinstance(item, dict) else 0,
+                    "message": "file not deployed in QMT",
+                }
+                for item in raw_bps
+            ]
             self._send_response(req, body={"breakpoints": bp_results})
             return
 
-        bp_results = [
-            {
-                "verified": False,
-                "line": int(item.get("line", 0)) if isinstance(item, dict) else 0,
-                "message": "file not deployed in QMT",
-            }
-            for item in raw_bps
-        ]
+        canon, display = resolved
+        bp_results = []
+        with self._breaks_lock:
+            self.clear_all_file_breaks(canon)
+            for item in raw_bps:
+                ln = int(item.get("line", 0)) if isinstance(item, dict) else 0
+                cond = item.get("condition") if isinstance(item, dict) else None
+                if not _is_valid_cached_line(canon, ln):
+                    bp_results.append({"verified": False, "line": ln, "message": "invalid line"})
+                    continue
+                err = self.set_break(canon, ln, cond=cond or None)
+                bp_results.append(
+                    {
+                        "verified": err is None,
+                        "line": ln,
+                        "source": {"path": display},
+                        "message": err or "",
+                    }
+                )
         self._send_response(req, body={"breakpoints": bp_results})
 
     def _handle_dap_stack_trace(self, req: dict[str, Any]) -> None:
@@ -902,45 +920,6 @@ class _DapDebugSession(_ScopedBdb):
             body={"result": str(box.get("result", "")), "variablesReference": 0},
         )
 
-    def apply_breakpoints(self, specs: Sequence[BreakpointSpec]) -> list[dict[str, Any]]:
-        with self._breaks_lock:
-            self.clear_all_breaks()
-            tracked = self._get_tracked_files()
-            results: list[dict[str, Any]] = []
-            for spec in specs:
-                resolved = _resolve_breakpoint_file(spec.file, tracked)
-                if resolved is None:
-                    results.append(
-                        {
-                            "file": spec.file,
-                            "line": spec.line,
-                            "verified": False,
-                            "message": "file not deployed",
-                        }
-                    )
-                    continue
-                canon, display = resolved
-                if not _is_valid_cached_line(canon, spec.line):
-                    results.append(
-                        {
-                            "file": display,
-                            "line": spec.line,
-                            "verified": False,
-                            "message": "line out of range",
-                        }
-                    )
-                    continue
-                err = self.set_break(canon, spec.line, cond=spec.condition)
-                results.append(
-                    {
-                        "file": display,
-                        "line": spec.line,
-                        "verified": err is None,
-                        "message": err or "",
-                    }
-                )
-            return results
-
     def _collect_user_frames(self, top_frame: types.FrameType) -> list[types.FrameType]:
         tracked = self._get_tracked_files()
         frames: list[types.FrameType] = []
@@ -951,30 +930,42 @@ class _DapDebugSession(_ScopedBdb):
             cur = cur.f_back
         return frames
 
+    def _run_paused_command_loop(self, frame: types.FrameType) -> None:
+        while not self._stop_event.is_set():
+            try:
+                action, payload = self._cmd_queue.get(timeout=self.timeout)
+            except queue.Empty:
+                msg = f"DAP 断点驻留超过 {self.timeout:.0f}s 无交互，已自动恢复大 QMT 执行"
+                self._emit_log("warning", msg, "debug")
+                self._logger.warning(f"native dap timeout: {msg}")
+                self.set_continue()
+                return
+
+            match action:
+                case "eval":
+                    expr, frame_id, done_ev, box = payload
+                    self._eval_on_main_thread(expr, frame_id, done_ev, box)
+                case "next":
+                    self.set_next(frame)
+                    return
+                case "stepIn":
+                    self.set_step()
+                    return
+                case "stepOut":
+                    self.set_return(frame)
+                    return
+                case _:
+                    self.set_continue()
+                    return
+
     def _pause_on_main_thread(self, frame: types.FrameType, *, reason: str) -> None:
         if self._stop_event.is_set():
             self.set_continue()
             return
-        if not self._client_event.is_set():
-            wait_sec = min(self.timeout, DEFAULT_CONNECT_WAIT)
-            self._emit_log(
-                "info",
-                f"命中断点 {frame.f_code.co_filename}:{frame.f_lineno}，"
-                f"等待 DAP 客户端连接 ({wait_sec:.0f}s)...",
-                "debug",
-            )
-            if not self._client_event.wait(timeout=wait_sec):
-                self._emit_log("warning", "等待 DAP 客户端超时，自动恢复执行", "debug")
-                self.set_continue()
-                return
+        if not self._wait_for_client(frame, "DAP"):
+            return
 
-        # 清空残留旧指令
-        while True:
-            try:
-                self._cmd_queue.get_nowait()
-            except queue.Empty:
-                break
-
+        drain_queue(self._cmd_queue)
         with self._pause_lock:
             self._paused_frames = self._collect_user_frames(frame)
             self._var_refs.clear()
@@ -986,32 +977,7 @@ class _DapDebugSession(_ScopedBdb):
             {"reason": reason, "threadId": 1, "allThreadsStopped": True},
         )
         try:
-            while not self._stop_event.is_set():
-                try:
-                    action, payload = self._cmd_queue.get(timeout=self.timeout)
-                except queue.Empty:
-                    msg = f"DAP 断点驻留超过 {self.timeout:.0f}s 无交互，已自动恢复大 QMT 执行"
-                    self._emit_log("warning", msg, "debug")
-                    self._logger.warning(f"native dap timeout: {msg}")
-                    self.set_continue()
-                    break
-
-                if action == "eval":
-                    expr, frame_id, done_ev, box = payload
-                    self._eval_on_main_thread(expr, frame_id, done_ev, box)
-                    continue
-                if action == "next":
-                    self.set_next(frame)
-                    break
-                if action == "stepIn":
-                    self.set_step()
-                    break
-                if action == "stepOut":
-                    self.set_return(frame)
-                    break
-                # continue / disconnect
-                self.set_continue()
-                break
+            self._run_paused_command_loop(frame)
         finally:
             with self._pause_lock:
                 self.paused = False
@@ -1051,9 +1017,7 @@ class _DapDebugSession(_ScopedBdb):
         self.reset()
         self.botframe = frame
         self._pause_on_main_thread(frame, reason="breakpoint")
-        if not self.quitting and (self.has_breakpoints() or self._is_stepping()):
-            frame.f_trace = self.trace_dispatch
-            sys.settrace(self.trace_dispatch)
+        self._rearm_trace(frame)
 
     def is_client_connected(self) -> bool:
         return self._client_event.is_set()
@@ -1097,10 +1061,6 @@ class NativeDebugManager:
         self._logger = logger
         self._session: _AnyDebugSession | None = None
 
-    @property
-    def active(self) -> bool:
-        return self._session is not None and self._session.active
-
     def start(
         self,
         *,
@@ -1118,31 +1078,18 @@ class NativeDebugManager:
         eff_timeout = max(1.0, float(timeout))
         eff_port = max(0, int(port))
 
-        session: _AnyDebugSession
-        if clean_mode == "pdb":
-            session = _RemotePdbSession(
-                session_id=session_id,
-                bind_host=self._bind_host,
-                port=eff_port,
-                allowed_ips=self._allowed_ips,
-                allow_all_ips=self._allow_all_ips,
-                timeout=eff_timeout,
-                get_tracked_files=self._get_tracked_files,
-                emit_log=self._emit_log,
-                logger=self._logger,
-            )
-        else:
-            session = _DapDebugSession(
-                session_id=session_id,
-                bind_host=self._bind_host,
-                port=eff_port,
-                allowed_ips=self._allowed_ips,
-                allow_all_ips=self._allow_all_ips,
-                timeout=eff_timeout,
-                get_tracked_files=self._get_tracked_files,
-                emit_log=self._emit_log,
-                logger=self._logger,
-            )
+        session_cls = _RemotePdbSession if clean_mode == "pdb" else _DapDebugSession
+        session: _AnyDebugSession = session_cls(
+            session_id=session_id,
+            bind_host=self._bind_host,
+            port=eff_port,
+            allowed_ips=self._allowed_ips,
+            allow_all_ips=self._allow_all_ips,
+            timeout=eff_timeout,
+            get_tracked_files=self._get_tracked_files,
+            emit_log=self._emit_log,
+            logger=self._logger,
+        )
 
         self._session = session
         specs = _parse_breakpoint_specs(breakpoints)

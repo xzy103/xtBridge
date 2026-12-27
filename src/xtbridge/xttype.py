@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any, ClassVar, Self
 
 from . import xtconstant as _xtconst
@@ -100,6 +101,7 @@ class XtAccountInfo(_XtStruct):
         )
 
 
+@dataclass(repr=False, eq=False)
 class XtAsset(_XtStruct):
     """股票账号资金结构。"""
 
@@ -121,22 +123,13 @@ class XtAsset(_XtStruct):
         "fetch_balance",
     )
 
-    def __init__(
-        self,
-        account_id: str,
-        cash: float,
-        frozen_cash: float,
-        market_value: float,
-        total_asset: float,
-        fetch_balance: float,
-    ) -> None:
-        self.account_type: int = _xtconst.SECURITY_ACCOUNT
-        self.account_id = account_id
-        self.cash = cash
-        self.frozen_cash = frozen_cash
-        self.market_value = market_value
-        self.total_asset = total_asset
-        self.fetch_balance = fetch_balance
+    account_type: int = field(init=False, default=_xtconst.SECURITY_ACCOUNT)
+    account_id: str
+    cash: float
+    frozen_cash: float
+    market_value: float
+    total_asset: float
+    fetch_balance: float
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -150,6 +143,7 @@ class XtAsset(_XtStruct):
         )._apply_account_type(data)
 
 
+@dataclass(repr=False, eq=False)
 class XtOrder(_XtStruct):
     """股票委托结构。"""
 
@@ -186,48 +180,26 @@ class XtOrder(_XtStruct):
         "order_status",
     )
 
-    def __init__(
-        self,
-        account_id: str,
-        stock_code: str,
-        order_id: int,
-        order_sysid: str,
-        order_time: int,
-        order_type: int,
-        order_volume: int,
-        price_type: int,
-        price: float,
-        traded_volume: int,
-        traded_price: float,
-        order_status: int,
-        status_msg: str,
-        strategy_name: str,
-        order_remark: str,
-        direction: int,
-        offset_flag: int,
-        secu_account: str,
-        instrument_name: str,
-    ) -> None:
-        self.account_type: int = _xtconst.SECURITY_ACCOUNT
-        self.account_id = account_id
-        self.stock_code = stock_code
-        self.order_id = order_id
-        self.order_sysid = order_sysid
-        self.order_time = order_time
-        self.order_type = order_type
-        self.order_volume = order_volume
-        self.price_type = price_type
-        self.price = price
-        self.traded_volume = traded_volume
-        self.traded_price = traded_price
-        self.order_status = order_status
-        self.status_msg = status_msg
-        self.strategy_name = strategy_name
-        self.order_remark = order_remark
-        self.direction = direction
-        self.offset_flag = offset_flag
-        self.secu_account = secu_account
-        self.instrument_name = instrument_name
+    account_type: int = field(init=False, default=_xtconst.SECURITY_ACCOUNT)
+    account_id: str
+    stock_code: str
+    order_id: int
+    order_sysid: str
+    order_time: int
+    order_type: int
+    order_volume: int
+    price_type: int
+    price: float
+    traded_volume: int
+    traded_price: float
+    order_status: int
+    status_msg: str
+    strategy_name: str
+    order_remark: str
+    direction: int
+    offset_flag: int
+    secu_account: str
+    instrument_name: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -254,6 +226,7 @@ class XtOrder(_XtStruct):
         )._apply_account_type(data)
 
 
+@dataclass(repr=False, eq=False)
 class XtTrade(_XtStruct):
     """股票成交结构。"""
 
@@ -285,44 +258,24 @@ class XtTrade(_XtStruct):
         "traded_price",
     )
 
-    def __init__(
-        self,
-        account_id: str,
-        stock_code: str,
-        order_type: int,
-        traded_id: str,
-        traded_time: int,
-        traded_price: float,
-        traded_volume: int,
-        traded_amount: float,
-        order_id: int,
-        order_sysid: str,
-        strategy_name: str,
-        order_remark: str,
-        direction: int,
-        offset_flag: int,
-        commission: float,
-        secu_account: str,
-        instrument_name: str,
-    ) -> None:
-        self.account_type: int = _xtconst.SECURITY_ACCOUNT
-        self.account_id = account_id
-        self.order_type = order_type
-        self.stock_code = stock_code
-        self.traded_id = traded_id
-        self.traded_time = traded_time
-        self.traded_price = traded_price
-        self.traded_volume = traded_volume
-        self.traded_amount = traded_amount
-        self.order_id = order_id
-        self.order_sysid = order_sysid
-        self.strategy_name = strategy_name
-        self.order_remark = order_remark
-        self.direction = direction
-        self.offset_flag = offset_flag
-        self.commission = commission
-        self.secu_account = secu_account
-        self.instrument_name = instrument_name
+    account_type: int = field(init=False, default=_xtconst.SECURITY_ACCOUNT)
+    account_id: str
+    stock_code: str
+    order_type: int
+    traded_id: str
+    traded_time: int
+    traded_price: float
+    traded_volume: int
+    traded_amount: float
+    order_id: int
+    order_sysid: str
+    strategy_name: str
+    order_remark: str
+    direction: int
+    offset_flag: int
+    commission: float
+    secu_account: str
+    instrument_name: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -347,6 +300,7 @@ class XtTrade(_XtStruct):
         )._apply_account_type(data)
 
 
+@dataclass(repr=False, eq=False)
 class XtPosition(_XtStruct):
     """股票持仓结构。"""
 
@@ -378,48 +332,26 @@ class XtPosition(_XtStruct):
         "market_value",
     )
 
-    def __init__(
-        self,
-        account_id: str,
-        stock_code: str,
-        volume: int,
-        can_use_volume: int,
-        open_price: float,
-        market_value: float,
-        frozen_volume: int,
-        on_road_volume: int,
-        yesterday_volume: int,
-        avg_price: float,
-        direction: int,
-        last_price: float,
-        profit_rate: float,
-        secu_account: str,
-        instrument_name: str,
-        *,
-        float_profit: float = 0.0,
-        open_date: str = "",
-        position_profit: float = 0.0,
-    ) -> None:
-        self.account_type: int = _xtconst.SECURITY_ACCOUNT
-        self.account_id = account_id
-        self.stock_code = stock_code
-        self.volume = volume
-        self.can_use_volume = can_use_volume
-        self.open_price = open_price
-        self.market_value = market_value
-        self.frozen_volume = frozen_volume
-        self.on_road_volume = on_road_volume
-        self.yesterday_volume = yesterday_volume
-        self.avg_price = avg_price
-        self.direction = direction
-        self.last_price = last_price
-        self.profit_rate = profit_rate
-        self.secu_account = secu_account
-        self.instrument_name = instrument_name
-        # 新版 xtquant 文档附加字段（保留原 15 个位置参数签名不变）
-        self.float_profit = float_profit
-        self.open_date = open_date
-        self.position_profit = position_profit
+    account_type: int = field(init=False, default=_xtconst.SECURITY_ACCOUNT)
+    account_id: str
+    stock_code: str
+    volume: int
+    can_use_volume: int
+    open_price: float
+    market_value: float
+    frozen_volume: int
+    on_road_volume: int
+    yesterday_volume: int
+    avg_price: float
+    direction: int
+    last_price: float
+    profit_rate: float
+    secu_account: str
+    instrument_name: str
+    # 新版 xtquant 文档附加字段（保留原 15 个位置参数签名不变）
+    float_profit: float = field(default=0.0, kw_only=True)
+    open_date: str = field(default="", kw_only=True)
+    position_profit: float = field(default=0.0, kw_only=True)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -445,6 +377,7 @@ class XtPosition(_XtStruct):
         )._apply_account_type(data)
 
 
+@dataclass(repr=False, eq=False)
 class XtOrderError(_XtStruct):
     """股票委托失败结构。"""
 
@@ -459,22 +392,13 @@ class XtOrderError(_XtStruct):
     )
     _REPR_FIELDS: ClassVar[tuple[str, ...]] = ("order_id", "error_id", "error_msg")
 
-    def __init__(
-        self,
-        account_id: str,
-        order_id: int,
-        error_id: int | None = None,
-        error_msg: str | None = None,
-        strategy_name: str | None = None,
-        order_remark: str | None = None,
-    ) -> None:
-        self.account_type: int = _xtconst.SECURITY_ACCOUNT
-        self.account_id = account_id
-        self.order_id = order_id
-        self.error_id = error_id
-        self.error_msg = error_msg
-        self.strategy_name = strategy_name
-        self.order_remark = order_remark
+    account_type: int = field(init=False, default=_xtconst.SECURITY_ACCOUNT)
+    account_id: str
+    order_id: int
+    error_id: int | None = None
+    error_msg: str | None = None
+    strategy_name: str | None = None
+    order_remark: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -488,6 +412,7 @@ class XtOrderError(_XtStruct):
         )._apply_account_type(data)
 
 
+@dataclass(repr=False, eq=False)
 class XtCancelError(_XtStruct):
     """股票撤单失败结构。"""
 
@@ -502,22 +427,13 @@ class XtCancelError(_XtStruct):
     )
     _REPR_FIELDS: ClassVar[tuple[str, ...]] = ("order_id", "order_sysid", "error_msg")
 
-    def __init__(
-        self,
-        account_id: str,
-        order_id: int,
-        market: int,
-        order_sysid: str,
-        error_id: int | None = None,
-        error_msg: str | None = None,
-    ) -> None:
-        self.account_type: int = _xtconst.SECURITY_ACCOUNT
-        self.account_id = account_id
-        self.order_id = order_id
-        self.market = market
-        self.order_sysid = order_sysid
-        self.error_id = error_id
-        self.error_msg = error_msg
+    account_type: int = field(init=False, default=_xtconst.SECURITY_ACCOUNT)
+    account_id: str
+    order_id: int
+    market: int
+    order_sysid: str
+    error_id: int | None = None
+    error_msg: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -531,6 +447,7 @@ class XtCancelError(_XtStruct):
         )._apply_account_type(data)
 
 
+@dataclass(repr=False, eq=False)
 class XtOrderResponse(_XtStruct):
     """异步下单请求反馈结构。"""
 
@@ -545,22 +462,13 @@ class XtOrderResponse(_XtStruct):
     )
     _REPR_FIELDS: ClassVar[tuple[str, ...]] = ("order_id", "seq", "error_msg")
 
-    def __init__(
-        self,
-        account_id: str,
-        order_id: int,
-        strategy_name: str,
-        order_remark: str,
-        error_msg: str,
-        seq: int,
-    ) -> None:
-        self.account_type: int = _xtconst.SECURITY_ACCOUNT
-        self.account_id = account_id
-        self.order_id = order_id
-        self.strategy_name = strategy_name
-        self.order_remark = order_remark
-        self.error_msg = error_msg
-        self.seq = seq
+    account_type: int = field(init=False, default=_xtconst.SECURITY_ACCOUNT)
+    account_id: str
+    order_id: int
+    strategy_name: str
+    order_remark: str
+    error_msg: str
+    seq: int
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -574,6 +482,7 @@ class XtOrderResponse(_XtStruct):
         )._apply_account_type(data)
 
 
+@dataclass(repr=False, eq=False)
 class XtCancelOrderResponse(_XtStruct):
     """异步撤单请求反馈结构。"""
 
@@ -588,22 +497,13 @@ class XtCancelOrderResponse(_XtStruct):
     )
     _REPR_FIELDS: ClassVar[tuple[str, ...]] = ("cancel_result", "order_id", "order_sysid", "seq")
 
-    def __init__(
-        self,
-        account_id: str,
-        cancel_result: int,
-        order_id: int,
-        order_sysid: str,
-        seq: int,
-        error_msg: str,
-    ) -> None:
-        self.account_type: int = _xtconst.SECURITY_ACCOUNT
-        self.account_id = account_id
-        self.cancel_result = cancel_result
-        self.order_id = order_id
-        self.order_sysid = order_sysid
-        self.seq = seq
-        self.error_msg = error_msg
+    account_type: int = field(init=False, default=_xtconst.SECURITY_ACCOUNT)
+    account_id: str
+    cancel_result: int
+    order_id: int
+    order_sysid: str
+    seq: int
+    error_msg: str
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:
@@ -617,16 +517,16 @@ class XtCancelOrderResponse(_XtStruct):
         )._apply_account_type(data)
 
 
+@dataclass(repr=False, eq=False)
 class XtAccountStatus(_XtStruct):
     """账号状态结构。"""
 
     _FIELDS: ClassVar[tuple[str, ...]] = ("account_type", "account_id", "status")
     _REPR_FIELDS: ClassVar[tuple[str, ...]] = ("account_id", "account_type", "status")
 
-    def __init__(self, account_id: str, account_type: int, status: int) -> None:
-        self.account_type = account_type
-        self.account_id = account_id
-        self.status = status
+    account_id: str
+    account_type: int
+    status: int
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Self:

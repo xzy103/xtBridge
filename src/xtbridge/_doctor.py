@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import importlib.util
 import socket
 import sys
@@ -38,6 +37,9 @@ class _DoctorReport:
 
     def info(self, msg: str) -> None:
         print(f"  [INFO] {msg}")
+
+    def record_warning(self, msg: str) -> None:
+        self.warnings.append(msg)
 
     def warn(self, msg: str) -> None:
         self.warnings.append(msg)
@@ -95,8 +97,8 @@ def _probe_kernel(
     timeout: float,
 ) -> tuple[float, dict[str, Any] | None, str | None]:
     t0 = time.perf_counter()
-    with contextlib.closing(
-        BridgeHttpClient(base_url, token=token, query_timeout=timeout, order_timeout=timeout)
+    with BridgeHttpClient(
+        base_url, token=token, query_timeout=timeout, order_timeout=timeout
     ) as client:
         try:
             client.ping(warn_insecure=False)
@@ -135,7 +137,7 @@ def _print_trader_details(trader: dict[str, Any], report: _DoctorReport) -> None
                 f"pending_cancels={info.get('pending_cancels', 0)}"
             )
     if not ready:
-        report.warnings.append("交易内核存在尚未完成恢复就绪的账号 (ready=False)")
+        report.record_warning("交易内核存在尚未完成恢复就绪的账号 (ready=False)")
 
 
 def _print_health_details(

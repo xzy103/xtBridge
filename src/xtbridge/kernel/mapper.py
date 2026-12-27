@@ -12,9 +12,33 @@ from __future__ import annotations
 import datetime
 import math
 import re
-from typing import Any
+from typing import Any, TypedDict
 
 from .. import xtconstant as _xtconst
+
+
+class OrderDict(TypedDict):
+    account_type: int
+    account_id: str
+    stock_code: str
+    order_id: int
+    order_sysid: str
+    order_time: int
+    order_type: int
+    order_volume: int
+    price_type: int
+    price: float
+    traded_volume: int
+    traded_price: float
+    order_status: int
+    status_msg: str
+    strategy_name: str
+    order_remark: str
+    direction: int
+    offset_flag: int
+    secu_account: str
+    instrument_name: str
+
 
 INT_SENTINEL = 2_147_483_647
 FLOAT_SENTINEL = 1e100
@@ -239,7 +263,7 @@ def _map_order_type(obj: Any) -> int:
     if op_type in (_xtconst.STOCK_BUY, _xtconst.STOCK_SELL):
         return op_type
     offset = _attr_int(obj, "m_nOffsetFlag", -1)
-    return _OFFSET_TO_ORDER_TYPE.get(offset, op_type if op_type > 0 else 0)
+    return _OFFSET_TO_ORDER_TYPE.get(offset, max(0, op_type))
 
 
 def _extract_xt_tag_strategy_name(order_obj: Any) -> str:
@@ -336,7 +360,7 @@ def map_order(
     order_remark: str | None = None,
     strategy_name: str | None = None,
     price_type: int | None = None,
-) -> dict[str, Any]:
+) -> OrderDict:
     if price_type is None:
         broker_pt = _attr_int(order_obj, "m_nOrderPriceType", -1)
         price_type = BROKER_PRICE_TYPE_TO_MINI.get(broker_pt, broker_pt)

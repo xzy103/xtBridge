@@ -53,8 +53,8 @@
 只需要将原 miniQMT 代码中导包部分的 `xtquant` 替换为 `xtbridge` 即可：
 
 ```python
-# form xtquant import xtdata, xttrader, xxx
-form xtbridge import xtdata, xttrader, xxx
+# from xtquant import xtdata, xttrader, xxx
+from xtbridge import xtdata, xttrader, xxx
 
 # 正常编写 miniQMT 原生代码
 ...

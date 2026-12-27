@@ -147,17 +147,18 @@ class _NativeXtDataProxy(types.ModuleType):
         ):
             return attr
 
-        cached = self._xtbridge_wrapped.get(name)
-        if cached is not None and cached[0] is attr:
-            return cached[1]
+        with self._xtbridge_lock:
+            cached = self._xtbridge_wrapped.get(name)
+            if cached is not None and cached[0] is attr:
+                return cached[1]
 
-        @functools.wraps(attr)
-        def _wrapped(*args: Any, **kwargs: Any) -> Any:
-            self._xtbridge_sync(force_reconnect=False, return_client=False)
-            return attr(*args, **kwargs)
+            @functools.wraps(attr)
+            def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                self._xtbridge_sync(force_reconnect=False, return_client=False)
+                return attr(*args, **kwargs)
 
-        self._xtbridge_wrapped[name] = (attr, _wrapped)
-        return _wrapped
+            self._xtbridge_wrapped[name] = (attr, _wrapped)
+            return _wrapped
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name.startswith("_xtbridge_") or name in _MODULE_META_ATTRS:
