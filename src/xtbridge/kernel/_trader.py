@@ -772,6 +772,28 @@ class _TraderMixin:
         self.logger.info(f"cancel queued (pending sysid) account={account_id} order_id={order_id}")
         self._send_ok(conn, {"order_id": order_id, "order_sysid": "", "queued": True}, close=close)
 
+    @staticmethod
+    def _parse_cancel_order_id(raw_order_id: Any) -> tuple[int, bool]:
+        if raw_order_id is None or not str(raw_order_id).strip():
+            return -1, True
+        parsed_oid = parse_int(raw_order_id)
+        if parsed_oid is None:
+            return -1, False
+        return parsed_oid, True
+
+    @staticmethod
+    def _resolve_cancel_target(
+        reg: OrderRegistry,
+        order_id: int,
+        order_sysid: str,
+    ) -> tuple[int, str, OrderRecord | None]:
+        if not order_sysid and order_id > 0:
+            order_sysid = reg.get_sysid(order_id)
+        if order_id <= 0 and order_sysid:
+            order_id = reg.get_order_id_by_sysid(order_sysid)
+        rec = reg.orders_by_id.get(order_id) if order_id > 0 else None
+        return order_id, order_sysid, rec
+
     def _handle_order_cancel(self, conn: _Conn, body: bytes, *, close: bool) -> None:
         if self._reject_if_read_only(conn, close=close):
             return
@@ -784,23 +806,14 @@ class _TraderMixin:
 
         reg = self.registries[account_id]
         client_req_id = str(req.get("client_req_id", "")).strip()
-        raw_order_id = req.get("order_id")
         order_sysid = str(req.get("order_sysid", "")).strip()
-        order_id = -1
-        if raw_order_id is not None and str(raw_order_id).strip():
-            parsed_oid = parse_int(raw_order_id)
-            if parsed_oid is None:
-                self._send_err(conn, 200, "INVALID_PARAM", "invalid order_id", close=close)
-                return
-            order_id = parsed_oid
+        order_id, valid_oid = self._parse_cancel_order_id(req.get("order_id"))
+        if not valid_oid:
+            self._send_err(conn, 200, "INVALID_PARAM", "invalid order_id", close=close)
+            return
 
         self._ensure_recovered(account_id)
-        if not order_sysid and order_id > 0:
-            order_sysid = reg.get_sysid(order_id)
-        if order_id <= 0 and order_sysid:
-            order_id = reg.get_order_id_by_sysid(order_sysid)
-
-        rec = reg.orders_by_id.get(order_id) if order_id > 0 else None
+        order_id, order_sysid, rec = self._resolve_cancel_target(reg, order_id, order_sysid)
         if rec is not None and rec.order_status in mapper.TERMINAL_ORDER_STATUSES:
             msg = f"order_id {order_id} already terminal (status={rec.order_status})"
             self._emit_cancel_error(
@@ -1090,6 +1103,33 @@ class _TraderMixin:
         for conn in list(self.sse_conns):
             self._close_conn(conn)
 
+    def _expire_single_http_ack(
+        self,
+        account_id: str,
+        order_id: int,
+        waiter: _PendingHttpAck,
+    ) -> None:
+        waiter.conn.waiting_order_key = None
+        rec = self._get_order_record(account_id, order_id)
+        if rec is not None and rec.order_status == _xtconst.ORDER_JUNK:
+            self._send_order_junk_error(
+                waiter.conn,
+                account_id,
+                order_id,
+                waiter.client_req_id,
+                rec.status_msg,
+                close=waiter.close,
+            )
+            return
+        payload = _order_ack_payload(
+            order_id,
+            rec.order_sysid if rec else "",
+            rec.order_status if rec else _xtconst.ORDER_WAIT_REPORTING,
+            wait_timeout=True,
+        )
+        self._record_idempotency_accepted(account_id, waiter.client_req_id, order_id, payload)
+        self._send_ok(waiter.conn, payload, close=waiter.close)
+
     def _expire_http_acks(self, now_mono: float) -> None:
         for order_key, waiters in list(self.pending_http_acks.items()):
             account_id, order_id = order_key
@@ -1097,29 +1137,8 @@ class _TraderMixin:
             for waiter in waiters:
                 if now_mono < waiter.deadline_mono:
                     still_waiting.append(waiter)
-                    continue
-                waiter.conn.waiting_order_key = None
-                rec = self._get_order_record(account_id, order_id)
-                if rec is not None and rec.order_status == _xtconst.ORDER_JUNK:
-                    self._send_order_junk_error(
-                        waiter.conn,
-                        account_id,
-                        order_id,
-                        waiter.client_req_id,
-                        rec.status_msg,
-                        close=waiter.close,
-                    )
                 else:
-                    payload = _order_ack_payload(
-                        order_id,
-                        rec.order_sysid if rec else "",
-                        rec.order_status if rec else _xtconst.ORDER_WAIT_REPORTING,
-                        wait_timeout=True,
-                    )
-                    self._record_idempotency_accepted(
-                        account_id, waiter.client_req_id, order_id, payload
-                    )
-                    self._send_ok(waiter.conn, payload, close=waiter.close)
+                    self._expire_single_http_ack(account_id, order_id, waiter)
             if still_waiting:
                 self.pending_http_acks[order_key] = still_waiting
             else:

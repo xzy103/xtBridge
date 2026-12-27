@@ -602,6 +602,39 @@ class DryRunEnv:
             self._globals["position_callback"](ctx, updated_pos)
         return True
 
+    def _consume_reject_reason(self) -> str | None:
+        if self._reject_once_msg is not None:
+            reason = self._reject_once_msg
+            self._reject_once_msg = None
+            return reason
+        return self._reject_msg
+
+    def _freeze_for_order(
+        self,
+        account_id: str,
+        acct: _SimAccount,
+        code: str,
+        op_type: int,
+        exec_price: float,
+        volume: int,
+    ) -> tuple[float, str | None]:
+        if op_type == _xtconst.STOCK_BUY:
+            need = round(exec_price * volume * (1.0 + self.commission_rate), 2)
+            if acct.m_dAvailable + 1e-6 < need:
+                return 0.0, f"可用资金不足: 需要 {need:.2f}, 可用 {acct.m_dAvailable:.2f}"
+            acct.m_dAvailable = round(acct.m_dAvailable - need, 2)
+            acct.m_dFrozenCash = round(acct.m_dFrozenCash + need, 2)
+            self._recalc_account(account_id)
+            return need, None
+
+        pos = self._positions[account_id].get(code)
+        if pos is None or pos.m_nCanUseVolume < volume:
+            avail_vol = pos.m_nCanUseVolume if pos is not None else 0
+            return 0.0, f"可用持仓不足: 卖出 {volume}, 可用 {avail_vol}"
+        pos.m_nCanUseVolume -= volume
+        pos.m_nFrozenVolume += volume
+        return 0.0, None
+
     def _handle_passorder(
         self,
         op_type: int,
@@ -636,32 +669,18 @@ class DryRunEnv:
             )
             return 0
 
-        reject_reason = self._reject_once_msg or self._reject_msg
-        if self._reject_once_msg is not None:
-            self._reject_once_msg = None
-        if reject_reason is not None:
+        if (reject_reason := self._consume_reject_reason()) is not None:
             return _reject(reject_reason)
 
         acct = self._accounts.get(account_id)
         if acct is None:
             return _reject(f"未知账号: {account_id}")
 
-        frozen_cash = 0.0
-        if op_type == _xtconst.STOCK_BUY:
-            need = round(exec_price * volume * (1.0 + self.commission_rate), 2)
-            if acct.m_dAvailable + 1e-6 < need:
-                return _reject(f"可用资金不足: 需要 {need:.2f}, 可用 {acct.m_dAvailable:.2f}")
-            acct.m_dAvailable = round(acct.m_dAvailable - need, 2)
-            acct.m_dFrozenCash = round(acct.m_dFrozenCash + need, 2)
-            frozen_cash = need
-            self._recalc_account(account_id)
-        else:
-            pos = self._positions[account_id].get(code)
-            if pos is None or pos.m_nCanUseVolume < volume:
-                avail_vol = pos.m_nCanUseVolume if pos is not None else 0
-                return _reject(f"可用持仓不足: 卖出 {volume}, 可用 {avail_vol}")
-            pos.m_nCanUseVolume -= volume
-            pos.m_nFrozenVolume += volume
+        frozen_cash, freeze_err = self._freeze_for_order(
+            account_id, acct, code, op_type, exec_price, volume
+        )
+        if freeze_err is not None:
+            return _reject(freeze_err)
 
         order = self._new_order(
             account_id=account_id,
@@ -884,6 +903,29 @@ class DryRunEnv:
             self.requested_port = self.port
         self._run_on_poll(self._mount_and_init, timeout=5.0)
 
+    def _fill_order_on_poll(
+        self,
+        order_id: int,
+        volume: int | None,
+        price: float | None,
+        account_id: str | None,
+    ) -> bool:
+        if self.server is None:
+            return False
+        target_accts = (account_id,) if account_id else self.account_ids
+        for aid in target_accts:
+            reg = self.server.registries.get(aid)
+            if reg is None or not (sysid := reg.get_sysid(order_id)):
+                continue
+            order = self._find_order(aid, sysid)
+            if order is None:
+                continue
+            rem = order.m_nVolumeTotalOriginal - order.m_nVolumeTraded
+            fill_vol = rem if volume is None else int(volume)
+            fill_px = order._exec_price if price is None else float(price)
+            return self._apply_fill_on_poll(order, fill_vol, fill_px, self.ctx)
+        return False
+
     def fill_order(
         self,
         order_id: int,
@@ -893,25 +935,9 @@ class DryRunEnv:
         account_id: str | None = None,
     ) -> bool:
         """手动撮合指定委托（支持部分成交或全部成交，适用于 ``auto_fill=False`` 场景）。"""
-
-        def _do() -> bool:
-            if self.server is None:
-                return False
-            target_accts = (account_id,) if account_id else self.account_ids
-            for aid in target_accts:
-                reg = self.server.registries.get(aid)
-                if reg is None or not (sysid := reg.get_sysid(order_id)):
-                    continue
-                order = self._find_order(aid, sysid)
-                if order is None:
-                    continue
-                rem = order.m_nVolumeTotalOriginal - order.m_nVolumeTraded
-                fill_vol = rem if volume is None else int(volume)
-                fill_px = order._exec_price if price is None else float(price)
-                return self._apply_fill_on_poll(order, fill_vol, fill_px, self.ctx)
-            return False
-
-        return bool(self._run_on_poll(_do))
+        return bool(
+            self._run_on_poll(lambda: self._fill_order_on_poll(order_id, volume, price, account_id))
+        )
 
     def reject_next_order(self, msg: str = "模拟柜台拒单") -> None:
         """令下一笔提交的委托触发柜台拒单（单次生效）。"""

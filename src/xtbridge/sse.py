@@ -587,6 +587,45 @@ class SseEventConsumer:
                 return None
         return None
 
+    def _merge_reconcile_orders_unlocked(
+        self,
+        account_id: str,
+        orders_sorted: list[dict[str, Any]],
+        *,
+        emit_missing: bool,
+    ) -> list[XtOrder]:
+        orders_to_emit: list[XtOrder] = []
+        for item in orders_sorted:
+            oid = int(item.get("order_id", -1))
+            if oid <= 0:
+                continue
+            acct = str(item.get("account_id", "")).strip() or account_id
+            sig = _order_sig(item)
+            key = (acct, oid)
+            if emit_missing and self._known_orders.get(key) != sig:
+                orders_to_emit.append(XtOrder.from_dict(item))
+            self._known_orders[key] = sig
+        return orders_to_emit
+
+    def _merge_reconcile_trades_unlocked(
+        self,
+        account_id: str,
+        trades_sorted: list[dict[str, Any]],
+        *,
+        emit_missing: bool,
+    ) -> list[XtTrade]:
+        trades_to_emit: list[XtTrade] = []
+        for item in trades_sorted:
+            tid = str(item.get("traded_id", ""))
+            if not tid:
+                continue
+            acct = str(item.get("account_id", "")).strip() or account_id
+            tkey = (acct, tid)
+            if emit_missing and tkey not in self._known_trades:
+                trades_to_emit.append(XtTrade.from_dict(item))
+            self._known_trades.add(tkey)
+        return trades_to_emit
+
     def _reconcile_account(self, account_id: str, *, emit_missing: bool) -> bool:
         snapshot = self._fetch_reconcile_snapshot(account_id, require_ready=emit_missing)
         if snapshot is None:
@@ -602,32 +641,14 @@ class SseEventConsumer:
             key=lambda item: (int(item.get("traded_time", 0)), str(item.get("traded_id", ""))),
         )
 
-        orders_to_emit: list[XtOrder] = []
-        trades_to_emit: list[XtTrade] = []
-
         with self._state_lock:
             self._maybe_reset_baseline_unlocked()
-            for item in orders_sorted:
-                oid = int(item.get("order_id", -1))
-                if oid <= 0:
-                    continue
-                acct = str(item.get("account_id", "")).strip() or account_id
-                sig = _order_sig(item)
-                key = (acct, oid)
-                if emit_missing and self._known_orders.get(key) != sig:
-                    orders_to_emit.append(XtOrder.from_dict(item))
-                self._known_orders[key] = sig
-
-            for item in trades_sorted:
-                tid = str(item.get("traded_id", ""))
-                if not tid:
-                    continue
-                acct = str(item.get("account_id", "")).strip() or account_id
-                tkey = (acct, tid)
-                if emit_missing and tkey not in self._known_trades:
-                    trades_to_emit.append(XtTrade.from_dict(item))
-                self._known_trades.add(tkey)
-
+            orders_to_emit = self._merge_reconcile_orders_unlocked(
+                account_id, orders_sorted, emit_missing=emit_missing
+            )
+            trades_to_emit = self._merge_reconcile_trades_unlocked(
+                account_id, trades_sorted, emit_missing=emit_missing
+            )
             self._initialized_accounts.add(account_id)
 
         for order in orders_to_emit:

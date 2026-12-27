@@ -268,6 +268,29 @@ def _normalize_source_text(code: str) -> str:
     return code.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _normalize_source_item(clean_name: str, item: Any) -> tuple[str, str]:
+    if isinstance(item, str):
+        return f"{clean_name}.py", _normalize_source_text(item)
+    if isinstance(item, dict):
+        code = item.get("code")
+        if not isinstance(code, str):
+            raise ValueError(f"module {clean_name!r} missing string 'code'")
+        filepath = str(item.get("path") or f"{clean_name}.py")
+        return filepath, _normalize_source_text(code)
+    raise ValueError(f"invalid module payload for {clean_name!r}")
+
+
+def _resolve_entry_module(sources: SourceMap, entry: str) -> str:
+    entry_mod = entry.strip()
+    if not entry_mod:
+        if len(sources) == 1:
+            return next(iter(sources))
+        raise ValueError("entry module is required when deploying multiple files")
+    if entry_mod not in sources:
+        raise ValueError(f"entry module {entry_mod!r} not found in files")
+    return entry_mod
+
+
 def _normalize_sources(
     raw_files: dict[str, Any],
     entry: str,
@@ -278,26 +301,8 @@ def _normalize_sources(
         clean_name = str(mod_name).strip()
         if not clean_name:
             raise ValueError("module name must be non-empty")
-        if isinstance(item, str):
-            sources[clean_name] = (f"{clean_name}.py", _normalize_source_text(item))
-        elif isinstance(item, dict):
-            code = item.get("code")
-            if not isinstance(code, str):
-                raise ValueError(f"module {clean_name!r} missing string 'code'")
-            filepath = str(item.get("path") or f"{clean_name}.py")
-            sources[clean_name] = (filepath, _normalize_source_text(code))
-        else:
-            raise ValueError(f"invalid module payload for {clean_name!r}")
-
-    entry_mod = entry.strip()
-    if not entry_mod:
-        if len(sources) == 1:
-            entry_mod = next(iter(sources))
-        else:
-            raise ValueError("entry module is required when deploying multiple files")
-    if entry_mod not in sources:
-        raise ValueError(f"entry module {entry_mod!r} not found in files")
-    return sources, entry_mod
+        sources[clean_name] = _normalize_source_item(clean_name, item)
+    return sources, _resolve_entry_module(sources, entry)
 
 
 def _resolve_relative_module(name: str, package: str, level: int) -> str:
@@ -391,6 +396,22 @@ class _VirtualModuleLoader:
         assert top_mod is not None
         return top_mod
 
+    def _is_virtual_target(self, target: str) -> bool:
+        return target in self._gen.sources or self._is_virtual_package(target)
+
+    def _preload_fromlist(
+        self,
+        target: str,
+        target_mod: types.ModuleType,
+        fromlist: tuple[str, ...] | list[str],
+    ) -> None:
+        for attr in fromlist:
+            if attr == "*" or hasattr(target_mod, attr):
+                continue
+            sub_name = f"{target}.{attr}"
+            if self._is_virtual_target(sub_name):
+                self._ensure_chain(sub_name)
+
     def import_module(
         self,
         name: str,
@@ -408,7 +429,7 @@ class _VirtualModuleLoader:
         pkg = str((globals_dict or {}).get("__package__") or "")
         target = _resolve_relative_module(name, pkg, level) if level > 0 else name
 
-        if target not in self._gen.sources and not self._is_virtual_package(target):
+        if not self._is_virtual_target(target):
             return self._orig_import(name, globals_dict, locals_dict, fromlist, level)
 
         top_mod = self._ensure_chain(target)
@@ -416,12 +437,7 @@ class _VirtualModuleLoader:
         if not fromlist:
             return top_mod if level == 0 else target_mod
 
-        for attr in fromlist:
-            if attr == "*" or hasattr(target_mod, attr):
-                continue
-            sub_name = f"{target}.{attr}"
-            if sub_name in self._gen.sources or self._is_virtual_package(sub_name):
-                self._ensure_chain(sub_name)
+        self._preload_fromlist(target, target_mod, fromlist)
         return target_mod
 
 

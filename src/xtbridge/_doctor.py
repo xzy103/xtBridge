@@ -8,7 +8,7 @@ import socket
 import sys
 import time
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import __version__
 from ._config import DEFAULT_NATIVE_DATA_PORT, get_config, is_loopback_ip
@@ -256,6 +256,38 @@ def _check_remote_data_channel(
         report.warn("交易与行情配置指向了同一个内核实例 (boot_id 相同)")
 
 
+class _DoctorOptions(NamedTuple):
+    ip: str
+    trade_port: int
+    data_port: int | None
+    token: str
+    timeout: float
+
+
+def _resolve_doctor_options(ns: argparse.Namespace) -> _DoctorOptions:
+    base_cfg = get_config()
+    raw_ip = ns.ip.strip() if isinstance(ns.ip, str) else ""
+    return _DoctorOptions(
+        ip=raw_ip or base_cfg.ip,
+        trade_port=ns.trade_port if ns.trade_port is not None else base_cfg.trade_port,
+        data_port=ns.data_port if ns.data_port is not None else base_cfg.data_port,
+        token=ns.token if ns.token is not None else base_cfg.token,
+        timeout=max(0.5, float(ns.timeout)),
+    )
+
+
+def _print_doctor_header(opts: _DoctorOptions, report: _DoctorReport) -> None:
+    data_port_label = opts.data_port if opts.data_port is not None else "auto"
+    token_label = "***" if opts.token else "(未设置)"
+    print(f"xtBridge Doctor v{__version__} (platform={sys.platform})")
+    print(
+        f"配置摘要: ip={opts.ip} trade_port={opts.trade_port} "
+        f"data_port={data_port_label} token={token_label}"
+    )
+    if not is_loopback_ip(opts.ip) and not opts.token:
+        report.warn(f"目标为非本机地址 ({opts.ip}) 但未配置 token，跨机实盘强烈建议开启鉴权")
+
+
 def run_doctor(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     try:
@@ -263,40 +295,24 @@ def run_doctor(argv: Sequence[str] | None = None) -> int:
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
-    base_cfg = get_config()
-    raw_ip = ns.ip.strip() if isinstance(ns.ip, str) else ""
-    eff_ip = raw_ip or base_cfg.ip
-    eff_trade_port = ns.trade_port if ns.trade_port is not None else base_cfg.trade_port
-    eff_data_port = ns.data_port if ns.data_port is not None else base_cfg.data_port
-    eff_token = ns.token if ns.token is not None else base_cfg.token
-    timeout = max(0.5, float(ns.timeout))
-
+    opts = _resolve_doctor_options(ns)
     report = _DoctorReport()
-
-    print(f"xtBridge Doctor v{__version__} (platform={sys.platform})")
-    print(
-        f"配置摘要: ip={eff_ip} trade_port={eff_trade_port} "
-        f"data_port={eff_data_port if eff_data_port is not None else 'auto'} "
-        f"token={'***' if eff_token else '(未设置)'}"
-    )
-
-    if not is_loopback_ip(eff_ip) and not eff_token:
-        report.warn(f"目标为非本机地址 ({eff_ip}) 但未配置 token，跨机实盘强烈建议开启鉴权")
+    _print_doctor_header(opts, report)
 
     trade_boot_id = _check_trade_kernel(
-        eff_ip, eff_trade_port, token=eff_token, timeout=timeout, report=report
+        opts.ip, opts.trade_port, token=opts.token, timeout=opts.timeout, report=report
     )
 
     print("\n[2/2] 检查行情通道")
     if sys.platform == "win32":
-        _check_windows_data_channel(eff_ip, eff_data_port, timeout=timeout, report=report)
+        _check_windows_data_channel(opts.ip, opts.data_port, timeout=opts.timeout, report=report)
     else:
         _check_remote_data_channel(
-            eff_ip,
-            eff_trade_port,
-            eff_data_port,
-            token=eff_token,
-            timeout=timeout,
+            opts.ip,
+            opts.trade_port,
+            opts.data_port,
+            token=opts.token,
+            timeout=opts.timeout,
             trade_boot_id=trade_boot_id,
             report=report,
         )

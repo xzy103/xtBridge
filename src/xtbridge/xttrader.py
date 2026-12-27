@@ -764,6 +764,39 @@ class XtQuantTrader:
         with contextlib.suppress(RuntimeError):
             executor.submit(self._invoke_cb_safe, handler, *args, label=label)
 
+    def _deliver_async_response(
+        self,
+        response: Any,
+        client_req_id: str,
+        *,
+        cb_method: str,
+        pending: set[str],
+        queued_map: dict[str, list[tuple[str, Any]]],
+        resp_exec: ThreadPoolExecutor,
+    ) -> None:
+        cb = self.callback
+        if cb is not None:
+            self._invoke_cb_safe(getattr(cb, cb_method), response, label=cb_method)
+
+        with self._async_order_lock:
+            pending.discard(client_req_id)
+            queued = queued_map.pop(client_req_id, [])
+            if not queued or cb is None:
+                return
+            inline = resp_exec is self.executor
+            if not inline:
+                for ev_name, ev_data in queued:
+                    self._submit_cb(
+                        self.executor,
+                        getattr(cb, _ARG_CALLBACKS[ev_name]),
+                        ev_data,
+                        label=ev_name,
+                    )
+                return
+
+        for ev_name, ev_data in queued:
+            self._invoke_cb_safe(getattr(cb, _ARG_CALLBACKS[ev_name]), ev_data, label=ev_name)
+
     def _dispatch_async_response(
         self,
         response: Any,
@@ -778,35 +811,16 @@ class XtQuantTrader:
             self._clear_pending(pending, queued_map, client_req_id)
             return
 
-        def _deliver() -> None:
-            cb = self.callback
-            if cb is not None:
-                self._invoke_cb_safe(getattr(cb, cb_method), response, label=cb_method)
-
-            inline_events: list[tuple[str, Any]] = []
-            with self._async_order_lock:
-                pending.discard(client_req_id)
-                queued = queued_map.pop(client_req_id, [])
-                if queued and cb is not None:
-                    if resp_exec is self.executor:
-                        inline_events = queued
-                    else:
-                        for ev_name, ev_data in queued:
-                            self._submit_cb(
-                                self.executor,
-                                getattr(cb, _ARG_CALLBACKS[ev_name]),
-                                ev_data,
-                                label=ev_name,
-                            )
-
-            if inline_events and cb is not None:
-                for ev_name, ev_data in inline_events:
-                    self._invoke_cb_safe(
-                        getattr(cb, _ARG_CALLBACKS[ev_name]), ev_data, label=ev_name
-                    )
-
         try:
-            resp_exec.submit(_deliver)
+            resp_exec.submit(
+                self._deliver_async_response,
+                response,
+                client_req_id,
+                cb_method=cb_method,
+                pending=pending,
+                queued_map=queued_map,
+                resp_exec=resp_exec,
+            )
         except RuntimeError:
             self._clear_pending(pending, queued_map, client_req_id)
 

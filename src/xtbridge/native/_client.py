@@ -143,20 +143,28 @@ def _path_to_module_name(root: pathlib.Path, file_path: pathlib.Path) -> str:
     return ".".join(parts)
 
 
+def _resolve_explicit_entry(
+    root: pathlib.Path,
+    files: dict[str, dict[str, str]],
+    entry: str,
+) -> str:
+    raw = entry.strip()
+    if raw in files:
+        return raw
+    candidate = (root / raw).resolve()
+    if candidate.is_file() and candidate.suffix == ".py":
+        mod = _path_to_module_name(root, candidate)
+        if mod in files:
+            return mod
+    cleaned = raw.removesuffix(".py").replace("\\", "/").strip("/").replace("/", ".")
+    if cleaned in files:
+        return cleaned
+    raise ValueError(f"入口模块或文件 {entry!r} 不在目标目录中（可选: {sorted(files)}）")
+
+
 def _infer_entry_module(root: pathlib.Path, files: dict[str, dict[str, str]], entry: str) -> str:
     if entry.strip():
-        raw = entry.strip()
-        if raw in files:
-            return raw
-        candidate = (root / raw).resolve()
-        if candidate.is_file() and candidate.suffix == ".py":
-            mod = _path_to_module_name(root, candidate)
-            if mod in files:
-                return mod
-        cleaned = raw.removesuffix(".py").replace("\\", "/").strip("/").replace("/", ".")
-        if cleaned in files:
-            return cleaned
-        raise ValueError(f"入口模块或文件 {entry!r} 不在目标目录中（可选: {sorted(files)}）")
+        return _resolve_explicit_entry(root, files, entry)
 
     for preferred in ("main", "strategy"):
         if preferred in files:

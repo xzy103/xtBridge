@@ -15,6 +15,7 @@ uv sync
 uv run ruff check src tests
 uv run ruff format --check src tests
 uv run ty check src tests
+uv run complexipy
 uv run pytest -n auto --maxprocesses=8 -v
 ```
 

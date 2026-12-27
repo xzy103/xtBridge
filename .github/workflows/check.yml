@@ -31,5 +31,8 @@ jobs:
       - name: Type check
         run: uv run --no-sync ty check src tests
 
+      - name: Complexity check
+        run: uv run --no-sync complexipy
+
       - name: Run tests
         run: uv run --no-sync pytest -n auto --maxprocesses=8 -v

@@ -335,42 +335,46 @@ class XtDataService:
                 return True
             return False
 
+    def _handle_worker_task(self, task: DataTask) -> None:
+        match task.action:
+            case "_prewarm":
+                try:
+                    self._load_xtdata()
+                except Exception as exc:
+                    self.logger.error(f"xtdata prewarm failed: {exc}")
+                return
+            case "_cleanup_client":
+                self._do_cleanup_client(str(task.params.get("client_id", "")))
+                return
+
+        if task.req_id > 0 and self._consume_cancelled(task.req_id):
+            self.logger.warning(
+                f"xtdata skipped cancelled queued task req_id={task.req_id} action={task.action}"
+            )
+            return
+        if self._closed:
+            return
+
+        t0 = time.perf_counter()
+        res = self._execute_task(task)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if elapsed_ms >= SLOW_TASK_WARN_MS:
+            self.logger.warning(
+                f"slow xtdata task req_id={task.req_id} action={task.action} "
+                f"elapsed_ms={elapsed_ms} api_ms={res.api_ms} encode_ms={res.encode_ms}"
+            )
+        if task.req_id > 0:
+            with self._lock:
+                self._cancelled_reqs.discard(task.req_id)
+            self._done_queue.put(replace(res, action=task.action, elapsed_ms=elapsed_ms))
+
     def _worker_loop(self) -> None:
         try:
-            while True:
+            while not self._closed:
                 task = self._req_queue.get()
                 if task is None or self._closed:
                     break
-                match task.action:
-                    case "_prewarm":
-                        try:
-                            self._load_xtdata()
-                        except Exception as exc:
-                            self.logger.error(f"xtdata prewarm failed: {exc}")
-                        continue
-                    case "_cleanup_client":
-                        self._do_cleanup_client(str(task.params.get("client_id", "")))
-                        continue
-                if task.req_id > 0 and self._consume_cancelled(task.req_id):
-                    self.logger.warning(
-                        f"xtdata skipped cancelled queued task req_id={task.req_id} "
-                        f"action={task.action}"
-                    )
-                    continue
-                if self._closed:
-                    break
-                t0 = time.perf_counter()
-                res = self._execute_task(task)
-                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                if elapsed_ms >= SLOW_TASK_WARN_MS:
-                    self.logger.warning(
-                        f"slow xtdata task req_id={task.req_id} action={task.action} "
-                        f"elapsed_ms={elapsed_ms} api_ms={res.api_ms} encode_ms={res.encode_ms}"
-                    )
-                if task.req_id > 0:
-                    with self._lock:
-                        self._cancelled_reqs.discard(task.req_id)
-                    self._done_queue.put(replace(res, action=task.action, elapsed_ms=elapsed_ms))
+                self._handle_worker_task(task)
         finally:
             self._cleanup_all_subs()
 
