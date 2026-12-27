@@ -7,27 +7,25 @@ on:
 permissions: {}
 
 jobs:
-  check:
-    permissions:
-      contents: read
-    uses: ./.github/workflows/check.yml
-
-  build:
-    name: Build distributions
-    needs: check
+  verify:
+    name: Verify release target and version
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v10.4.2
         with:
-          python-version: "3.12"
-          enable-cache: false
+          fetch-depth: 0
+
+      - name: Verify release commit is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::发布标签指向的提交不在 main 分支历史中，请先合并到 main 再发布。"
+            exit 1
+          fi
 
       - name: Verify tag matches package version
         env:
@@ -45,62 +43,20 @@ jobs:
           assert tag == proj_ver == init_ver, f"版本不一致: tag={tag}, pyproject={proj_ver}, __init__={init_ver}"
           PY
 
-      - name: Build sdist and wheel
-        run: uv build
+  check:
+    needs: verify
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check.yml
 
-      - name: Smoke-test built wheel with dry-run
-        run: |
-          uv run --isolated --no-project --with dist/*.whl python - <<'PY'
-          import importlib.resources
-          import time
-          import xtbridge
-          import xtbridge.kernel
-          from xtbridge import _bootstrap, xtconstant, xtdata
-          from xtbridge.xttrader import XtQuantTrader
-          from xtbridge.xttype import StockAccount
-
-          assert xtbridge.__version__
-          assert importlib.resources.files("xtbridge").joinpath("py.typed").is_file()
-
-          with xtbridge.dry_run(
-              account_id="8880001",
-              cash=100_000.0,
-              prices={"600000.SH": 10.0},
-              auto_fill=True,
-          ) as env:
-              trader = XtQuantTrader("", session=1)
-              trader.start()
-              try:
-                  assert trader.connect() == 0
-                  acc = StockAccount("8880001")
-                  oid = trader.order_stock(
-                      acc, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
-                  )
-                  assert oid > 0
-                  deadline = time.monotonic() + 3.0
-                  while time.monotonic() < deadline and not trader.query_stock_positions(acc):
-                      time.sleep(0.02)
-                  pos = trader.query_stock_position(acc, "600000.SH")
-                  assert pos is not None and pos.volume == 100
-
-                  xtdata.enable_hello = False
-                  ticks = xtdata.get_full_tick(["600000.SH"])
-                  assert ticks["600000.SH"]["lastPrice"] == 10.0
-                  bars = xtdata.get_market_data_ex(["close"], ["600000.SH"], period="1d", count=2)
-                  assert len(bars["600000.SH"]) == 2
-
-                  assert _bootstrap.main(["doctor", "--trade-port", str(env.port)]) == 0
-              finally:
-                  trader.stop()
-
-          print("Wheel dry-run smoke test passed:", xtbridge.__version__)
-          PY
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: pypi-distributions
-          path: dist/
+  build:
+    needs: check
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      enable-cache: false
+      upload-artifact: true
 
   publish:
     name: Publish to PyPI
