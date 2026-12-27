@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from . import native
     from .dry_run import DryRunEnv, dry_run
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 __all__ = [
     "BridgeConfig",
     "DryRunEnv",
