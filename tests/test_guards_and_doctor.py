@@ -134,7 +134,10 @@ def test_cancel_error_callback_emits_sse_and_preserves_async_order() -> None:
         assert cb.cancel_errors[1].error_msg == "重复撤单"
 
 
-def test_allowed_ips_bind_policy_and_dual_side_insecure_warnings() -> None:
+def test_allowed_ips_bind_policy_and_dual_side_insecure_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("WARNING", logger="xtbridge")
     # 1. 默认 ALLOWED_IPS=["127.0.0.1"] 仅本机可连，不触发不安全告警
     with MockQmtKernel() as k_local:
         assert k_local.server is not None
@@ -178,6 +181,9 @@ def test_allowed_ips_bind_policy_and_dual_side_insecure_warnings() -> None:
 
     with _assert_no_warning("非本机地址"):
         xtbridge.connect(ip="192.168.1.88", trade_port=18766, token="tok")
+
+    # 统一由 RuntimeWarning 输出，不再额外通过 logging 重复打印同一条安全警告
+    assert not [r for r in caplog.records if "安全警告" in r.getMessage()]
 
 
 def test_host_and_origin_header_protection() -> None:

@@ -374,7 +374,6 @@ class NativeClient:
                 f"安全警告: xtbridge.native 目标为非本机地址 ({self.config.ip}) 且未配置 token，"
                 "跨机访问强烈建议在内核与客户端同时配置 token。"
             ),
-            log=logger,
             stacklevel=3,
         )
         self._http = BridgeHttpClient(

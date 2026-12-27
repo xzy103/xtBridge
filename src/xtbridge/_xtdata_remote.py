@@ -1176,7 +1176,6 @@ class RemoteXtData:
                 f"sample={codes[:3]})，全市场高频推送可能造成较高带宽与序列化压力，"
                 "建议缩小标的列表或使用独立纯行情大 QMT 实例。"
             )
-            logger.warning(msg)
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return self._register_sub(
             kind="whole_quote",

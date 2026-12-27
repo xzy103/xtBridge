@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import logging
 import threading
 import warnings
-
-logger = logging.getLogger("xtbridge")
 
 _LOCK = threading.Lock()
 _INSECURE_WARNED_BOOT_IDS: set[str] = set()
@@ -27,7 +24,6 @@ def warn_insecure_open(boot_id: str, base_url: str) -> None:
             return
         _INSECURE_WARNED_BOOT_IDS.add(key)
     msg = INSECURE_OPEN_WARNING_TEMPLATE.format(base_url=base_url, boot_id=boot_id or "<unknown>")
-    logger.warning(msg)
     warnings.warn(msg, RuntimeWarning, stacklevel=4)
 
 
