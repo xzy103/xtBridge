@@ -11,17 +11,12 @@ from collections.abc import Sequence
 BOOTSTRAP_SCRIPT = r"""#coding:gbk
 
 # --------------- 配置区 ---------------
-ACCOUNT_IDS = ["你的资金账号"]  # 股票资金账号列表，支持多账号如 ["8880001", "8880002"]；纯行情实例留空 []
-XTBRIDGE_VERSION = "latest"    # "" 或 "latest" 每次启动拉取最新；指定版本如 "0.1.0" 已匹配则跳过拉取
-PORT = 18766                   # 交易实例默认 18766；独立行情实例建议改为 18767
-API_TOKEN = ""                 # 默认留空不鉴权；跨机实盘建议设为强随机令牌
-ALLOWED_IPS = []               # 允许连接的 IP 列表；[] 仅本机，["0.0.0.0"] 不限制
+ACCOUNT_IDS = ["你的资金账号"]  # 股票资金账号列表，支持多账号
+XTBRIDGE_VERSION = "latest"    # "latest" 每次启动拉取最新；指定版本如 "0.1.0" 已匹配则跳过拉取
+PORT = 18766                   # 监听端口；同一大 QMT 内可并行多个内核实例 PORT 不能相同
+API_TOKEN = ""                 # 默认留空不鉴权；跨机访问强烈建议设为强随机令牌
+ALLOWED_IPS = ["127.0.0.1"]    # 允许连接的 IP 列表；默认仅本机，["0.0.0.0"] 不限制，不能为空
 READ_ONLY = False              # 只读模式：True 时禁止报单与撤单
-# 轻量风控闸门（0 表示不限制）
-MAX_ORDER_VALUE = 0.0          # 单笔下单金额上限（元），如 50000.0
-MAX_ORDER_VOLUME = 0           # 单笔下单股数上限，如 10000
-MAX_ORDERS_PER_MINUTE = 0      # 每分钟下单次数上限，如 30
-MAX_ORDERS_PER_DAY = 0         # 当日下单总次数上限，如 500
 # -------------------------------------
 
 try:
@@ -29,8 +24,11 @@ try:
     _just_installed = False
 except ModuleNotFoundError:
     import importlib, os, subprocess, sys
+    _ver = XTBRIDGE_VERSION.strip() if isinstance(XTBRIDGE_VERSION, str) else ""
+    if not _ver:
+        raise ValueError('XTBRIDGE_VERSION 不能为空，请设为 "latest" 或具体版本号（如 "0.1.0"）')
     _py = os.path.join(os.path.dirname(sys.executable), "python312", "python.exe")
-    _spec = "xtbridge[kernel]" if XTBRIDGE_VERSION in ("", "latest") else f"xtbridge[kernel]=={XTBRIDGE_VERSION}"
+    _spec = "xtbridge[kernel]" if _ver == "latest" else f"xtbridge[kernel]=={_ver}"
     _res = subprocess.run(
         [_py, "-m", "pip", "install", "--no-deps", "-i", "https://pypi.tuna.tsinghua.edu.cn/simple", _spec],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -50,16 +48,12 @@ _k.mount(
     token=API_TOKEN,
     allowed_ips=ALLOWED_IPS,
     read_only=READ_ONLY,
-    max_order_value=MAX_ORDER_VALUE,
-    max_order_volume=MAX_ORDER_VOLUME,
-    max_orders_per_minute=MAX_ORDERS_PER_MINUTE,
-    max_orders_per_day=MAX_ORDERS_PER_DAY,
     skip_upgrade=_just_installed,
 )
 """
 
 
-def print_bootstrap() -> None:
+def _print_bootstrap() -> None:
     """打印大 QMT 内核引导脚本内容与粘贴指引。"""
     print(
         "请复制以下内容，粘贴到大 QMT 新建的空白 Python 策略中。\n"
@@ -80,11 +74,11 @@ _CLI_USAGE = (
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI 入口：``xtbridge bootstrap`` / ``xtbridge doctor`` / ``xtbridge dry-run``。"""
+    """CLI 入口：``xtbridge bootstrap`` / ``doctor`` / ``dry-run``。"""
     args = list(sys.argv[1:] if argv is None else argv)
     match args:
         case [] | ["bootstrap"]:
-            print_bootstrap()
+            _print_bootstrap()
             return 0
         case ["doctor", *rest]:
             from ._doctor import run_doctor

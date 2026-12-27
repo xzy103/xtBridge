@@ -8,13 +8,13 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from ._bootstrap import print_bootstrap
 from ._config import BridgeConfig, connect, get_config
 
 if TYPE_CHECKING:
+    from . import native
     from .dry_run import DryRunEnv, dry_run
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 __all__ = [
     "BridgeConfig",
     "DryRunEnv",
@@ -22,15 +22,15 @@ __all__ = [
     "connect",
     "dry_run",
     "get_config",
-    "print_bootstrap",
+    "native",
     "xtdata",
 ]
 
 
 def __getattr__(name: str) -> Any:
-    if name == "xtdata":
-        module = importlib.import_module("xtbridge.xtdata")
-        globals()["xtdata"] = module
+    if name in ("xtdata", "native"):
+        module = importlib.import_module(f"xtbridge.{name}")
+        globals()[name] = module
         return module
     if name in ("dry_run", "DryRunEnv"):
         module = importlib.import_module("xtbridge.dry_run")

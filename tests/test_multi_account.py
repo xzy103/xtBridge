@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import sys
 import time
 from typing import Any
 
@@ -174,8 +175,10 @@ def test_sse_account_id_filtering_and_invalid_filter_rejection() -> None:
 
 
 def test_independent_account_recovery_and_scoped_cancel_all(
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setattr(sys, "platform", "linux")
     kernel = MockQmtKernel(
         account_ids=("8880001", "8880002"),
         initial_status="登录中",

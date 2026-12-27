@@ -18,18 +18,27 @@ import sys
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from ._http import DEFAULT_ALLOWED_IPS, normalize_account_ids, normalize_allowed_ips
+from .pull_runner import PullRunner, install_qmt_callbacks, mount_pull
 from .server import (
     SSE_BUFFER_MAX_EVENTS,
     SSE_HEARTBEAT_SEC,
     KernelConfig,
     KernelServer,
-    _normalize_account_ids,
 )
 
 RUNTIMES_ATTR = "_xtbridge_runtimes"
 DEFAULT_MIRROR_URL = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
-__all__ = ["RUNTIMES_ATTR", "KernelConfig", "KernelServer", "create_kernel", "mount"]
+__all__ = [
+    "RUNTIMES_ATTR",
+    "KernelConfig",
+    "KernelServer",
+    "PullRunner",
+    "create_kernel",
+    "mount",
+    "mount_pull",
+]
 
 
 def _resolve_qmt_python() -> str:
@@ -78,6 +87,12 @@ def _installed_version() -> str:
     return str(getattr(pkg, "__version__", ""))
 
 
+def _normalize_target_version(target_version: str) -> str:
+    if not isinstance(target_version, str) or not (want := target_version.strip()):
+        raise ValueError('XTBRIDGE_VERSION 不能为空，请设为 "latest" 或具体版本号（如 "0.1.0"）')
+    return want
+
+
 def _sync_version_if_needed(
     target_version: str,
     *,
@@ -88,8 +103,8 @@ def _sync_version_if_needed(
     """按引导壳指定的版本策略执行重载或 pip 升级，返回目标 ``xtbridge.kernel`` 模块。"""
     runtimes = _get_runtimes()
     has_other_active = any(p != own_port and not srv.closed for p, srv in runtimes.items())
-    want = target_version.strip()
-    is_pinned = bool(want and want != "latest")
+    want = _normalize_target_version(target_version)
+    is_pinned = want != "latest"
 
     if has_other_active:
         installed_ver = _installed_version()
@@ -160,12 +175,8 @@ def create_kernel(
     account_ids: str | Iterable[str] = (),
     port: int = 18766,
     token: str = "",
-    allowed_ips: Iterable[str] = (),
+    allowed_ips: Iterable[str] = DEFAULT_ALLOWED_IPS,
     read_only: bool = False,
-    max_order_value: float = 0.0,
-    max_order_volume: int = 0,
-    max_orders_per_minute: int = 0,
-    max_orders_per_day: int = 0,
     poll_interval: str = "10nMilliSecond",
     pending_cancel_timeout: float = 10.0,
     sse_heartbeat_sec: float = SSE_HEARTBEAT_SEC,
@@ -177,20 +188,17 @@ def create_kernel(
     xtdata_provider: Callable[[], Any] | None = None,
     now_fn: Callable[[], float] | None = None,
     datetime_fn: Callable[[], datetime.datetime] | None = None,
+    qmt_globals_snapshot: dict[str, Any] | None = None,
 ) -> KernelServer:
     """直接从策略全局命名空间提取内置 API 并创建 ``KernelServer`` 实例。"""
-    accts = _normalize_account_ids(account_ids)
-    ips = frozenset(ip.strip() for ip in allowed_ips if ip and ip.strip())
+    accts = normalize_account_ids(account_ids)
+    ips = normalize_allowed_ips(allowed_ips)
     config = KernelConfig(
         account_ids=accts,
         port=port,
         token=token,
         allowed_ips=ips,
         read_only=bool(read_only),
-        max_order_value=max(0.0, float(max_order_value)),
-        max_order_volume=max(0, int(max_order_volume)),
-        max_orders_per_minute=max(0, int(max_orders_per_minute)),
-        max_orders_per_day=max(0, int(max_orders_per_day)),
         poll_interval=poll_interval,
         pending_cancel_timeout=pending_cancel_timeout,
         sse_heartbeat_sec=sse_heartbeat_sec,
@@ -200,30 +208,46 @@ def create_kernel(
         audit_log_dir=audit_log_dir,
         audit_echo=audit_echo,
     )
+    snapshot = dict(target_globals) if qmt_globals_snapshot is None else qmt_globals_snapshot
     return KernelServer(
         config,
-        passorder_fn=target_globals.get("passorder"),
-        cancel_fn=target_globals.get("cancel"),
-        get_trade_detail_data_fn=target_globals.get("get_trade_detail_data"),
+        passorder_fn=snapshot.get("passorder"),
+        cancel_fn=snapshot.get("cancel"),
+        get_trade_detail_data_fn=snapshot.get("get_trade_detail_data"),
         xtdata_provider=xtdata_provider,
         now_fn=now_fn,
         datetime_fn=datetime_fn,
+        target_globals=target_globals,
+        qmt_globals_snapshot=snapshot,
     )
+
+
+def _resolve_backtest_pull_url(
+    pull_url: str,
+    allowed_ips: Iterable[str],
+    port: int,
+) -> str:
+    if pull_url.strip():
+        return pull_url.strip().rstrip("/")
+    concrete_ips = [
+        cleaned
+        for ip in allowed_ips
+        if (cleaned := str(ip).strip()) and cleaned not in ("0.0.0.0", "127.0.0.1")
+    ]
+    host = concrete_ips[0] if len(concrete_ips) == 1 else "127.0.0.1"
+    return f"http://{host}:{port}"
 
 
 def mount(
     target_globals: dict[str, Any],
     *,
     account_ids: str | Iterable[str] = (),
-    version: str = "",
+    version: str = "latest",
     port: int = 18766,
     token: str = "",
-    allowed_ips: Iterable[str] = (),
+    allowed_ips: Iterable[str] = DEFAULT_ALLOWED_IPS,
     read_only: bool = False,
-    max_order_value: float = 0.0,
-    max_order_volume: int = 0,
-    max_orders_per_minute: int = 0,
-    max_orders_per_day: int = 0,
+    pull_url: str = "",
     poll_interval: str = "10nMilliSecond",
     pending_cancel_timeout: float = 10.0,
     sse_heartbeat_sec: float = SSE_HEARTBEAT_SEC,
@@ -239,21 +263,21 @@ def mount(
     datetime_fn: Callable[[], datetime.datetime] | None = None,
     _reloaded: bool = False,
 ) -> None:
-    """将 xtbridge 内核生命周期与回调入口挂载到大 QMT 策略全局命名空间。
+    """将统一 xtbridge 内核生命周期与回调入口挂载到大 QMT 策略全局命名空间。
 
-    ``account_ids`` 非空时同时具备交易与按需行情能力；留空时为独立纯行情实例。
+    不区分交易/数据/热重载内核角色，具体用途由调用方决定（不同实例只需保证 PORT 不冲突）：
+    - 实盘/模拟盘（``do_back_test=False``）：启动统一 HTTP/SSE 内核服务，同时支持交易、行情与热重载
+    - 模型研究/历史回测（``do_back_test=True``）：自动切换至 Pull 模式，启动时拉取外部最新策略执行
     """
-    accts = _normalize_account_ids(account_ids)
+    want_version = _normalize_target_version(version)
+    accts = normalize_account_ids(account_ids)
+    ips_tuple = tuple(sorted(normalize_allowed_ips(allowed_ips)))
     kernel_kwargs: dict[str, Any] = {
         "account_ids": accts,
         "port": port,
         "token": token,
-        "allowed_ips": tuple(allowed_ips),
+        "allowed_ips": ips_tuple,
         "read_only": read_only,
-        "max_order_value": max_order_value,
-        "max_order_volume": max_order_volume,
-        "max_orders_per_minute": max_orders_per_minute,
-        "max_orders_per_day": max_orders_per_day,
         "poll_interval": poll_interval,
         "pending_cancel_timeout": pending_cancel_timeout,
         "sse_heartbeat_sec": sse_heartbeat_sec,
@@ -268,14 +292,15 @@ def mount(
     }
     if not _reloaded:
         new_kernel = _sync_version_if_needed(
-            version,
+            want_version,
             skip_upgrade=skip_upgrade,
             mirror_url=mirror_url,
             own_port=port,
         )
         new_kernel.mount(
             target_globals,
-            version=version,
+            version=want_version,
+            pull_url=pull_url,
             skip_upgrade=True,
             mirror_url=mirror_url,
             _reloaded=True,
@@ -283,13 +308,33 @@ def mount(
         )
         return
 
+    # 在覆写生命周期回调前保留大 QMT 原始预注入符号快照，供原生热重载与回测 Pull 使用
+    qmt_globals_snapshot = dict(target_globals)
     active_server: KernelServer | None = None
-
-    def _get_runtime() -> KernelServer | None:
-        return active_server
+    active_pull: PullRunner | None = None
 
     def init(ContextInfo: Any) -> None:
-        nonlocal active_server
+        nonlocal active_server, active_pull
+
+        # 模型研究 / 历史回测模式（do_back_test=True）：自动走 Pull-on-Start 拉取执行
+        if bool(getattr(ContextInfo, "do_back_test", False)):
+            _close_server(active_server)
+            active_server = None
+            resolved_url = _resolve_backtest_pull_url(pull_url, ips_tuple, port)
+            active_pull = PullRunner(
+                pull_url=resolved_url,
+                target_globals=target_globals,
+                qmt_globals_snapshot=qmt_globals_snapshot,
+                token=token,
+                read_only=read_only,
+                enable_audit_log=enable_audit_log,
+                audit_log_dir=audit_log_dir,
+                audit_echo=audit_echo,
+            )
+            active_pull.on_init(ContextInfo)
+            return
+
+        active_pull = None
         if accts:
             ContextInfo.account_id = accts[0]
             for aid in accts:
@@ -301,7 +346,11 @@ def mount(
         if port > 0:
             _close_server(_get_runtimes().get(port))
 
-        srv = create_kernel(target_globals, **kernel_kwargs)
+        srv = create_kernel(
+            target_globals,
+            qmt_globals_snapshot=qmt_globals_snapshot,
+            **kernel_kwargs,
+        )
         srv.set_context(ContextInfo)
         active_server = srv
         _get_runtimes()[srv.bound_port] = srv
@@ -320,58 +369,23 @@ def mount(
         except Exception as exc:
             srv.logger.error(f"poll_io error: {exc}")
 
-    def handlebar(ContextInfo: Any) -> None:
-        pass
-
     def stop(ContextInfo: Any) -> None:
-        nonlocal active_server
+        nonlocal active_server, active_pull
+        if active_pull is not None:
+            active_pull.on_stop(ContextInfo)
+            active_pull = None
+            return
         _close_server(active_server, log_prefix="stop")
         active_server = None
 
-    def account_callback(ContextInfo: Any, accountInfo: Any) -> None:
-        if active_server is not None:
-            active_server.on_account_callback(ContextInfo, accountInfo)
-
-    def order_callback(ContextInfo: Any, orderInfo: Any) -> None:
-        if active_server is not None:
-            active_server.on_order_callback(ContextInfo, orderInfo)
-
-    def deal_callback(ContextInfo: Any, dealInfo: Any) -> None:
-        if active_server is not None:
-            active_server.on_deal_callback(ContextInfo, dealInfo)
-
-    def position_callback(ContextInfo: Any, positionInfo: Any) -> None:
-        if active_server is not None:
-            active_server.on_position_callback(ContextInfo, positionInfo)
-
-    def orderError_callback(
-        ContextInfo: Any,
-        passOrderInfo: Any,
-        msg: str = "",
-    ) -> None:
-        if active_server is not None:
-            active_server.on_order_error_callback(ContextInfo, passOrderInfo, msg)
-
-    def cancelError_callback(
-        ContextInfo: Any,
-        cancelInfo: Any,
-        msg: str = "",
-    ) -> None:
-        if active_server is not None:
-            active_server.on_cancel_error_callback(ContextInfo, cancelInfo, msg)
-
-    target_globals.update(
-        {
-            "init": init,
+    install_qmt_callbacks(
+        target_globals,
+        init_fn=init,
+        stop_fn=stop,
+        get_pull=lambda: active_pull,
+        get_server=lambda: active_server,
+        extra={
             "poll_io": poll_io,
-            "handlebar": handlebar,
-            "stop": stop,
-            "account_callback": account_callback,
-            "order_callback": order_callback,
-            "deal_callback": deal_callback,
-            "position_callback": position_callback,
-            "orderError_callback": orderError_callback,
-            "cancelError_callback": cancelError_callback,
-            "_xtbridge_get_runtime": _get_runtime,
-        }
+            "_xtbridge_get_runtime": lambda: active_server,
+        },
     )

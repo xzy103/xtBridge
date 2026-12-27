@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
 import importlib.util
 import socket
 import sys
@@ -38,6 +37,9 @@ class _DoctorReport:
 
     def info(self, msg: str) -> None:
         print(f"  [INFO] {msg}")
+
+    def record_warning(self, msg: str) -> None:
+        self.warnings.append(msg)
 
     def warn(self, msg: str) -> None:
         self.warnings.append(msg)
@@ -95,8 +97,8 @@ def _probe_kernel(
     timeout: float,
 ) -> tuple[float, dict[str, Any] | None, str | None]:
     t0 = time.perf_counter()
-    with contextlib.closing(
-        BridgeHttpClient(base_url, token=token, query_timeout=timeout, order_timeout=timeout)
+    with BridgeHttpClient(
+        base_url, token=token, query_timeout=timeout, order_timeout=timeout
     ) as client:
         try:
             client.ping(warn_insecure=False)
@@ -135,15 +137,7 @@ def _print_trader_details(trader: dict[str, Any], report: _DoctorReport) -> None
                 f"pending_cancels={info.get('pending_cancels', 0)}"
             )
     if not ready:
-        report.warnings.append("交易内核存在尚未完成恢复就绪的账号 (ready=False)")
-    risk = trader.get("risk") or {}
-    report.info(
-        f"风控统计: orders_today={risk.get('orders_today', 0)} "
-        f"orders_1m={risk.get('orders_last_minute', 0)} "
-        f"rejected={risk.get('rejected_count', 0)} "
-        f"limits=(val={risk.get('max_order_value', 0)}, vol={risk.get('max_order_volume', 0)}, "
-        f"1m={risk.get('max_orders_per_minute', 0)}, day={risk.get('max_orders_per_day', 0)})"
-    )
+        report.record_warning("交易内核存在尚未完成恢复就绪的账号 (ready=False)")
 
 
 def _print_health_details(
@@ -173,7 +167,7 @@ def _print_health_details(
     )
 
     trader = health.get("trader")
-    if isinstance(trader, dict):
+    if isinstance(trader, dict) and (expect_cap == "trader" or health.get("trader_active")):
         _print_trader_details(trader, report)
 
     xtdata_info = health.get("xtdata")
@@ -183,6 +177,16 @@ def _print_health_details(
             f"queue={xtdata_info.get('queue_depth', 0)}/{xtdata_info.get('queue_max', 0)} "
             f"subs={xtdata_info.get('active_subscriptions', 0)} "
             f"data_sse={xtdata_info.get('data_sse_clients', 0)}"
+        )
+
+    native_info = health.get("native")
+    if isinstance(native_info, dict):
+        report.info(
+            f"原生热重载: deployed={native_info.get('deployed')} "
+            f"entry={native_info.get('entry') or '-'} "
+            f"gen={native_info.get('generation', 0)} "
+            f"log_sse={native_info.get('log_sse_clients', 0)} "
+            f"circuit_open={native_info.get('circuit_open', False)}"
         )
 
 

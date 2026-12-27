@@ -7,10 +7,14 @@ import datetime
 import time
 import zlib
 from dataclasses import dataclass
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 from .. import xtconstant as _xtconst
 from . import mapper
+from ._http import lru_put
+from .mapper import OrderDict
+
+type IdempotencyState = Literal["waiting", "accepted", "rejected"]
 
 OWN_ORDER_ID_STEP = 10_000
 FOREIGN_ORDER_ID_BASE = 900_000_000
@@ -19,7 +23,7 @@ MAX_IDEMPOTENCY_ENTRIES = 20_000
 DEFAULT_PENDING_CANCEL_TIMEOUT = 10.0
 
 
-@dataclass
+@dataclass(slots=True)
 class OrderRecord:
     """内核侧追踪的单笔委托记录（本网关下单或重启恢复）。"""
 
@@ -45,7 +49,7 @@ class OrderRecord:
     is_own: bool = True
     client_req_id: str = ""
 
-    def to_order_dict(self) -> dict[str, Any]:
+    def to_order_dict(self) -> OrderDict:
         return {
             "account_type": _xtconst.SECURITY_ACCOUNT,
             "account_id": self.account_id,
@@ -70,7 +74,7 @@ class OrderRecord:
         }
 
     @classmethod
-    def from_mapped(cls, mapped: dict[str, Any], *, is_own: bool) -> OrderRecord:
+    def from_mapped(cls, mapped: OrderDict, *, is_own: bool) -> OrderRecord:
         return cls(
             order_id=mapped["order_id"],
             account_id=mapped["account_id"],
@@ -95,7 +99,7 @@ class OrderRecord:
         )
 
 
-@dataclass
+@dataclass(slots=True)
 class PendingCancel:
     """尚未拿到 ``order_sysid`` 的提前撤单意图。"""
 
@@ -108,12 +112,12 @@ class PendingCancel:
     client_req_id: str = ""
 
 
-@dataclass
+@dataclass(slots=True)
 class IdempotencyEntry:
     """按 ``client_req_id`` 缓存的下单幂等状态。"""
 
     order_id: int
-    state: str  # "waiting" | "accepted" | "rejected"
+    state: IdempotencyState
     payload: dict[str, Any] | None = None
     error_code: str | None = None
     error_msg: str | None = None
@@ -264,7 +268,7 @@ class OrderRegistry:
         self._bind_sysid(foreign_id, sysid)
         return foreign_id
 
-    def map_and_record_order(self, raw_order: Any) -> dict[str, Any] | None:
+    def map_and_record_order(self, raw_order: Any) -> OrderDict | None:
         """将原始 ``COrderDetail`` 归一化并更新内部记录。"""
         order_id = self.resolve_order_id(raw_order)
         if order_id is None:
@@ -314,9 +318,9 @@ class OrderRegistry:
         *,
         order_id: int | None = None,
         cancelable_only: bool = False,
-    ) -> list[dict[str, Any]]:
+    ) -> list[OrderDict]:
         """合并柜台委托与尚未收到回报的本地待报委托。"""
-        result_by_id: dict[int, dict[str, Any]] = {}
+        result_by_id: dict[int, OrderDict] = {}
         for raw in raw_orders:
             mapped = self.map_and_record_order(raw)
             if mapped is not None:
@@ -390,10 +394,5 @@ class OrderRegistry:
         return self.idempotency.get(client_req_id) if client_req_id else None
 
     def set_idempotency(self, client_req_id: str, entry: IdempotencyEntry) -> None:
-        if not client_req_id:
-            return
-        if client_req_id in self.idempotency:
-            self.idempotency.move_to_end(client_req_id)
-        self.idempotency[client_req_id] = entry
-        while len(self.idempotency) > self.max_idempotency:
-            self.idempotency.popitem(last=False)
+        if client_req_id:
+            lru_put(self.idempotency, client_req_id, entry, self.max_idempotency)

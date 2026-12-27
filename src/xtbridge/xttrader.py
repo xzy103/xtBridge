@@ -187,20 +187,14 @@ class XtQuantTrader:
         unregister_trader_instance(self._registered_boot_id)
         self._registered_boot_id = None
 
-        io_exec = self._async_io_executor
+        executors = (self._async_io_executor, self.executor, self.relaxed_resp_executor)
         self._async_io_executor = None
-        if io_exec is not None:
-            io_exec.shutdown(wait=True)
-
-        executor = self.executor
-        relaxed = self.relaxed_resp_executor
         self.executor = None
         self.relaxed_resp_executor = None
         self.resp_executor = None
-        if executor is not None:
-            executor.shutdown(wait=True)
-        if relaxed is not None:
-            relaxed.shutdown(wait=True)
+        for ex in executors:
+            if ex is not None:
+                ex.shutdown(wait=True)
 
         with self._async_order_lock:
             self._pending_async_orders.clear()
@@ -208,35 +202,28 @@ class XtQuantTrader:
             self._pending_async_cancels.clear()
             self._queued_cancel_errors.clear()
 
-    def connect(self) -> int:
-        if self.executor is None:
-            self.start()
+    def _ensure_client_endpoint(self) -> None:
         gateway_url, eff_token = resolve_trade_endpoint()
-        if self.client.base_url != gateway_url or self.client.token != eff_token:
-            old_client = self.client
-            old_client.close()
-            self.client = BridgeHttpClient(
-                gateway_url,
-                token=eff_token,
-                query_timeout=old_client.query_timeout,
-                order_timeout=old_client.order_timeout,
-            )
-            self.sse_consumer.client = self.client
-        try:
-            ping_data = self.client.ping()
-        except BridgeError as exc:
-            logger.error("connect failed: %s", exc)
-            self.connected = False
-            return -1
+        if self.client.base_url == gateway_url and self.client.token == eff_token:
+            return
+        old_client = self.client
+        old_client.close()
+        self.client = BridgeHttpClient(
+            gateway_url,
+            token=eff_token,
+            query_timeout=old_client.query_timeout,
+            order_timeout=old_client.order_timeout,
+        )
+        self.sse_consumer.client = self.client
 
+    def _validate_connect_ping(self, ping_data: dict[str, Any]) -> tuple[str, ...] | None:
         caps = ping_data.get("capabilities")
         if isinstance(caps, list) and "trader" not in caps:
             logger.error(
                 "connect failed: 目标内核未配置 ACCOUNT_IDS，仅提供 xtdata 服务 (capabilities=%s)",
                 caps,
             )
-            self.connected = False
-            return -1
+            return None
 
         kernel_accounts = ping_data.get("account_ids")
         kernel_account_ids = (
@@ -250,11 +237,26 @@ class XtQuantTrader:
                     missing,
                     list(kernel_account_ids),
                 )
-                self.connected = False
-                return -1
+                return None
+        return kernel_account_ids
+
+    def connect(self) -> int:
+        if self.executor is None:
+            self.start()
+        self._ensure_client_endpoint()
+        try:
+            ping_data = self.client.ping()
+        except BridgeError as exc:
+            logger.error("connect failed: %s", exc)
+            self.connected = False
+            return -1
+
+        kernel_account_ids = self._validate_connect_ping(ping_data)
+        if kernel_account_ids is None:
+            self.connected = False
+            return -1
 
         self._sync_boot_id(str(ping_data.get("boot_id", "")))
-
         self.connected = True
         self.sse_consumer.start(account_ids=kernel_account_ids)
         return 0
@@ -307,6 +309,16 @@ class XtQuantTrader:
         items = self._get_data(path, params, op_name) or []
         return [factory(item) for item in items]
 
+    def _query_first[T](
+        self,
+        path: str,
+        params: dict[str, Any] | None,
+        op_name: str,
+        factory: Callable[[Any], T],
+    ) -> T | None:
+        items = self._get_data(path, params, op_name) or []
+        return factory(items[0]) if items else None
+
     def query_account_infos(self) -> list[XtAccountInfo]:
         return self._query_list(
             "/v1/accounts", None, "query_account_infos", XtAccountInfo.from_dict
@@ -332,15 +344,12 @@ class XtQuantTrader:
         )
 
     def query_stock_position(self, account: StockAccount, stock_code: str) -> XtPosition | None:
-        items = (
-            self._get_data(
-                "/v1/positions",
-                {"account_id": account.account_id, "stock_code": stock_code},
-                "query_stock_position",
-            )
-            or []
+        return self._query_first(
+            "/v1/positions",
+            {"account_id": account.account_id, "stock_code": stock_code},
+            "query_stock_position",
+            XtPosition.from_dict,
         )
-        return XtPosition.from_dict(items[0]) if items else None
 
     def query_stock_orders(
         self,
@@ -358,15 +367,12 @@ class XtQuantTrader:
         )
 
     def query_stock_order(self, account: StockAccount, order_id: int) -> XtOrder | None:
-        items = (
-            self._get_data(
-                "/v1/orders",
-                {"account_id": account.account_id, "order_id": order_id},
-                "query_stock_order",
-            )
-            or []
+        return self._query_first(
+            "/v1/orders",
+            {"account_id": account.account_id, "order_id": order_id},
+            "query_stock_order",
+            XtOrder.from_dict,
         )
-        return XtOrder.from_dict(items[0]) if items else None
 
     def query_stock_trades(self, account: StockAccount) -> list[XtTrade]:
         return self._query_list(
@@ -814,27 +820,27 @@ class XtQuantTrader:
         except RuntimeError:
             self._clear_pending(pending, queued_map, client_req_id)
 
-    def _dispatch_event(self, event_name: str, data: Any, client_req_id: str = "") -> None:
-        if event_name == "connected":
-            cur_boot_id = self.client.boot_id
-            if cur_boot_id:
-                self._sync_boot_id(cur_boot_id)
+    def _try_queue_async_event(self, event_name: str, data: Any, client_req_id: str) -> bool:
+        if not client_req_id:
+            return False
+        if event_name in ("order_error", "stock_order", "stock_trade"):
+            pending, queued_map = self._pending_async_orders, self._queued_order_events
+        elif event_name == "cancel_error":
+            pending, queued_map = self._pending_async_cancels, self._queued_cancel_errors
+        else:
+            return False
 
-        if client_req_id:
-            if event_name in ("order_error", "stock_order", "stock_trade"):
-                with self._async_order_lock:
-                    if client_req_id in self._pending_async_orders:
-                        self._queued_order_events.setdefault(client_req_id, []).append(
-                            (event_name, data)
-                        )
-                        return
-            elif event_name == "cancel_error":
-                with self._async_order_lock:
-                    if client_req_id in self._pending_async_cancels:
-                        self._queued_cancel_errors.setdefault(client_req_id, []).append(
-                            (event_name, data)
-                        )
-                        return
+        with self._async_order_lock:
+            if client_req_id not in pending:
+                return False
+            queued_map.setdefault(client_req_id, []).append((event_name, data))
+            return True
+
+    def _dispatch_event(self, event_name: str, data: Any, client_req_id: str = "") -> None:
+        if event_name == "connected" and (cur_boot_id := self.client.boot_id):
+            self._sync_boot_id(cur_boot_id)
+        if self._try_queue_async_event(event_name, data, client_req_id):
+            return
 
         cb = self.callback
         executor = self.executor
@@ -842,8 +848,6 @@ class XtQuantTrader:
             return
 
         if method_name := _NO_ARG_CALLBACKS.get(event_name):
-            handler = getattr(cb, method_name)
-            self._submit_cb(executor, handler, label=event_name)
+            self._submit_cb(executor, getattr(cb, method_name), label=event_name)
         elif method_name := _ARG_CALLBACKS.get(event_name):
-            handler = getattr(cb, method_name)
-            self._submit_cb(executor, handler, data, label=event_name)
+            self._submit_cb(executor, getattr(cb, method_name), data, label=event_name)

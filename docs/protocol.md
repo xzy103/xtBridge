@@ -7,7 +7,7 @@
 ### 1.1 传输与请求头
 
 - **基础协议**：`HTTP/1.1`（默认支持 `Keep-Alive`），建议客户端开启 `TCP_NODELAY`。
-- **请求体限制**：默认上限 `256 KiB`（超限返回 `413 BODY_TOO_LARGE`）；请求头上限 `32 KiB`。
+- **请求体限制**：常规接口上限 `256 KiB`；`/v1/native/*` 路由放宽至 `4 MiB`（超限返回 `413 BODY_TOO_LARGE`）；请求头上限 `32 KiB`。
 - **公共请求头**：
 
 | 请求头 | 是否必填 | 说明 |
@@ -21,7 +21,7 @@
 
 - **安全校验约束**：
   - 统一拒绝携带非空 `Origin` 头的请求（`403 FORBIDDEN_ORIGIN`），防止浏览器跨站访问。
-  - 回环监听模式（默认 `ALLOWED_IPS=[]` 或仅含 `127.0.0.1`）校验 `Host` 头仅允许 `127.0.0.1`、`localhost`、`::1`（否则 `403 FORBIDDEN_HOST`）。
+  - 回环监听模式（默认 `ALLOWED_IPS=["127.0.0.1"]`，即仅含 `127.0.0.1`）校验 `Host` 头仅允许 `127.0.0.1`、`localhost`、`::1`（否则 `403 FORBIDDEN_HOST`）。
   - 非白名单来源 IP 在建连时直接返回 `403 FORBIDDEN_IP` 并断开连接。
 
 ### 1.2 统一响应包络
@@ -39,8 +39,8 @@
 // 失败
 {
   "ok": false,
-  "code": "RISK_REJECTED",
-  "msg": "order_volume 20000 exceeds max_order_volume 10000",
+  "code": "READ_ONLY",
+  "msg": "kernel is in read-only mode",
   "ts": 1735000000.123
 }
 ```
@@ -66,11 +66,14 @@
 | `BOOT_ID_MISMATCH` | 200 | 幂等重试时内核已重启或跨日（`expected_boot_id` 不匹配），拒绝重发 |
 | `READ_ONLY` | 200 | 内核处于 `READ_ONLY=True` 只读模式，禁止报单、撤单与全撤 |
 | `TRADING_PAUSED` | 200 | 管理员已通过 `/v1/admin/pause` 暂停新下单 |
-| `RISK_REJECTED` | 200 | 触发单笔金额、股数或频次上限风控 |
 | `ORDER_REJECTED` | 200 | 柜台或大 QMT 本地拒单（若已分配单号，`data` 携带 `{"order_id": ...}`） |
 | `QMT_API_ERROR` | 200 | 调用大 QMT 内置交易函数失败或异常 |
 | `XTDATA_UNAVAILABLE` | 200 | 大 QMT 内置 `xtquant.xtdata` 加载失败 |
 | `XTDATA_API_ERROR` | 200 | 调用大 QMT 内置 `xtdata` 接口异常 |
+| `NATIVE_SYNTAX_ERROR` | 200 | 推送的原生策略代码存在语法错误（原子回滚，不影响旧版本运行） |
+| `NATIVE_DEPLOY_ERROR` | 200 | 原生策略顶层加载/导入异常（原子回滚，不影响旧版本运行） |
+| `NATIVE_INVOKE_ERROR` | 200 | 手动调用原生策略入口失败（尚未部署策略或目标函数不存在） |
+| `NATIVE_DEBUG_ERROR` | 200 | 远程调试会话启动失败或尚未开启调试会话 |
 
 ## 2. 健康检查与紧急控制端点
 
@@ -90,10 +93,11 @@
     "account_ids": ["8880001", "8880002"],
     "accounts_ready": {"8880001": true, "8880002": true},
     "account_statuses": {"8880001": 0, "8880002": 0},
-    "capabilities": ["trader", "xtdata"],
+    "capabilities": ["trader", "xtdata", "native"],
     "bind_host": "127.0.0.1",
     "insecure_open": false,
     "read_only": false,
+    "native_active": false,
     "trading_paused": false,
     "trader_active": true,
     "ready": true,
@@ -115,7 +119,7 @@
 
 - 基础信息：`version`、`boot_id`、`uptime`、`capabilities`、`bind_host`、`port`、`insecure_open`、`read_only`、`trading_paused`、`shared_warning`。
 - `poll`：`count`、`last_ms`、`max_ms`。
-- `trader`（纯行情实例为 `null`）：`account_ids`、`ready`、`trading_date`、`accounts`（各账号的 `status`、`ready`、`tracked_orders`、`pending_cancels`）、`sse_clients`、`sse_buffer_len`、`last_seq`、`tracked_orders`、`pending_http_acks`、`pending_cancels`、`last_callbacks`、`risk`（风控限额配置与当日/近 1 分钟下单、拒单统计）。
+- `trader`（纯行情实例为 `null`）：`account_ids`、`ready`、`trading_date`、`accounts`（各账号的 `status`、`ready`、`tracked_orders`、`pending_cancels`）、`sse_clients`、`sse_buffer_len`、`last_seq`、`tracked_orders`、`pending_http_acks`、`pending_cancels`、`last_callbacks`。
 - `xtdata`：`ready`、`queue_depth`、`queue_max`、`active_subscriptions`、`data_sse_clients`、`grace_clients`。
 
 ### 2.3 `POST /v1/admin/pause`
@@ -320,7 +324,35 @@ data: {"version":"0.1.1","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
 | `"dataframe"` | `"index"`, `"columns": [{"name", "data"}, ...]` | 列式表格，`index` 支持 `range` / `datetime` / `ndarray` / `values`，列 `data` 支持 `ndarray` / `datetime` / `str` / `json` |
 | `"series"` | `"name"`, `"index"`, `"data"` | 一维带索引序列 |
 
-## 6. 跨语言接入建议
+## 6. 大 QMT 原生代码热重载、远程调试与回测 Pull 端点
+
+### 6.1 实盘热重载与远程调试（`/v1/native/*`）
+
+所有统一内核实例均直接支持以下端点，并与交易/行情共用同一套安全策略（`ALLOWED_IPS`、`API_TOKEN`、`Host`/`Origin` 与 `READ_ONLY`）：
+
+| 方法与路径 | 说明 | 请求体 / 响应要点 |
+| --- | --- | --- |
+| `POST /v1/native/deploy` | 原子部署单文件或多文件源码包 | 请求体：`{"files": {"mod": {"path": "...", "code": "..."}}, "entry": "mod", "mode": "hot"\|"reinit", "run_init": null}`；响应返回 `generation`、`code_hash`、`files`、`callbacks`、`hooks_called`、`hook_error`、`cancelled_schedules`、`output`、`elapsed_ms` |
+| `POST /v1/native/exec` | 在当前策略与 `ContextInfo` 上下文中求值/执行片段 | 请求体：`{"code": "...", "filename": "<native-eval>"}`；响应返回 `ok`、`result`、`output`、`error`、`elapsed_ms` |
+| `POST /v1/native/invoke` | 手动调用已部署策略的指定函数（如 `init` / `handlebar`） | 请求体：`{"func": "handlebar"}`；响应返回 `func`、`ok`、`result`、`error`、`elapsed_ms` |
+| `GET /v1/native/status` | 查询当前已部署策略及调试状态 | 返回 `deployed`、`generation`、`deploy_count`、`entry`、`code_hash`、`files`、`callbacks`、`read_only`、`handlebar_count`、`registered_run_times`、`scheduled_count`、`circuit_open`、`last_error`、`log_seq`、`debug` |
+| `POST /v1/native/reset` | 卸载当前策略并清理托管定时器 | 响应返回 `stopped`、`cancelled_schedules` |
+| `GET /v1/native/logs` | 实时日志 SSE 流（支持 `Last-Event-ID: {boot_id}-n{seq}` 增量回放） | 首帧 `event: hello` 携带 `boot_id`、`gap`、`status`；日志帧 `event: log` 携带 `seq`、`level`（含 `stdout` / `snapshot` / `error` 等）、`source`、`text`、`generation`、`ts` |
+| `POST /v1/native/debug/start` | 启动会话级远程调试（独立 TCP Socket） | 请求体：`{"mode": "pdb"\|"dap", "breakpoints": [{"file": "...", "line": 10}], "timeout": 60.0, "port": 0}`；返回 `session_id`、`mode`、`host`、`port`、`token`、`timeout`、`breakpoints`、`warning` |
+| `POST /v1/native/debug/breakpoints` | 动态更新远程调试断点列表 | 请求体：`{"breakpoints": [{"file": "...", "line": 10, "condition": "..."}]}`；返回各断点 `verified` 状态 |
+| `POST /v1/native/debug/stop` | 停止远程调试会话并恢复执行 | 清理全部断点、释放独立 Socket 并唤醒暂停中的主线程 |
+| `GET /v1/native/debug/status` | 查询当前调试会话状态 | 返回 `active`、`mode`、`host`、`port`、`paused`、`client_connected`、`timeout`、`breakpoints` |
+
+### 6.2 历史回测 Pull 代码服务（外部调用侧暴露 `/v1/pull/*`）
+
+当外部策略脚本以 `native.run(backtest=True)`（默认端口 `18766`，多内核时可指定 `port=...`）启动本地代码服务后，大 QMT 回测（`do_back_test=True` 或 `mount_pull`）反向调用以下端点：
+
+| 方法与路径 | 说明 | 请求 / 响应要点 |
+| --- | --- | --- |
+| `GET /v1/pull/bundle` | 大 QMT `init()` 同步拉取最新源码包 | 校验可选 `X-Bridge-Token`；返回 `{"ok": true, "data": {"entry", "files", "code_hash", "ts"}}` |
+| `POST /v1/pull/logs` | 大 QMT 回测批量上报日志、快照与汇总 | 请求体：`{"logs": [...], "done": false\|true, "summary": {...}}` |
+
+## 7. 跨语言接入建议
 
 1. **先探测再建连**：启动时先请求 `GET /v1/ping`，记录 `boot_id` 与 `account_ids`，并核对 `version` 和 `capabilities`。
 2. **报单务必携带 `client_req_id`**：遇网络超时或断连重发时，携带相同的 `client_req_id` 与此前记录的 `expected_boot_id`，防止内核重启期间产生重复下单。

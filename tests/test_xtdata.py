@@ -13,8 +13,6 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
 
-import numpy as np
-import pandas as pd
 import pytest
 
 import xtbridge
@@ -64,6 +62,9 @@ def _capture_runtime_warnings() -> Generator[list[warnings.WarningMessage]]:
 
 
 def test_codec_xtb1_roundtrip_dataframes_tick_empty_and_structured_ndarray() -> None:
+    import numpy as np
+    import pandas as pd
+
     df_kline = pd.DataFrame(
         {
             "time": np.array([1797264000000, 1797350400000], dtype=np.int64),
@@ -146,6 +147,8 @@ def test_codec_maybe_gzip() -> None:
 
 
 def test_codec_xtb1_preserves_non_ns_datetime_units_and_tz() -> None:
+    import pandas as pd
+
     idx_us = pd.DatetimeIndex(["2026-12-21", "2026-12-22"], name="dt").as_unit("us")
     idx_tz = pd.DatetimeIndex(["2026-12-21 09:30:00", "2026-12-21 15:00:00"], tz="Asia/Shanghai")
     df = pd.DataFrame(
@@ -207,6 +210,38 @@ def test_xtdata_platform_routing(
     assert mod_linux is sys.modules["xtbridge._xtdata_remote"]
 
 
+def test_windows_force_remote_data_skips_native_xtquant_until_exit(
+    monkeypatch: pytest.MonkeyPatch,
+    isolate_xtdata_modules: None,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.delitem(sys.modules, "xtquant", raising=False)
+    monkeypatch.delitem(sys.modules, "xtquant.xtdata", raising=False)
+
+    xtbridge._config.set_force_remote_data(True)
+    try:
+        mod: Any = importlib.import_module("xtbridge.xtdata")
+        assert mod._xtbridge_native is None
+        assert "xtquant" not in sys.modules
+        assert "xtquant.xtdata" not in sys.modules
+        # 强制远程模式下属性访问与方法路由至远程模块，不触发原生导入
+        assert callable(mod.get_full_tick)
+        assert mod._xtbridge_native is None
+    finally:
+        xtbridge._config.set_force_remote_data(False)
+
+    # 退出强制远程模式后，首次直通访问按需懒加载原生 xtquant.xtdata
+    fake_pkg: Any = types.ModuleType("xtquant")
+    fake_native: Any = types.ModuleType("xtquant.xtdata")
+    fake_native.marker = "lazy_loaded"
+    fake_pkg.xtdata = fake_native
+    monkeypatch.setitem(sys.modules, "xtquant", fake_pkg)
+    monkeypatch.setitem(sys.modules, "xtquant.xtdata", fake_native)
+
+    assert mod.marker == "lazy_loaded"
+    assert mod._xtbridge_native is fake_native
+
+
 # ======================== 3. 多实例隔离与共用实例告警 ========================
 
 
@@ -218,8 +253,8 @@ def test_dual_instances_isolated_and_pure_xtdata_rejects_trader() -> None:
         assert trader_kernel.port != data_kernel.port
         assert trader_kernel.server is not None and data_kernel.server is not None
         assert trader_kernel.server.boot_id != data_kernel.server.boot_id
-        assert trader_kernel.server.capabilities == ["trader", "xtdata"]
-        assert data_kernel.server.capabilities == ["xtdata"]
+        assert trader_kernel.server.capabilities == ["trader", "xtdata", "native"]
+        assert data_kernel.server.capabilities == ["xtdata", "native"]
         assert data_kernel.ctx.account_id == ""
 
         # XtQuantTrader 误连纯行情实例应明确失败
@@ -290,6 +325,9 @@ def test_shared_instance_warning_both_orders_and_cross_process() -> None:
 
 
 def test_remote_xtdata_queries_chunking_and_downloads() -> None:
+    import numpy as np
+    import pandas as pd
+
     with MockQmtKernel(account_id="") as kernel:
         backend = kernel.mock_xtdata
         xtbridge.connect(ip=kernel.host, data_port=kernel.port)
@@ -590,6 +628,8 @@ def test_remote_xtdata_auth_and_token_rejection() -> None:
 
 
 def test_xtdata_read_timeout_does_not_duplicate_retry_and_skips_cancelled() -> None:
+    import pandas  # noqa: F401  # 避免冷导入耗时挤占 0.15s 读超时窗口
+
     with MockQmtKernel(account_id="") as kernel:
         backend = kernel.mock_xtdata
         backend.delay_sec = 0.45
@@ -621,7 +661,11 @@ def test_xtdata_read_timeout_does_not_duplicate_retry_and_skips_cancelled() -> N
             assert isinstance(err2[0], BridgeError) and err2[0].code == "NETWORK_ERROR"
 
             # 等待首个慢任务在工作线程结束，确认未被重复调用且第 2 个排队任务已被取消跳过
-            time.sleep(0.45)
+            assert wait_until(
+                lambda: any(c[0] == "get_market_data_ex" for c in backend.call_log),
+                timeout=2.0,
+            )
+            time.sleep(0.05)
             market_calls = [c for c in backend.call_log if c[0] == "get_market_data_ex"]
             tick_calls = [c for c in backend.call_log if c[0] == "get_full_tick"]
             assert len(market_calls) == 1
@@ -778,6 +822,8 @@ def test_zombie_subscription_reaped_when_sse_drops_during_subscribe() -> None:
 def test_download_timeout_override_batching_and_chunked_market_data_sorted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import pandas as pd
+
     backend = MockXtDataBackend()
     orig_get_market_data = backend.get_market_data
 
