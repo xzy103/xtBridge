@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import sys
 import threading
 import types
@@ -46,13 +47,12 @@ def _load_remote_module() -> Any:
 
 def _import_native_xtdata() -> types.ModuleType:
     try:
-        from xtquant import xtdata as _xtdata  # type: ignore[import-not-found]
+        return importlib.import_module("xtquant.xtdata")
     except ImportError as exc:
         raise ImportError(
             "Windows 环境下 xtbridge.xtdata 仅支持直通本地原生 xtquant.xtdata，"
             "请安装 xtquant（或重新执行 pip install xtbridge）。"
         ) from exc
-    return _xtdata
 
 
 class _NativeXtDataProxy(types.ModuleType):
