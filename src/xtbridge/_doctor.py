@@ -21,7 +21,6 @@ _HEALTH_WARNING_FLAGS: tuple[tuple[str, str], ...] = (
     ),
     ("read_only", "当前处于只读模式 (READ_ONLY=True)，报单与撤单将被拒绝"),
     ("trading_paused", "当前已暂停下单 (trading_paused=True)"),
-    ("shared_warning", "同时承接交易与远程 xtdata，建议拆分为独立行情实例"),
 )
 
 
@@ -242,10 +241,7 @@ def _check_remote_data_channel(
 ) -> None:
     remote_port = data_port if data_port is not None else trade_port
     if remote_port == trade_port:
-        report.warn(
-            f"非 Windows 远程 xtdata 复用交易端口 ({remote_port})，"
-            "高频或大批量拉取建议拆分独立纯行情内核"
-        )
+        report.ok(f"非 Windows 远程 xtdata 复用交易内核端口 ({remote_port}，单内核模式)")
         return
 
     data_url = f"http://{ip}:{remote_port}"

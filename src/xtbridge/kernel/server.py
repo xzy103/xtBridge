@@ -218,8 +218,6 @@ class KernelServer(_TraderMixin):
         self._last_position_sigs: dict[tuple[str, str], tuple[Any, ...]] = {}
         self._last_recovery_check_mono: float = 0.0
         self.trader_active: bool = False
-        self._data_used: bool = False
-        self._shared_warned: bool = False
 
         self.registries: dict[str, OrderRegistry] = {
             aid: OrderRegistry(pending_cancel_timeout=config.pending_cancel_timeout, now_dt=now_dt)
@@ -635,12 +633,6 @@ class KernelServer(_TraderMixin):
     def _mark_trader_used(self) -> None:
         if not self.trader_active:
             self.trader_active = True
-            self._check_shared_usage()
-
-    def _mark_data_used(self) -> None:
-        if not self._data_used:
-            self._data_used = True
-            self._check_shared_usage()
 
     def _mark_native_used(self) -> None:
         if not self.native_active:
@@ -659,16 +651,6 @@ class KernelServer(_TraderMixin):
     @property
     def _trader_callbacks_active(self) -> bool:
         return self.has_trader and not (self.native_active and not self.trader_active)
-
-    def _check_shared_usage(self) -> None:
-        if self.has_trader and self.trader_active and self._data_used and not self._shared_warned:
-            self._shared_warned = True
-            self.logger.warning(
-                "当前大 QMT 策略实例同时承接交易与远程 xtdata 行情服务 (boot_id="
-                f"{self.boot_id})。批量行情查询/下载或重启升级可能影响交易稳定性，"
-                "建议单独开启一个策略实例（留空 ACCOUNT_IDS、使用独立端口如 18767）"
-                "专职承接 xtdata。"
-            )
 
     def _check_host_and_origin(self, headers: Headers) -> tuple[str, str] | None:
         if headers.get("origin", "").strip():
@@ -796,7 +778,6 @@ class KernelServer(_TraderMixin):
         *,
         close: bool,
     ) -> None:
-        self._mark_data_used()
         accept_gzip = "gzip" in headers.get("accept-encoding", "").lower()
 
         match (method, path):
@@ -1193,7 +1174,6 @@ class KernelServer(_TraderMixin):
             "trader_active": self.trader_active,
             "native_active": self.native_active,
             "trading_paused": self.trading_paused,
-            "shared_warning": self._shared_warned,
             "poll": {
                 "count": self.poll_count,
                 "last_ms": round(self._last_poll_ms, 3),

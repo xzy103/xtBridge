@@ -12,7 +12,6 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from ._config import resolve_trade_endpoint
-from ._state import register_trader_instance, unregister_trader_instance
 from .client import BridgeError, BridgeHttpClient, normalize_account_ids
 from .sse import DEFAULT_RECONNECT_DELAYS, DEFAULT_SSE_READ_TIMEOUT, SseEventConsumer
 from .xttype import (
@@ -119,7 +118,6 @@ class XtQuantTrader:
         self.callback = callback
         self.sync_wait_ms = max(0, int(sync_wait_ms))
         self.connected = False
-        self._registered_boot_id: str | None = None
 
         gateway_url, eff_token = resolve_trade_endpoint()
         self.client = BridgeHttpClient(gateway_url, token=eff_token)
@@ -184,8 +182,6 @@ class XtQuantTrader:
         self.connected = False
         self.sse_consumer.stop()
         self.client.close()
-        unregister_trader_instance(self._registered_boot_id)
-        self._registered_boot_id = None
 
         executors = (self._async_io_executor, self.executor, self.relaxed_resp_executor)
         self._async_io_executor = None
@@ -256,7 +252,6 @@ class XtQuantTrader:
             self.connected = False
             return -1
 
-        self._sync_boot_id(str(ping_data.get("boot_id", "")))
         self.connected = True
         self.sse_consumer.start(account_ids=kernel_account_ids)
         return 0
@@ -740,12 +735,6 @@ class XtQuantTrader:
 
     # ======================== 回调派发与保序 ========================
 
-    def _sync_boot_id(self, boot_id: str) -> None:
-        if boot_id != self._registered_boot_id:
-            unregister_trader_instance(self._registered_boot_id)
-            self._registered_boot_id = boot_id
-            register_trader_instance(boot_id)
-
     def _invoke_cb_safe(self, handler: Callable[..., Any], *args: Any, label: str) -> None:
         try:
             handler(*args)
@@ -837,8 +826,6 @@ class XtQuantTrader:
             return True
 
     def _dispatch_event(self, event_name: str, data: Any, client_req_id: str = "") -> None:
-        if event_name == "connected" and (cur_boot_id := self.client.boot_id):
-            self._sync_boot_id(cur_boot_id)
         if self._try_queue_async_event(event_name, data, client_req_id):
             return
 

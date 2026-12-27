@@ -117,7 +117,7 @@
 
 返回内核详细诊断快照，包含：
 
-- 基础信息：`version`、`boot_id`、`uptime`、`capabilities`、`bind_host`、`port`、`insecure_open`、`read_only`、`trading_paused`、`shared_warning`。
+- 基础信息：`version`、`boot_id`、`uptime`、`capabilities`、`bind_host`、`port`、`insecure_open`、`read_only`、`trading_paused`。
 - `poll`：`count`、`last_ms`、`max_ms`。
 - `trader`（纯行情实例为 `null`）：`account_ids`、`ready`、`trading_date`、`accounts`（各账号的 `status`、`ready`、`tracked_orders`、`pending_cancels`）、`sse_clients`、`sse_buffer_len`、`last_seq`、`tracked_orders`、`pending_http_acks`、`pending_cancels`、`last_callbacks`。
 - `xtdata`：`ready`、`queue_depth`、`queue_max`、`active_subscriptions`、`data_sse_clients`、`grace_clients`。
@@ -262,7 +262,7 @@ data: {"version":"0.1.1","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
 
 ## 5. 远程行情 `xtdata` 端点与 `XTB1` 帧格式
 
-远程行情端点在交易实例与纯行情实例上均可访问（高频或大批量拉取建议拆分独立纯行情实例）。
+远程行情端点在交易实例（单内核默认模式）与纯行情实例（可选双内核模式）上均可访问。
 
 ### 5.1 行情与数据 HTTP 端点
 
