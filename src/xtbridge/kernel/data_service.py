@@ -20,7 +20,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 from ..codec import (
     FRAME_CONTENT_TYPE,
@@ -139,6 +139,27 @@ def _merge_quote_bars(existing: list[Any], incoming: list[Any]) -> list[Any]:
         else:
             merged.append(bar)
     return merged
+
+
+def _exec_instrument_detail(mod: Any, p: dict[str, Any]) -> Any:
+    iscomplete = bool(p.get("iscomplete", False))
+    if "stock_list" in p:
+        return mod.get_instrument_detail_list(_list_param(p, "stock_list"), iscomplete=iscomplete)
+    return mod.get_instrument_detail(str(p.get("stock_code", "")), iscomplete=iscomplete)
+
+
+_JSON_DATA_ACTIONS: dict[str, Callable[[Any, dict[str, Any]], Any]] = {
+    "full_tick": lambda mod, p: mod.get_full_tick(_list_param(p, "code_list")),
+    "instrument_detail": _exec_instrument_detail,
+    "instrument_type": lambda mod, p: mod.get_instrument_type(
+        str(p.get("stock_code", "")), variety_list=p.get("variety_list")
+    ),
+    "sector_stocks": lambda mod, p: mod.get_stock_list_in_sector(
+        str(p.get("sector_name", "")), real_timetag=p.get("real_timetag", -1)
+    ),
+    "sector_list": lambda mod, _p: mod.get_sector_list(),
+    "index_weight": lambda mod, p: mod.get_index_weight(str(p.get("index_code", ""))),
+}
 
 
 class XtDataService:
@@ -425,72 +446,44 @@ class XtDataService:
             self.logger.error(f"xtdata backend load error: {exc}")
             return self._json_err(task.req_id, "XTDATA_UNAVAILABLE", str(exc))
 
-        p = task.params
         try:
-            match task.action:
-                case "full_tick":
-                    res = mod.get_full_tick(_list_param(p, "code_list"))
-                case "market_ex":
-                    t_api = time.perf_counter()
-                    fn = mod.get_local_data if p.get("local_only") else mod.get_market_data_ex
-                    res = fn(**_market_query_kwargs(p))
-                    api_ms = round((time.perf_counter() - t_api) * 1000.0, 2)
-                    return self._frame_ok(task.req_id, res, api_ms=api_ms)
-                case "market":
-                    return self._frame_ok(
-                        task.req_id, mod.get_market_data(**_market_query_kwargs(p))
-                    )
-                case "instrument_detail":
-                    iscomplete = bool(p.get("iscomplete", False))
-                    if "stock_list" in p:
-                        res = mod.get_instrument_detail_list(
-                            _list_param(p, "stock_list"), iscomplete=iscomplete
-                        )
-                    else:
-                        res = mod.get_instrument_detail(
-                            str(p.get("stock_code", "")), iscomplete=iscomplete
-                        )
-                case "instrument_type":
-                    res = mod.get_instrument_type(
-                        str(p.get("stock_code", "")), variety_list=p.get("variety_list")
-                    )
-                case "sector_stocks":
-                    res = mod.get_stock_list_in_sector(
-                        str(p.get("sector_name", "")), real_timetag=p.get("real_timetag", -1)
-                    )
-                case "sector_list":
-                    res = mod.get_sector_list()
-                case "trading_dates":
-                    return self._handle_trading_dates(task, mod)
-                case "divid_factors":
-                    res = mod.get_divid_factors(str(p.get("stock_code", "")), **_time_range_str(p))
-                    return self._frame_ok(task.req_id, res)
-                case "financial":
-                    res = mod.get_financial_data(
-                        stock_list=_list_param(p, "stock_list"),
-                        table_list=_list_param(p, "table_list"),
-                        **_time_range_str(p),
-                        report_type=str(p.get("report_type", "report_time")),
-                    )
-                    return self._frame_ok(task.req_id, res)
-                case "index_weight":
-                    res = mod.get_index_weight(str(p.get("index_code", "")))
-                case "meta":
-                    return self._handle_meta(task, mod)
-                case "download":
-                    return self._handle_download(task, mod)
-                case "subscribe":
-                    return self._handle_subscribe(task, mod)
-                case "unsubscribe":
-                    return self._handle_unsubscribe(task, mod)
-                case _:
-                    return self._json_err(
-                        task.req_id, "INVALID_PARAM", f"unknown data action: {task.action}"
-                    )
-            return self._json_ok(task.req_id, res, accept_gzip=task.accept_gzip)
+            if (json_action := _JSON_DATA_ACTIONS.get(task.action)) is not None:
+                res = json_action(mod, task.params)
+                return self._json_ok(task.req_id, res, accept_gzip=task.accept_gzip)
+            if (handler := self._TASK_HANDLERS.get(task.action)) is not None:
+                return handler(self, task, mod)
+            return self._json_err(
+                task.req_id, "INVALID_PARAM", f"unknown data action: {task.action}"
+            )
         except Exception as exc:
             self.logger.error(f"xtdata action={task.action} error: {exc}")
             return self._json_err(task.req_id, "XTDATA_API_ERROR", str(exc))
+
+    def _handle_market_ex(self, task: DataTask, mod: Any) -> DataResult:
+        p = task.params
+        t_api = time.perf_counter()
+        fn = mod.get_local_data if p.get("local_only") else mod.get_market_data_ex
+        res = fn(**_market_query_kwargs(p))
+        api_ms = round((time.perf_counter() - t_api) * 1000.0, 2)
+        return self._frame_ok(task.req_id, res, api_ms=api_ms)
+
+    def _handle_market(self, task: DataTask, mod: Any) -> DataResult:
+        return self._frame_ok(task.req_id, mod.get_market_data(**_market_query_kwargs(task.params)))
+
+    def _handle_divid_factors(self, task: DataTask, mod: Any) -> DataResult:
+        p = task.params
+        res = mod.get_divid_factors(str(p.get("stock_code", "")), **_time_range_str(p))
+        return self._frame_ok(task.req_id, res)
+
+    def _handle_financial(self, task: DataTask, mod: Any) -> DataResult:
+        p = task.params
+        res = mod.get_financial_data(
+            stock_list=_list_param(p, "stock_list"),
+            table_list=_list_param(p, "table_list"),
+            **_time_range_str(p),
+            report_type=str(p.get("report_type", "report_time")),
+        )
+        return self._frame_ok(task.req_id, res)
 
     def _handle_trading_dates(self, task: DataTask, mod: Any) -> DataResult:
         p = task.params
@@ -661,3 +654,15 @@ class XtDataService:
 
         mod.unsubscribe_quote(rec.remote_seq)
         return self._json_ok(task.req_id, {"unsubscribed": True}, accept_gzip=False)
+
+    _TASK_HANDLERS: ClassVar[dict[str, Callable[[XtDataService, DataTask, Any], DataResult]]] = {
+        "market_ex": _handle_market_ex,
+        "market": _handle_market,
+        "divid_factors": _handle_divid_factors,
+        "financial": _handle_financial,
+        "trading_dates": _handle_trading_dates,
+        "meta": _handle_meta,
+        "download": _handle_download,
+        "subscribe": _handle_subscribe,
+        "unsubscribe": _handle_unsubscribe,
+    }

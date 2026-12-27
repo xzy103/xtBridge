@@ -56,13 +56,21 @@ extend-exclude = ["xtquant", "scripts"]
 exclude = ["README.md"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "C901", "PLR0912", "PLR0915"]
 # 允许中文注释与文档字符串使用全角标点
 ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 12
+
+[tool.ruff.lint.pylint]
+max-branches = 15
+max-statements = 60
 
 [tool.ruff.lint.per-file-ignores]
 "src/xtbridge/_bootstrap.py" = ["E501"]
 "src/xtbridge/xtconstant.py" = ["E501", "RUF"]
+"tests/**" = ["C901", "PLR0912", "PLR0915"]
 
 [tool.ty.environment]
 python-version = "3.12"

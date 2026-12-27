@@ -664,6 +664,57 @@ class KernelServer(_TraderMixin):
                 return "FORBIDDEN_HOST", f"Host header {raw_host!r} is not allowed on loopback"
         return None
 
+    def _dispatch_trader_get(
+        self,
+        conn: _Conn,
+        path: str,
+        qs: QueryParams,
+        headers: Headers,
+        *,
+        close: bool,
+    ) -> bool:
+        match path:
+            case "/v1/events":
+                self._handle_sse(conn, qs, headers)
+            case "/v1/asset":
+                self._handle_asset(conn, qs, close=close)
+            case "/v1/positions":
+                self._handle_positions(conn, qs, close=close)
+            case "/v1/orders":
+                self._handle_orders_get(conn, qs, close=close)
+            case "/v1/trades":
+                self._handle_trades(conn, qs, close=close)
+            case "/v1/accounts":
+                self._handle_accounts(conn, close=close)
+            case "/v1/account/status":
+                self._handle_account_status(conn, close=close)
+            case _:
+                return False
+        return True
+
+    def _dispatch_trader_post(
+        self,
+        conn: _Conn,
+        path: str,
+        body: bytes,
+        *,
+        close: bool,
+    ) -> bool:
+        match path:
+            case "/v1/orders":
+                self._handle_order_post(conn, body, close=close)
+            case "/v1/orders/cancel":
+                self._handle_order_cancel(conn, body, close=close)
+            case "/v1/subscribe":
+                self._handle_subscribe(conn, body, close=close)
+            case "/v1/admin/pause":
+                self._handle_admin_pause(conn, body, close=close)
+            case "/v1/admin/cancel_all":
+                self._handle_admin_cancel_all(conn, body, close=close)
+            case _:
+                return False
+        return True
+
     def _dispatch_trader(
         self,
         conn: _Conn,
@@ -686,33 +737,13 @@ class KernelServer(_TraderMixin):
             return
 
         self._mark_trader_used()
-        match (method, path):
-            case ("GET", "/v1/events"):
-                self._handle_sse(conn, qs, headers)
-            case ("GET", "/v1/asset"):
-                self._handle_asset(conn, qs, close=close)
-            case ("GET", "/v1/positions"):
-                self._handle_positions(conn, qs, close=close)
-            case ("GET", "/v1/orders"):
-                self._handle_orders_get(conn, qs, close=close)
-            case ("GET", "/v1/trades"):
-                self._handle_trades(conn, qs, close=close)
-            case ("POST", "/v1/orders"):
-                self._handle_order_post(conn, body, close=close)
-            case ("POST", "/v1/orders/cancel"):
-                self._handle_order_cancel(conn, body, close=close)
-            case ("GET", "/v1/accounts"):
-                self._handle_accounts(conn, close=close)
-            case ("GET", "/v1/account/status"):
-                self._handle_account_status(conn, close=close)
-            case ("POST", "/v1/subscribe"):
-                self._handle_subscribe(conn, body, close=close)
-            case ("POST", "/v1/admin/pause"):
-                self._handle_admin_pause(conn, body, close=close)
-            case ("POST", "/v1/admin/cancel_all"):
-                self._handle_admin_cancel_all(conn, body, close=close)
-            case _:
-                self._send_err(conn, 404, "NOT_FOUND", f"not found: {method} {path}", close=close)
+        handled = (
+            self._dispatch_trader_get(conn, path, qs, headers, close=close)
+            if method == "GET"
+            else method == "POST" and self._dispatch_trader_post(conn, path, body, close=close)
+        )
+        if not handled:
+            self._send_err(conn, 404, "NOT_FOUND", f"not found: {method} {path}", close=close)
 
     def _dispatch(
         self,
