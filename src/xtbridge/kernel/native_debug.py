@@ -34,6 +34,26 @@ _LIVE_DEBUG_WARNING = (
     "当前内核配置了资金账号：断点暂停会阻塞大 QMT 主线程的行情回调与界面响应，"
     "请勿在实盘高频期间长时间驻留（超时将自动恢复执行）。"
 )
+_DAP_OPEN_WARNING = (
+    "安全警告: DAP 调试服务无令牌鉴权且当前 ALLOWED_IPS 包含 0.0.0.0，"
+    "同网段任意主机均可直连调试端口；跨机调试建议在 ALLOWED_IPS 中指定精确客户端 IP。"
+)
+
+
+def _create_listen_socket(bind_host: str, port: int) -> tuple[socket.socket, int]:
+    """创建并绑定调试监听 socket，失败时确保关闭句柄避免泄漏。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
+        sock.setsockopt(socket.SOL_SOCKET, sock_opt, 1)
+        sock.bind((bind_host, port))
+        sock.listen(4)
+        sock.settimeout(0.2)
+        return sock, int(sock.getsockname()[1])
+    except Exception:
+        with contextlib.suppress(OSError):
+            sock.close()
+        raise
 
 
 def canonical_path(path: str) -> str:
@@ -133,6 +153,52 @@ class _ScopedBdb(bdb.Bdb):
         super().__init__(skip=None)
         self._get_tracked_files = get_tracked_files
         self._canonic_cache: dict[str, str] = {}
+        self._breaks_lock = threading.RLock()
+
+    def set_break(
+        self,
+        filename: str,
+        lineno: int,
+        temporary: bool = False,
+        cond: str | None = None,
+        funcname: str | None = None,
+    ) -> str | None:
+        with self._breaks_lock:
+            return super().set_break(
+                filename,
+                lineno,
+                temporary=temporary,
+                cond=cond,
+                funcname=funcname,
+            )
+
+    def clear_all_file_breaks(self, filename: str) -> str | None:
+        with self._breaks_lock:
+            return super().clear_all_file_breaks(filename)
+
+    def clear_all_breaks(self) -> str | None:
+        with self._breaks_lock:
+            return super().clear_all_breaks()
+
+    def get_file_breaks(self, filename: str) -> list[int]:
+        with self._breaks_lock:
+            return list(super().get_file_breaks(filename))
+
+    def break_here(self, frame: types.FrameType) -> bool:
+        with self._breaks_lock:
+            return super().break_here(frame)
+
+    def has_breakpoints(self) -> bool:
+        with self._breaks_lock:
+            return bool(self.breaks)
+
+    def list_breakpoints(self) -> list[dict[str, Any]]:
+        with self._breaks_lock:
+            return [
+                {"file": fname, "line": ln}
+                for fname, lines in self.breaks.items()
+                for ln in list(lines)
+            ]
 
     def canonic(self, filename: str) -> str:
         cached = self._canonic_cache.get(filename)
@@ -262,13 +328,7 @@ class _RemotePdbSession(_ScopedBdb, pdb.Pdb):
         self.paused = False
         self.active = True
 
-        self._listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
-        self._listen_sock.setsockopt(socket.SOL_SOCKET, sock_opt, 1)
-        self._listen_sock.bind((bind_host, port))
-        self._listen_sock.listen(4)
-        self._listen_sock.settimeout(0.2)
-        self.port: int = int(self._listen_sock.getsockname()[1])
+        self._listen_sock, self.port = _create_listen_socket(bind_host, port)
 
         self._accept_thread = threading.Thread(
             target=self._accept_loop,
@@ -340,45 +400,43 @@ class _RemotePdbSession(_ScopedBdb, pdb.Pdb):
                 sock.close()
 
     def apply_breakpoints(self, specs: Sequence[BreakpointSpec]) -> list[dict[str, Any]]:
-        self.clear_all_breaks()
-        tracked = self._get_tracked_files()
-        results: list[dict[str, Any]] = []
-        for spec in specs:
-            resolved = _resolve_breakpoint_file(spec.file, tracked)
-            if resolved is None:
-                results.append(
-                    {
-                        "file": spec.file,
-                        "line": spec.line,
-                        "verified": False,
-                        "message": "file not deployed",
-                    }
-                )
-                continue
-            canon, display = resolved
-            if not _is_valid_cached_line(canon, spec.line):
+        with self._breaks_lock:
+            self.clear_all_breaks()
+            tracked = self._get_tracked_files()
+            results: list[dict[str, Any]] = []
+            for spec in specs:
+                resolved = _resolve_breakpoint_file(spec.file, tracked)
+                if resolved is None:
+                    results.append(
+                        {
+                            "file": spec.file,
+                            "line": spec.line,
+                            "verified": False,
+                            "message": "file not deployed",
+                        }
+                    )
+                    continue
+                canon, display = resolved
+                if not _is_valid_cached_line(canon, spec.line):
+                    results.append(
+                        {
+                            "file": display,
+                            "line": spec.line,
+                            "verified": False,
+                            "message": "line out of range",
+                        }
+                    )
+                    continue
+                err = self.set_break(canon, spec.line, cond=spec.condition)
                 results.append(
                     {
                         "file": display,
                         "line": spec.line,
-                        "verified": False,
-                        "message": "line out of range",
+                        "verified": err is None,
+                        "message": err or "",
                     }
                 )
-                continue
-            err = self.set_break(canon, spec.line, cond=spec.condition)
-            results.append(
-                {
-                    "file": display,
-                    "line": spec.line,
-                    "verified": err is None,
-                    "message": err or "",
-                }
-            )
-        return results
-
-    def has_breakpoints(self) -> bool:
-        return bool(self.breaks)
+            return results
 
     def _attach_io_and_interact(self, frame: types.FrameType) -> None:
         if self._stop_event.is_set():
@@ -444,13 +502,6 @@ class _RemotePdbSession(_ScopedBdb, pdb.Pdb):
             frame.f_trace = self.trace_dispatch
             sys.settrace(self.trace_dispatch)
 
-    def list_breakpoints(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for fname, lines in self.breaks.items():
-            for ln in lines:
-                out.append({"file": fname, "line": ln})
-        return out
-
     def is_client_connected(self) -> bool:
         return self._get_client_sock() is not None
 
@@ -510,13 +561,7 @@ class _DapDebugSession(_ScopedBdb):
         self.paused = False
         self.active = True
 
-        self._listen_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock_opt = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
-        self._listen_sock.setsockopt(socket.SOL_SOCKET, sock_opt, 1)
-        self._listen_sock.bind((bind_host, port))
-        self._listen_sock.listen(4)
-        self._listen_sock.settimeout(0.2)
-        self.port: int = int(self._listen_sock.getsockname()[1])
+        self._listen_sock, self.port = _create_listen_socket(bind_host, port)
 
         self._io_thread = threading.Thread(
             target=self._serve_loop,
@@ -711,23 +756,26 @@ class _DapDebugSession(_ScopedBdb):
 
         if resolved is not None:
             canon, display = resolved
-            self.clear_all_file_breaks(canon)
             bp_results: list[dict[str, Any]] = []
-            for item in raw_bps:
-                ln = int(item.get("line", 0)) if isinstance(item, dict) else 0
-                cond = item.get("condition") if isinstance(item, dict) else None
-                if _is_valid_cached_line(canon, ln):
-                    err = self.set_break(canon, ln, cond=cond or None)
-                    bp_results.append(
-                        {
-                            "verified": err is None,
-                            "line": ln,
-                            "source": {"path": display},
-                            "message": err or "",
-                        }
-                    )
-                else:
-                    bp_results.append({"verified": False, "line": ln, "message": "invalid line"})
+            with self._breaks_lock:
+                self.clear_all_file_breaks(canon)
+                for item in raw_bps:
+                    ln = int(item.get("line", 0)) if isinstance(item, dict) else 0
+                    cond = item.get("condition") if isinstance(item, dict) else None
+                    if _is_valid_cached_line(canon, ln):
+                        err = self.set_break(canon, ln, cond=cond or None)
+                        bp_results.append(
+                            {
+                                "verified": err is None,
+                                "line": ln,
+                                "source": {"path": display},
+                                "message": err or "",
+                            }
+                        )
+                    else:
+                        bp_results.append(
+                            {"verified": False, "line": ln, "message": "invalid line"}
+                        )
             self._send_response(req, body={"breakpoints": bp_results})
             return
 
@@ -855,45 +903,43 @@ class _DapDebugSession(_ScopedBdb):
         )
 
     def apply_breakpoints(self, specs: Sequence[BreakpointSpec]) -> list[dict[str, Any]]:
-        self.clear_all_breaks()
-        tracked = self._get_tracked_files()
-        results: list[dict[str, Any]] = []
-        for spec in specs:
-            resolved = _resolve_breakpoint_file(spec.file, tracked)
-            if resolved is None:
-                results.append(
-                    {
-                        "file": spec.file,
-                        "line": spec.line,
-                        "verified": False,
-                        "message": "file not deployed",
-                    }
-                )
-                continue
-            canon, display = resolved
-            if not _is_valid_cached_line(canon, spec.line):
+        with self._breaks_lock:
+            self.clear_all_breaks()
+            tracked = self._get_tracked_files()
+            results: list[dict[str, Any]] = []
+            for spec in specs:
+                resolved = _resolve_breakpoint_file(spec.file, tracked)
+                if resolved is None:
+                    results.append(
+                        {
+                            "file": spec.file,
+                            "line": spec.line,
+                            "verified": False,
+                            "message": "file not deployed",
+                        }
+                    )
+                    continue
+                canon, display = resolved
+                if not _is_valid_cached_line(canon, spec.line):
+                    results.append(
+                        {
+                            "file": display,
+                            "line": spec.line,
+                            "verified": False,
+                            "message": "line out of range",
+                        }
+                    )
+                    continue
+                err = self.set_break(canon, spec.line, cond=spec.condition)
                 results.append(
                     {
                         "file": display,
                         "line": spec.line,
-                        "verified": False,
-                        "message": "line out of range",
+                        "verified": err is None,
+                        "message": err or "",
                     }
                 )
-                continue
-            err = self.set_break(canon, spec.line, cond=spec.condition)
-            results.append(
-                {
-                    "file": display,
-                    "line": spec.line,
-                    "verified": err is None,
-                    "message": err or "",
-                }
-            )
-        return results
-
-    def has_breakpoints(self) -> bool:
-        return bool(self.breaks)
+            return results
 
     def _collect_user_frames(self, top_frame: types.FrameType) -> list[types.FrameType]:
         tracked = self._get_tracked_files()
@@ -1009,13 +1055,6 @@ class _DapDebugSession(_ScopedBdb):
             frame.f_trace = self.trace_dispatch
             sys.settrace(self.trace_dispatch)
 
-    def list_breakpoints(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for fname, lines in self.breaks.items():
-            for ln in lines:
-                out.append({"file": fname, "line": ln})
-        return out
-
     def is_client_connected(self) -> bool:
         return self._client_event.is_set()
 
@@ -1109,10 +1148,15 @@ class NativeDebugManager:
         specs = _parse_breakpoint_specs(breakpoints)
         bp_results = session.apply_breakpoints(specs) if specs else []
 
-        warning = _LIVE_DEBUG_WARNING if self._has_live_accounts else ""
-        if warning:
-            self._emit_log("warning", warning, "debug")
-            self._logger.warning(f"native debug live warning: {warning}")
+        warnings_list: list[str] = []
+        if self._has_live_accounts:
+            warnings_list.append(_LIVE_DEBUG_WARNING)
+        if clean_mode == "dap" and self._allow_all_ips:
+            warnings_list.append(_DAP_OPEN_WARNING)
+        warning = "\n".join(warnings_list)
+        for item in warnings_list:
+            self._emit_log("warning", item, "debug")
+            self._logger.warning(f"native debug warning: {item}")
         self._logger.info(
             f"native debug started mode={clean_mode} listen={self._bind_host}:{session.port} "
             f"timeout={eff_timeout}s bps={len(bp_results)}"
@@ -1169,12 +1213,25 @@ class NativeDebugManager:
 
     def run_traced(self, fn: Callable[..., Any], *args: Any) -> Any:
         """在策略回调临界区内挂载会话级 ``breakpointhook`` 与按需 ``bdb`` 追踪。"""
-        session = self._session
-        if session is None or not session.active:
-            return fn(*args)
-
         sys_mod = cast(Any, sys)
         prev_hook = sys_mod.breakpointhook
+        session = self._session
+
+        if session is None or not session.active:
+
+            def _inactive_bp_hook(*_a: Any, **_kw: Any) -> Any:
+                self._emit_log(
+                    "warning",
+                    "检测到 breakpoint() 但当前未开启远程调试"
+                    "（请在 native.run 中设置 debug='on' 或 'vscode'），已自动跳过",
+                    "debug",
+                )
+
+            sys_mod.breakpointhook = _inactive_bp_hook
+            try:
+                return fn(*args)
+            finally:
+                sys_mod.breakpointhook = prev_hook
 
         def _bp_hook(*_a: Any, **_kw: Any) -> Any:
             caller = sys._getframe(1)

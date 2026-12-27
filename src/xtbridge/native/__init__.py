@@ -14,13 +14,16 @@ import math
 import os
 import pathlib
 import sys
+import threading
 import time
 from typing import Any, Literal, Protocol
 
 from ..client import BridgeError as _BridgeError
+from ._client import DEFAULT_DEPLOY_TIMEOUT as _DEFAULT_DEPLOY_TIMEOUT
 from ._client import DEFAULT_PULL_PORT as _DEFAULT_PULL_PORT
 from ._client import NativeClient as _NativeClient
 from ._client import NativeLogEvent as _NativeLogEvent
+from ._client import collect_source_bundle as _collect_source_bundle
 from ._client import resolve_native_config as _resolve_native_config
 from ._debug_client import RemotePdbClient as _RemotePdbClient
 from ._debug_client import format_dap_launch_hint as _format_dap_launch_hint
@@ -179,8 +182,12 @@ def _run_push_with_optional_debug(
     reset_on_exit: bool,
 ) -> int:
     mode = "reinit" if reinit else "hot"
+    client_kwargs: dict[str, Any] = {"ip": ip, "port": port, "token": token}
+    client_timeout = max(_DEFAULT_DEPLOY_TIMEOUT, debug_timeout + 15.0)
+    if debug_mode:
+        client_kwargs["timeout"] = client_timeout
 
-    with contextlib.closing(_NativeClient(ip=ip, port=port, token=token)) as client:
+    with contextlib.closing(_NativeClient(**client_kwargs)) as client:
         client.ping()
 
         if not debug_mode:
@@ -211,21 +218,22 @@ def _run_push_with_optional_debug(
                     with contextlib.suppress(Exception):
                         client.reset()
 
-        # 开启远程调试：先推送最新策略，再按会话启动 RemotePdb 或 DAP
-        res = client.push(target, entry=entry, mode=mode)
-        print(
-            f"[xtbridge.native] 已推送 gen={res.generation} entry={res.entry} "
-            f"hash={res.code_hash} ({res.elapsed_ms}ms)"
-        )
+        # 开启远程调试：先本地打包并预检语法，再启动调试会话并推送策略（支持调试 init/after_init）
+        files, entry_mod = _collect_source_bundle(target, entry=entry)
+        for item in files.values():
+            compile(item["code"], item["path"], "exec")
+
         dbg_info = _start_debug_session(
             client,
             debug_mode=debug_mode,
             timeout=debug_timeout,
         )
         if warning := dbg_info.get("warning"):
-            print(f"[xtbridge.native] WARNING: {warning}")
+            for warn_line in str(warning).splitlines():
+                print(f"[xtbridge.native] WARNING: {warn_line}")
 
         log_stream = None
+        push_thread: threading.Thread | None = None
         try:
             if debug_mode == "pdb":
                 pdb_client = _RemotePdbClient(
@@ -233,6 +241,7 @@ def _run_push_with_optional_debug(
                     int(dbg_info["port"]),
                     str(dbg_info["token"]),
                 )
+                pdb_client.connect()
 
                 def _on_pdb_log(ev: _NativeLogEvent) -> None:
                     if not pdb_client.in_prompt:
@@ -244,15 +253,46 @@ def _run_push_with_optional_debug(
                     f"[xtbridge.native] RemotePdb 已就绪 -> {client.config.ip}:{dbg_info['port']} "
                     f"(断点超时自动恢复: {dbg_info['timeout']}s，输入 c 继续，:q 断开)"
                 )
+
+                def _push_async() -> None:
+                    with contextlib.closing(
+                        _NativeClient(ip=ip, port=port, token=token, timeout=client_timeout)
+                    ) as push_client:
+                        try:
+                            res = push_client.push_bundle(files, entry=entry_mod, mode=mode)
+                        except (_BridgeError, OSError, ValueError) as exc:
+                            print(f"[xtbridge.native] 推送失败: {exc}", file=sys.stderr)
+                            return
+                        print(
+                            f"[xtbridge.native] 已推送 gen={res.generation} entry={res.entry} "
+                            f"hash={res.code_hash} ({res.elapsed_ms}ms)"
+                        )
+                        if res.hook_error:
+                            print(
+                                f"[xtbridge.native] 钩子执行异常:\n{res.hook_error}",
+                                file=sys.stderr,
+                            )
+
+                push_thread = threading.Thread(
+                    target=_push_async,
+                    name="xtbridge-native-debug-push",
+                    daemon=True,
+                )
+                push_thread.start()
                 return pdb_client.interact()
 
-            # DAP 模式：打印 VS Code launch.json Attach 指引并保持热重载监听/日志流
+            # DAP 模式：先打印 VS Code Attach 指引再推送策略，确保 init 中的断点也可衔接调试
             print(
                 f"[xtbridge.native] DAP 调试服务已就绪 -> {client.config.ip}:{dbg_info['port']} "
                 f"(断点超时自动恢复: {dbg_info['timeout']}s)"
             )
             print("请在 VS Code .vscode/launch.json 中添加以下配置并点击 Attach：")
             print(_format_dap_launch_hint(client.config.ip, int(dbg_info["port"])))
+            res = client.push_bundle(files, entry=entry_mod, mode=mode)
+            print(
+                f"[xtbridge.native] 已推送 gen={res.generation} entry={res.entry} "
+                f"hash={res.code_hash} ({res.elapsed_ms}ms)"
+            )
             if watch:
                 watcher = _NativeWatcher(
                     client,
@@ -275,6 +315,8 @@ def _run_push_with_optional_debug(
                 log_stream.stop()
             with contextlib.suppress(Exception):
                 client.stop_debug()
+            if push_thread is not None and push_thread.is_alive():
+                push_thread.join(timeout=2.0)
             if reset_on_exit:
                 with contextlib.suppress(Exception):
                     client.reset()
@@ -339,7 +381,7 @@ def run(
                 debug_timeout=eff_debug_timeout,
                 reset_on_exit=reset_on_exit,
             )
-    except (_BridgeError, FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (_BridgeError, FileNotFoundError, SyntaxError, ValueError, RuntimeError) as exc:
         print(f"[xtbridge.native] ERROR: {exc}", file=sys.stderr)
         raise SystemExit(1) from None
     raise SystemExit(rc)

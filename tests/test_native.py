@@ -1011,3 +1011,355 @@ def test_remote_pdb_client_tracks_prompt_state() -> None:
         for c in accepted:
             c.close()
         srv.close()
+
+
+def test_remote_pdb_client_preserves_coalesced_handshake_prompt() -> None:
+    from xtbridge.native._debug_client import RemotePdbClient
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    accepted: list[socket.socket] = []
+
+    def _accept() -> None:
+        conn, _ = srv.accept()
+        accepted.append(conn)
+        assert conn.recv(64).startswith(b"AUTH tok_coalesced")
+        # 模拟首帧与提示符与 OK\n 同包到达
+        conn.sendall(b"OK\n> demo.py(3)init()\n(qmt-pdb) ")
+
+    t = threading.Thread(target=_accept, daemon=True)
+    t.start()
+    out_buf = io.StringIO()
+    client = RemotePdbClient(
+        "127.0.0.1",
+        port,
+        "tok_coalesced",
+        stdin=io.StringIO(":q\n"),
+        stdout=out_buf,
+    )
+    try:
+        client.connect()
+        t.join(timeout=2.0)
+        recv_th = threading.Thread(target=client._recv_loop, daemon=True)
+        recv_th.start()
+        assert wait_until(lambda: client.in_prompt, timeout=2.0)
+        assert "> demo.py(3)init()" in out_buf.getvalue()
+        assert "(qmt-pdb)" in out_buf.getvalue()
+        client.close()
+        recv_th.join(timeout=2.0)
+    finally:
+        for c in accepted:
+            c.close()
+        srv.close()
+
+
+def test_hot_reload_and_rollback_preserve_linecache_for_breakpoints(
+    tmp_path: pathlib.Path,
+) -> None:
+    import linecache
+    import os
+
+    strat_path = str((tmp_path / "hot_lc.py").resolve())
+    canon = os.path.normcase(strat_path)
+    code_v1 = "def handlebar(ContextInfo):\n    ContextInfo.ver = 1\n"
+    code_v2 = "def handlebar(ContextInfo):\n    x = 2\n    ContextInfo.ver = x\n"
+    code_bad = "def handlebar(ContextInfo):\n    pass\nraise RuntimeError('import boom')\n"
+
+    with (
+        MockQmtKernel(account_id="") as k,
+        NativeClient(ip=k.host, port=k.port) as client,
+    ):
+        client.push_bundle({"hot_lc": {"path": strat_path, "code": code_v1}}, entry="hot_lc")
+        assert canon in linecache.cache
+
+        # 热重载更新同路径文件后，linecache 保留新版本源码且调试断点校验通过
+        client.push_bundle(
+            {"hot_lc": {"path": strat_path, "code": code_v2}}, entry="hot_lc", mode="hot"
+        )
+        assert canon in linecache.cache
+        assert "x = 2" in "".join(linecache.getlines(canon))
+
+        dbg = client.start_debug(
+            mode="pdb",
+            breakpoints=[{"file": strat_path, "line": 3}],
+            timeout=5.0,
+        )
+        try:
+            assert dbg["breakpoints"][0]["verified"] is True
+        finally:
+            client.stop_debug()
+
+        # 新版本导入失败回滚后，上一代存活策略的 linecache 源码仍保持完整
+        with pytest.raises(BridgeError) as exc_info:
+            client.push_bundle(
+                {"hot_lc": {"path": strat_path, "code": code_bad}}, entry="hot_lc", mode="hot"
+            )
+        assert exc_info.value.code == "NATIVE_DEPLOY_ERROR"
+        assert canon in linecache.cache
+        assert "x = 2" in "".join(linecache.getlines(canon))
+
+
+def test_native_runtime_exposes_struct_type_placeholders() -> None:
+    code = (
+        "from xtbridge.native import (\n"
+        "    CAccountDetail,\n"
+        "    CDealDetail,\n"
+        "    ContextInfo,\n"
+        "    COrderDetail,\n"
+        "    CPositionDetail,\n"
+        ")\n"
+        "def init(ContextInfo: ContextInfo) -> None:\n"
+        "    ContextInfo.types_ok = all(\n"
+        "        isinstance(t, type)\n"
+        "        for t in (CAccountDetail, COrderDetail, CDealDetail, CPositionDetail)\n"
+        "    )\n"
+    )
+    with (
+        MockQmtKernel(account_id="") as k,
+        NativeClient(ip=k.host, port=k.port) as client,
+    ):
+        res = client.push_bundle({"typed_strat": {"path": "typed_strat.py", "code": code}})
+        assert res.hook_error == ""
+        assert k.ctx.__dict__["types_ok"] is True
+
+
+def test_run_time_failure_does_not_poison_dedup_registry() -> None:
+    code = (
+        "def on_tick(ContextInfo):\n"
+        "    ContextInfo.ticks = getattr(ContextInfo, 'ticks', 0) + 1\n"
+        "def init(ContextInfo):\n"
+        "    ContextInfo.run_time('on_tick', '1nSecond', '2024-01-01 09:30:00', 'SH')\n"
+    )
+    with (
+        MockQmtKernel(account_id="") as k,
+        NativeClient(ip=k.host, port=k.port) as client,
+    ):
+        orig_run_time = k.ctx.run_time
+        attempts = {"n": 0}
+
+        def _flaky_run_time(func_name: str, interval: str, start_time: str, market: str) -> None:
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("transient timer error")
+            orig_run_time(func_name, interval, start_time, market)
+
+        k.ctx.run_time = _flaky_run_time  # type: ignore[method-assign]
+
+        # 首次注册失败不应污染去重集合
+        res1 = client.push_bundle({"rt_fail": {"path": "rt_fail.py", "code": code}}, mode="reinit")
+        assert "transient timer error" in res1.hook_error
+
+        # 重试应真实向大 QMT 注册定时器
+        res2 = client.push_bundle({"rt_fail": {"path": "rt_fail.py", "code": code}}, mode="reinit")
+        assert res2.hook_error == ""
+        assert attempts["n"] == 2
+        assert k.fire_run_time("on_tick") == 1
+        assert k.ctx.__dict__["ticks"] == 1
+
+
+def test_dap_open_ip_warning_and_socket_cleanup_on_bind_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from xtbridge.kernel import native_debug as nd
+
+    with (
+        MockQmtKernel(account_id="", allowed_ips=("0.0.0.0",), token="sec-tok") as k,
+        NativeClient(ip=k.host, port=k.port, token="sec-tok") as client,
+    ):
+        dbg = client.start_debug(mode="dap", timeout=5.0, port=0)
+        try:
+            assert "ALLOWED_IPS" in dbg["warning"]
+            assert "无令牌鉴权" in dbg["warning"]
+        finally:
+            client.stop_debug()
+
+    # 绑定冲突时，监听 socket 必须在异常路径及时关闭
+    closed_flags: list[bool] = []
+    real_socket_cls = socket.socket
+
+    class _TrackedSocket(real_socket_cls):
+        def close(self) -> None:
+            closed_flags.append(True)
+            super().close()
+
+    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    blocker.bind(("127.0.0.1", 0))
+    blocker.listen(1)
+    occupied_port = blocker.getsockname()[1]
+    try:
+        monkeypatch.setattr(nd.socket, "socket", _TrackedSocket)
+        with pytest.raises(OSError):
+            nd._create_listen_socket("127.0.0.1", occupied_port)
+        assert closed_flags == [True]
+    finally:
+        blocker.close()
+
+
+def test_inactive_debug_skips_breakpoint_and_pdb_debugs_init(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    # 未开启远程调试时，策略中残留的 breakpoint() 自动跳过而不阻塞大 QMT 主线程
+    strat_skip = tmp_path / "skip_bp.py"
+    strat_skip.write_text(
+        "def init(ContextInfo):\n    breakpoint()\n    ContextInfo.done_without_debug = True\n",
+        encoding="utf-8",
+    )
+    with (
+        MockQmtKernel(account_id="") as k,
+        NativeClient(ip=k.host, port=k.port) as client,
+    ):
+        res = client.push(strat_skip, mode="reinit")
+        assert res.hook_error == ""
+        assert k.ctx.__dict__["done_without_debug"] is True
+        assert k.server is not None and k.server.native_runner is not None
+        assert any(
+            "未开启远程调试" in rec.payload.get("text", "")
+            for rec in k.server.native_runner.log_buffer
+        )
+
+    # 开启 debug="on" 时，先建立远程 PDB 通道再推送策略，可直接在 init() 中命中断点并继续执行
+    strat_init_bp = tmp_path / "init_bp.py"
+    strat_init_bp.write_text(
+        "def init(ContextInfo):\n"
+        "    seed = 77\n"
+        "    breakpoint()\n"
+        "    ContextInfo.init_val = seed + 1\n",
+        encoding="utf-8",
+    )
+    live_native = importlib.import_module("xtbridge.native")
+    from xtbridge.native._debug_client import RemotePdbClient
+
+    pdb_out = io.StringIO()
+
+    with MockQmtKernel(account_id="") as k2:
+
+        class _InteractiveScriptedStdin:
+            def __init__(self, owner: RemotePdbClient) -> None:
+                self._owner = owner
+                self._step = 0
+
+            def readline(self) -> str:
+                if self._step == 0:
+                    self._step += 1
+                    assert wait_until(lambda: self._owner.in_prompt, timeout=3.0)
+                    return "p seed\n"
+                if self._step == 1:
+                    self._step += 1
+                    assert wait_until(lambda: "77" in pdb_out.getvalue(), timeout=3.0)
+                    return "c\n"
+                assert wait_until(lambda: k2.ctx.__dict__.get("init_val") == 78, timeout=3.0)
+                return ":q\n"
+
+        class _ScriptedPdbClient(RemotePdbClient):
+            def __init__(self, host: str, port: int, token: str) -> None:
+                super().__init__(host, port, token, stdout=pdb_out)
+                self._stdin = _InteractiveScriptedStdin(self)  # type: ignore[assignment]
+
+        monkeypatch.setattr(live_native, "_RemotePdbClient", _ScriptedPdbClient)
+        rc = live_native._run_push_with_optional_debug(
+            strat_init_bp,
+            entry="",
+            ip=k2.host,
+            port=k2.port,
+            token="",
+            watch=False,
+            reinit=True,
+            debug_mode="pdb",
+            debug_timeout=5.0,
+            reset_on_exit=False,
+        )
+        assert rc == 0
+        assert k2.ctx.__dict__.get("init_val") == 78
+        assert "77" in pdb_out.getvalue()
+
+
+def test_dap_concurrent_breakpoint_updates_are_thread_safe(tmp_path: pathlib.Path) -> None:
+    import linecache
+    import os
+
+    from xtbridge.kernel.audit import AuditLogger
+    from xtbridge.kernel.native_debug import BreakpointSpec, _DapDebugSession
+
+    fp = str((tmp_path / "conc_bp.py").resolve())
+    canon = os.path.normcase(fp)
+    src = "a = 1\nb = 2\nc = 3\nd = 4\n"
+    src_lines: list[str] = list(src.splitlines(True))
+    linecache.cache[canon] = (len(src), None, src_lines, fp)
+
+    session = _DapDebugSession(
+        session_id="dbg-conc",
+        bind_host="127.0.0.1",
+        port=0,
+        allowed_ips=frozenset({"127.0.0.1"}),
+        allow_all_ips=False,
+        timeout=5.0,
+        get_tracked_files=lambda: {canon: fp},
+        emit_log=lambda *_a: None,
+        logger=AuditLogger(enabled=False, echo=False),
+    )
+    errors: list[Exception] = []
+    stop_ev = threading.Event()
+
+    def _writer() -> None:
+        try:
+            for idx in range(100):
+                ln = (idx % 4) + 1
+                session.apply_breakpoints([BreakpointSpec(file=fp, line=ln)])
+        except Exception as exc:
+            errors.append(exc)
+        finally:
+            stop_ev.set()
+
+    th = threading.Thread(target=_writer, daemon=True)
+    th.start()
+    try:
+        while not stop_ev.is_set():
+            _ = session.has_breakpoints()
+            _ = session.get_file_breaks(canon)
+            _ = session.list_breakpoints()
+        th.join(timeout=3.0)
+        assert errors == []
+    finally:
+        session.stop()
+        linecache.cache.pop(canon, None)
+
+
+def test_pull_runner_flushes_done_once_and_server_bounds_logs(tmp_path: pathlib.Path) -> None:
+    strat = tmp_path / "bt_once.py"
+    strat.write_text(
+        "def init(ContextInfo):\n"
+        "    print('bt_init')\n"
+        "def handlebar(ContextInfo):\n"
+        "    print(f'bar_{ContextInfo.barpos}')\n"
+        "def stop(ContextInfo):\n"
+        "    print('bt_stop_log')\n",
+        encoding="utf-8",
+    )
+    out_buf = io.StringIO()
+    pull_srv = NativePullServer(strat, port=0, out=out_buf, max_received_logs=5)
+    pull_srv.start_background()
+    try:
+        g: dict[str, Any] = {}
+        mount_pull(g, url=pull_srv.url, timeout=2.0)
+        ctx = MockContextInfo(do_back_test=True)
+        g["init"](ctx)
+        for i in range(1, 10):
+            ctx.barpos = i
+            ctx._is_last_bar = i == 9
+            g["handlebar"](ctx)
+        g["stop"](ctx)
+
+        # is_last_bar 与 stop 连续触发时仅打印一次完成摘要，且 stop 内日志仍正常送达
+        text = out_buf.getvalue()
+        assert text.count("回测完成:") == 1
+        assert "bt_stop_log" in text
+        # 服务端内存日志缓冲严格受 max_received_logs 限制
+        assert len(pull_srv.received_logs) == 5
+    finally:
+        pull_srv.close()

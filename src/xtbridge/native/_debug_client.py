@@ -35,6 +35,7 @@ class RemotePdbClient:
         self._stop_event = threading.Event()
         self._in_prompt = threading.Event()
         self._sock: socket.socket | None = None
+        self._pending_recv: bytes = b""
 
     @property
     def in_prompt(self) -> bool:
@@ -43,26 +44,43 @@ class RemotePdbClient:
 
     def connect(self) -> None:
         sock = socket.create_connection((self.host, self.port), timeout=self._timeout)
-        sock.settimeout(self._timeout)
-        sock.sendall(f"AUTH {self.token}\n".encode())
-        buf = bytearray()
-        while b"\n" not in buf and len(buf) < 256:
-            chunk = sock.recv(256)
-            if not chunk:
+        try:
+            sock.settimeout(self._timeout)
+            sock.sendall(f"AUTH {self.token}\n".encode())
+            buf = bytearray()
+            while b"\n" not in buf and len(buf) < 256:
+                chunk = sock.recv(256)
+                if not chunk:
+                    raise RuntimeError("RemotePdb 握手失败：连接已关闭")
+                buf.extend(chunk)
+            raw_reply, _, remainder = bytes(buf).partition(b"\n")
+            reply = raw_reply.decode("utf-8", errors="replace").strip()
+            if reply != "OK":
+                raise RuntimeError(f"RemotePdb 鉴权失败: {reply}")
+            sock.settimeout(0.5)
+        except Exception:
+            with contextlib.suppress(OSError):
                 sock.close()
-                raise RuntimeError("RemotePdb 握手失败：连接已关闭")
-            buf.extend(chunk)
-        reply = bytes(buf).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
-        if reply != "OK":
-            sock.close()
-            raise RuntimeError(f"RemotePdb 鉴权失败: {reply}")
-        sock.settimeout(0.5)
+            raise
+        self._pending_recv = remainder
         self._sock = sock
+
+    def _handle_received_chunk(self, chunk: bytes) -> None:
+        text = chunk.decode("utf-8", errors="replace")
+        if _PDB_PROMPT_MARKER in text:
+            self._in_prompt.set()
+        elif "[xtbridge.debug]" in text:
+            self._in_prompt.clear()
+        self._stdout.write(text)
+        self._stdout.flush()
 
     def _recv_loop(self) -> None:
         sock = self._sock
         if sock is None:
             return
+        if pending := self._pending_recv:
+            self._pending_recv = b""
+            self._handle_received_chunk(pending)
         while not self._stop_event.is_set():
             try:
                 chunk = sock.recv(4096)
@@ -72,13 +90,7 @@ class RemotePdbClient:
                 break
             if not chunk:
                 break
-            text = chunk.decode("utf-8", errors="replace")
-            if _PDB_PROMPT_MARKER in text:
-                self._in_prompt.set()
-            elif "[xtbridge.debug]" in text:
-                self._in_prompt.clear()
-            self._stdout.write(text)
-            self._stdout.flush()
+            self._handle_received_chunk(chunk)
         self._in_prompt.clear()
         self._stop_event.set()
 

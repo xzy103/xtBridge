@@ -112,14 +112,15 @@ class PullRunner:
         return data["files"], str(data.get("entry", ""))
 
     def flush_logs(self, *, done: bool = False) -> None:
-        if not self._pending_logs and not done:
+        send_done = done and not self._flushed_done
+        if not self._pending_logs and not send_done:
             return
         batch = list(self._pending_logs)
         self._pending_logs.clear()
         self._last_flush_mono = time.monotonic()
 
-        body_obj: dict[str, Any] = {"logs": batch, "done": done}
-        if done:
+        body_obj: dict[str, Any] = {"logs": batch, "done": send_done}
+        if send_done:
             self._flushed_done = True
             st = self.runner.status()
             body_obj["summary"] = {

@@ -131,6 +131,14 @@ class _RuntimeContextInfoType:
     """运行期提供给 ``from xtbridge.native import ContextInfo`` 的类型注解占位符。"""
 
 
+_RUNTIME_STRUCT_PLACEHOLDERS: tuple[str, ...] = (
+    "CAccountDetail",
+    "COrderDetail",
+    "CDealDetail",
+    "CPositionDetail",
+)
+
+
 @dataclass(frozen=True)
 class NativeLogRecord:
     seq: int
@@ -230,7 +238,14 @@ def _register_linecache(filepath: str, source: str, tracker: list[str]) -> None:
     entry = (len(source), None, source.splitlines(True), filepath)
     for key in _linecache_keys_for(filepath):
         linecache.cache[key] = entry
-        tracker.append(key)
+        if key not in tracker:
+            tracker.append(key)
+
+
+def _refresh_generation_linecache(gen: _StrategyGeneration) -> None:
+    """将指定策略代的全部源码重新写入内存 ``linecache.cache``。"""
+    for filepath, source in gen.sources.values():
+        _register_linecache(filepath, source, gen.linecache_keys)
 
 
 def _compute_bundle_hash(entry: str, files: dict[str, tuple[str, str]]) -> str:
@@ -401,6 +416,8 @@ class NativeRunner:
         """
         mod = types.ModuleType("xtbridge.native")
         mod.__dict__["ContextInfo"] = _RuntimeContextInfoType
+        for struct_name in _RUNTIME_STRUCT_PLACEHOLDERS:
+            mod.__dict__[struct_name] = type(struct_name, (), {})
         mod.__dict__["run"] = lambda *_args, **_kwargs: None
         mod.__dict__["snapshot"] = self.snapshot
         for name, val in self._qmt_base.items():
@@ -636,13 +653,19 @@ class NativeRunner:
         local_builtins["print"] = local_print
         return local_builtins
 
-    def _cleanup_generation(self, gen: _StrategyGeneration | None) -> None:
+    def _cleanup_generation(
+        self,
+        gen: _StrategyGeneration | None,
+        *,
+        keep_linecache_keys: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
         if gen is None:
             return
         for mod_key in gen.sys_module_keys:
             sys.modules.pop(mod_key, None)
         for lc_key in gen.linecache_keys:
-            linecache.cache.pop(lc_key, None)
+            if lc_key not in keep_linecache_keys:
+                linecache.cache.pop(lc_key, None)
         gen.loaded_modules.clear()
         gen.entry_obj = None
 
@@ -672,12 +695,11 @@ class NativeRunner:
         if not clean_name or clean_name in _HOST_RESERVED_NAMES:
             raise ValueError(f"invalid or reserved run_time callback name: {funcname!r}")
 
-        if self._active_gen is not None:
-            self._active_gen.active_run_times.add(clean_name)
-
         self._ensure_trampoline(clean_name)
         sig = (clean_name, str(intervalday), str(time_str), str(exchange))
         if sig in self._registered_run_times:
+            if self._active_gen is not None:
+                self._active_gen.active_run_times.add(clean_name)
             self.emit_log(
                 "info",
                 f"复用已有 run_time 定时器: {clean_name} ({intervalday})",
@@ -685,8 +707,11 @@ class NativeRunner:
             )
             return None
 
+        ret = real_ctx.run_time(clean_name, intervalday, time_str, exchange)
         self._registered_run_times.add(sig)
-        return real_ctx.run_time(clean_name, intervalday, time_str, exchange)
+        if self._active_gen is not None:
+            self._active_gen.active_run_times.add(clean_name)
+        return ret
 
     def _register_schedule_run(
         self,
@@ -814,6 +839,8 @@ class NativeRunner:
             new_gen.entry_obj = entry_obj
         except Exception:
             self._cleanup_generation(new_gen)
+            if self._active_gen is not None:
+                _refresh_generation_linecache(self._active_gen)
             raise
 
         # 第二阶段：原子切换到新一代策略，随后清理旧代缓存
@@ -832,7 +859,7 @@ class NativeRunner:
         if mode == "reinit":
             cancelled_sched = self._cancel_all_scheduled()
 
-        self._cleanup_generation(prev_gen)
+        self._cleanup_generation(prev_gen, keep_linecache_keys=set(new_gen.linecache_keys))
 
         # 第三阶段：按模式执行生命周期钩子（init / after_init / on_reload）
         hooks_called: list[str] = []

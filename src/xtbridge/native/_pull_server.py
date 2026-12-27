@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import hashlib
 import hmac
@@ -20,6 +21,7 @@ from ._client import DEFAULT_PULL_PORT, NativeLogEvent, collect_source_bundle
 from ._watcher import format_log_event
 
 _MAX_LOG_BODY_BYTES = 4 * 1024 * 1024
+_MAX_RECEIVED_LOGS = 2000
 
 
 def _bundle_hash(entry: str, files: dict[str, dict[str, str]]) -> str:
@@ -145,6 +147,7 @@ class NativePullServer:
         port: int = DEFAULT_PULL_PORT,
         token: str = "",
         out: TextIO | None = None,
+        max_received_logs: int = _MAX_RECEIVED_LOGS,
     ) -> None:
         self.target = pathlib.Path(target).expanduser().resolve()
         if not self.target.exists():
@@ -154,6 +157,7 @@ class NativePullServer:
         self.token = token
         self._out = out if out is not None else sys.stdout
         self._write_lock = threading.Lock()
+        self._state_lock = threading.Lock()
 
         if not is_loopback_ip(self.host) and not self.token:
             warnings.warn(
@@ -166,7 +170,9 @@ class NativePullServer:
         self._httpd = _PullHttpServer((self.host, int(port)), self)
         self.port: int = int(self._httpd.server_address[1])
         self.pull_count: int = 0
-        self.received_logs: list[NativeLogEvent] = []
+        self.received_logs: collections.deque[NativeLogEvent] = collections.deque(
+            maxlen=max(1, int(max_received_logs))
+        )
         self.last_summary: dict[str, Any] = {}
         self._thread: threading.Thread | None = None
 
@@ -180,9 +186,11 @@ class NativePullServer:
             self._out.flush()
 
     def _record_pull(self, entry_mod: str, file_count: int, code_hash: str) -> None:
-        self.pull_count += 1
+        with self._state_lock:
+            self.pull_count += 1
+            count = self.pull_count
         self._write_line(
-            f"[xtbridge.native] 回测第 {self.pull_count} 次拉取源码: "
+            f"[xtbridge.native] 回测第 {count} 次拉取源码: "
             f"entry={entry_mod} files={file_count} hash={code_hash}"
         )
 
@@ -201,13 +209,15 @@ class NativePullServer:
                     ts=float(item.get("ts", 0.0)),
                     raw=item,
                 )
-                self.received_logs.append(ev)
+                with self._state_lock:
+                    self.received_logs.append(ev)
                 self._write_line(format_log_event(ev))
 
         if req.get("done"):
             summary = req.get("summary")
             if isinstance(summary, dict):
-                self.last_summary = summary
+                with self._state_lock:
+                    self.last_summary = summary
                 self._write_line(
                     "[xtbridge.native] 回测完成: "
                     f"bars={summary.get('handlebar_count', 0)} "
