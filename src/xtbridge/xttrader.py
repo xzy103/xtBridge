@@ -11,8 +11,9 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from ._common import normalize_account_ids
 from ._config import resolve_trade_endpoint
-from .client import BridgeError, BridgeHttpClient, normalize_account_ids
+from .client import BridgeError, BridgeHttpClient
 from .sse import DEFAULT_RECONNECT_DELAYS, DEFAULT_SSE_READ_TIMEOUT, SseEventConsumer
 from .xttype import (
     StockAccount,

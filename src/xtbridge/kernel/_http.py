@@ -5,15 +5,53 @@ from __future__ import annotations
 import collections
 import contextlib
 import json
-import queue
 import socket
+import time
 from collections.abc import Callable, Iterable
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
-from ..client import normalize_account_ids
+from .._common import DEFAULT_ALLOWED_IPS, normalize_allowed_ips
 
-DEFAULT_ALLOWED_IPS: frozenset[str] = frozenset({"127.0.0.1"})
+type ConnMode = Literal["http", "sse", "data_sse", "native_sse", "reject", "reject_drain"]
+type OrderKey = tuple[str, int]
+
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+@dataclass(eq=False, slots=True)
+class _Conn:
+    sock: socket.socket
+    addr: tuple[str, int]
+    mode: ConnMode = "http"
+    recv_buf: bytearray = field(default_factory=bytearray)
+    send_buf: bytearray = field(default_factory=bytearray)
+    close_after_send: bool = False
+    last_active: float = field(default_factory=time.monotonic)
+    last_ping: float = field(default_factory=time.monotonic)
+    waiting_order_key: OrderKey | None = None
+    waiting_data_req_id: int | None = None
+    data_client_id: str = ""
+    sse_account_ids: frozenset[str] = field(default_factory=frozenset)
+
+
+@dataclass(slots=True)
+class _PendingHttpAck:
+    conn: _Conn
+    close: bool
+    deadline_mono: float
+    client_req_id: str
+    account_id: str
+    order_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class _SseEvent:
+    seq: int
+    event_id: str
+    frame: bytes
+    account_id: str = ""
+
 
 STATUS_REASONS: dict[int, str] = {
     200: "OK",
@@ -35,18 +73,6 @@ SSE_HEADERS: bytes = (
     "X-Accel-Buffering: no\r\n"
     "\r\n"
 ).encode("ascii")
-
-
-def normalize_allowed_ips(allowed_ips: Iterable[str]) -> frozenset[str]:
-    if isinstance(allowed_ips, str):
-        cleaned = frozenset((s,)) if (s := allowed_ips.strip()) else frozenset()
-    else:
-        cleaned = frozenset(s for item in allowed_ips if (s := str(item).strip()))
-    if not cleaned:
-        raise ValueError(
-            'ALLOWED_IPS 不能为空，请至少配置一个允许连接的 IP（如 ["127.0.0.1"] 或 ["0.0.0.0"]）'
-        )
-    return cleaned
 
 
 def resolve_ip_policy(allowed_ips: Iterable[str]) -> tuple[str, frozenset[str], bool]:
@@ -202,30 +228,22 @@ def lru_put[K, V](cache: collections.OrderedDict[K, V], key: K, value: V, limit:
         cache.popitem(last=False)
 
 
-def drain_queue[T](q: queue.Queue[T] | queue.SimpleQueue[T]) -> list[T]:
-    items: list[T] = []
-    while True:
-        try:
-            items.append(q.get_nowait())
-        except queue.Empty:
-            return items
-
-
 __all__ = [
-    "DEFAULT_ALLOWED_IPS",
     "LOOPBACK_HOSTS",
     "SSE_HEADERS",
     "STATUS_REASONS",
+    "ConnMode",
+    "OrderKey",
+    "_Conn",
+    "_PendingHttpAck",
+    "_SseEvent",
     "build_json_response",
     "build_raw_response",
     "compute_replay",
     "create_listen_socket",
-    "drain_queue",
     "extract_host_name",
     "format_sse_frame",
     "lru_put",
-    "normalize_account_ids",
-    "normalize_allowed_ips",
     "parse_int",
     "parse_json_object",
     "resolve_ip_policy",

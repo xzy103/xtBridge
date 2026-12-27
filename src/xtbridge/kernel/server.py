@@ -12,23 +12,25 @@ import time
 import traceback
 import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from dataclasses import dataclass
+from typing import Any
 
 from .. import __version__
 from .. import xtconstant as _xtconst
+from .._common import DEFAULT_ALLOWED_IPS, normalize_account_ids
 from ._http import (
-    DEFAULT_ALLOWED_IPS,
     LOOPBACK_HOSTS,
     SSE_HEADERS,
+    OrderKey,
+    _Conn,
+    _PendingHttpAck,
+    _SseEvent,
     build_json_response,
     build_raw_response,
     compute_replay,
     create_listen_socket,
     extract_host_name,
     format_sse_frame,
-    normalize_account_ids,
-    normalize_allowed_ips,
     parse_json_object,
     resolve_ip_policy,
 )
@@ -50,10 +52,8 @@ NATIVE_SSE_MAX_SEND_BUF_BYTES = 1024 * 1024
 DATA_SUB_GRACE_SEC = 30.0
 RECOVERY_CHECK_INTERVAL = 0.5
 
-type ConnMode = Literal["http", "sse", "data_sse", "native_sse", "reject", "reject_drain"]
 type QueryParams = dict[str, list[str]]
 type Headers = dict[str, str]
-type OrderKey = tuple[str, int]
 
 _DATA_POST_ACTIONS: dict[str, str] = {
     "/v1/data/full_tick": "full_tick",
@@ -71,9 +71,6 @@ _DATA_POST_ACTIONS: dict[str, str] = {
     "/v1/data/subscribe": "subscribe",
     "/v1/data/unsubscribe": "unsubscribe",
 }
-
-_normalize_account_ids = normalize_account_ids
-_normalize_allowed_ips = normalize_allowed_ips
 
 
 @dataclass(frozen=True)
@@ -100,40 +97,6 @@ class KernelConfig:
     enable_audit_log: bool = True
     audit_log_dir: str = "userdata/logs"
     audit_echo: bool = True
-
-
-@dataclass(eq=False, slots=True)
-class _Conn:
-    sock: socket.socket
-    addr: tuple[str, int]
-    mode: ConnMode = "http"
-    recv_buf: bytearray = field(default_factory=bytearray)
-    send_buf: bytearray = field(default_factory=bytearray)
-    close_after_send: bool = False
-    last_active: float = field(default_factory=time.monotonic)
-    last_ping: float = field(default_factory=time.monotonic)
-    waiting_order_key: OrderKey | None = None
-    waiting_data_req_id: int | None = None
-    data_client_id: str = ""
-    sse_account_ids: frozenset[str] = field(default_factory=frozenset)
-
-
-@dataclass(slots=True)
-class _PendingHttpAck:
-    conn: _Conn
-    close: bool
-    deadline_mono: float
-    client_req_id: str
-    account_id: str
-    order_id: int
-
-
-@dataclass(frozen=True, slots=True)
-class _SseEvent:
-    seq: int
-    event_id: str
-    frame: bytes
-    account_id: str = ""
 
 
 def _is_conn_open(conn: _Conn) -> bool:

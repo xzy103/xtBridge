@@ -16,7 +16,8 @@ from typing import Any
 
 from . import __version__
 from . import xtconstant as _xtconst
-from .client import BridgeError, BridgeHttpClient, normalize_account_ids, open_nodelay_connection
+from ._common import normalize_account_ids
+from .client import BridgeError, BridgeHttpClient, open_nodelay_connection
 from .xttype import (
     XtAccountStatus,
     XtAsset,

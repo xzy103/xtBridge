@@ -20,10 +20,11 @@ import threading
 import urllib.parse
 import uuid
 import weakref
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from typing import Any, Self
 
 from . import __version__
+from ._common import normalize_account_ids
 from ._state import warn_insecure_open
 
 logger = logging.getLogger("xtbridge.client")
@@ -61,15 +62,6 @@ def _require_dict_data(payload: dict[str, Any], message: str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise BridgeError("BAD_RESPONSE", message)
     return data
-
-
-def normalize_account_ids(account_ids: str | Iterable[str] | None) -> tuple[str, ...]:
-    if account_ids is None:
-        return ()
-    if isinstance(account_ids, str):
-        cleaned = account_ids.strip()
-        return (cleaned,) if cleaned else ()
-    return tuple(dict.fromkeys(s for item in account_ids if (s := str(item).strip())))
 
 
 def _decode_json_bytes(raw: bytes, status: int) -> Any:

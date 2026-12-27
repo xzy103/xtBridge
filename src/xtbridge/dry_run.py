@@ -21,6 +21,7 @@ from typing import Any
 
 from . import __version__, _config, _state
 from . import xtconstant as _xtconst
+from ._common import drain_queue, normalize_account_ids, normalize_allowed_ips
 from ._dry_run_data import (
     DEFAULT_DRY_RUN_PRICE as DEFAULT_DRY_RUN_PRICE,
 )
@@ -28,9 +29,7 @@ from ._dry_run_data import (
     DryRunXtDataBackend as DryRunXtDataBackend,
 )
 from ._dry_run_data import split_stock_code
-from .client import normalize_account_ids
 from .kernel import RUNTIMES_ATTR, KernelServer, mount
-from .kernel._http import drain_queue, normalize_allowed_ips
 from .kernel.mapper import BROKER_PRICE_TYPE_TO_MINI, TERMINAL_ORDER_STATUSES
 
 DEFAULT_DRY_RUN_PORT = 18766

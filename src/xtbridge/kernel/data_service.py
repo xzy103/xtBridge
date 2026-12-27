@@ -22,13 +22,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, ClassVar, Literal
 
+from .._common import drain_queue
 from ..codec import (
     FRAME_CONTENT_TYPE,
     encode_frame,
     maybe_gzip,
     sanitize_json_value,
 )
-from ._http import drain_queue
 from .audit import AuditLogger
 
 DEFAULT_DATA_QUEUE_SIZE = 64

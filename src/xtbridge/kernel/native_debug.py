@@ -26,7 +26,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-from ._http import create_listen_socket, drain_queue
+from .._common import drain_queue
+from ._http import create_listen_socket
 from .audit import AuditLogger
 
 DEFAULT_DEBUG_TIMEOUT = 60.0

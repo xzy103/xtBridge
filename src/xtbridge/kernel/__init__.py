@@ -18,7 +18,7 @@ import sys
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from ._http import DEFAULT_ALLOWED_IPS, normalize_account_ids, normalize_allowed_ips
+from .._common import DEFAULT_ALLOWED_IPS, normalize_account_ids, normalize_allowed_ips
 from .pull_runner import PullRunner, install_qmt_callbacks, mount_pull
 from .server import (
     SSE_BUFFER_MAX_EVENTS,

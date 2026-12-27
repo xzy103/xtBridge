@@ -13,13 +13,14 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from .. import xtconstant as _xtconst
 from . import mapper
-from ._http import lru_put, parse_int, parse_json_object
+from ._http import _PendingHttpAck, lru_put, parse_int, parse_json_object
 from .registry import IdempotencyEntry, OrderRecord, OrderRegistry
 
 if TYPE_CHECKING:
+    from ._http import _Conn, _SseEvent
     from .audit import AuditLogger
     from .native_runner import NativeRunner
-    from .server import KernelConfig, _Conn, _PendingHttpAck, _SseEvent
+    from .server import KernelConfig
 
 MAX_WAIT_MS = 5000
 MAX_CANCEL_REQ_CACHE = 4096
@@ -458,8 +459,6 @@ class _TraderMixin:
         *,
         close: bool,
     ) -> None:
-        from .server import _PendingHttpAck
-
         key = (account_id, order_id)
         conn.waiting_order_key = key
         ack = _PendingHttpAck(
