@@ -85,7 +85,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             return run_doctor(rest)
         case ["dry-run", *rest]:
-            from .dry_run import run_dry_run
+            from ._dry_run import run_dry_run
 
             return run_dry_run(rest)
         case ["-h" | "--help"]:

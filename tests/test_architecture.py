@@ -28,7 +28,7 @@ _KERNEL_ALLOWED_ROOT_DEPS: frozenset[str] = frozenset(
 
 _NATIVE_FORBIDDEN_DEPS: frozenset[str] = frozenset(
     {
-        "xtbridge.dry_run",
+        "xtbridge._dry_run",
         "xtbridge._dry_run_data",
         "xtbridge.xttrader",
         "xtbridge.xtdata",

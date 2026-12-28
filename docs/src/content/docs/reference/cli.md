@@ -62,7 +62,7 @@ xtbridge dry-run [选项]
 | `--port` | `int` | `18766` | 仿真网关监听端口 |
 | `--account` | `str` | `8880001` | 资金账号；可重复传入或用逗号分隔支持多账号；传 `""` 启动纯行情模式 |
 | `--cash` | `float` | `1000000` | 每个账号初始可用资金 |
-| `--auto-fill` / `--no-auto-fill` | 标志 | 关闭 | 报单后是否自动按委托价/参考价全部成交 |
+| `--auto-fill` / `--no-auto-fill` | 标志 | 开启 | 报单后是否自动按委托价/参考价全部成交（可用 `--no-auto-fill` 关闭） |
 | `--t-plus-one` / `--no-t-plus-one` | 标志 | 关闭 | 是否启用 A 股 T+1 可卖约束 |
 | `--commission-rate` | `float` | `0.0003` | 仿真佣金费率 |
 | `--token` | `str` | `""` | 鉴权令牌 |
