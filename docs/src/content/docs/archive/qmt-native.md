@@ -1,3 +1,7 @@
+---
+title: Native 模式（原版）
+---
+
 # Native 模式
 
 如果你编写的是**大 QMT 原生策略**（使用 `ContextInfo`、`init`、`handlebar`、`passorder` 等），但希望在 VS Code / PyCharm 中获得现代化编辑、保存即热重载、历史回测与断点调试体验，只需在策略脚本顶部调用 `native.run(...)` 即可。

@@ -1,7 +1,7 @@
 [project]
 name = "xtbridge"
 version = "0.2.0"
-description = "让原 miniQMT 策略在修改极少代码的情况下，桥接大 QMT 实现执行。"
+description = "让原有 miniQMT（xtquant）策略一行替换即可通过大 QMT 执行，并支持在外部 IDE 直接编写、热重载、回测与断点调试大 QMT（ContextInfo）原生策略。"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -18,6 +18,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/xzy103/xtBridge"
+Documentation = "https://xzy103.github.io/xtBridge/"
 Repository = "https://github.com/xzy103/xtBridge"
 Issues = "https://github.com/xzy103/xtBridge/issues"
 
@@ -42,6 +43,9 @@ dev = [
 requires = ["uv_build>=0.13.15,<0.14.0"]
 build-backend = "uv_build"
 
+[tool.uv.build-backend]
+source-exclude = ["docs/**"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
@@ -51,10 +55,10 @@ addopts = ["-ra", "--strict-markers", "--import-mode=importlib"]
 target-version = "py312"
 line-length = 100
 src = ["src", "tests"]
-extend-exclude = ["xtquant", "scripts"]
+extend-exclude = ["xtquant", "scripts", "docs/node_modules", "docs/dist", "docs/.astro"]
 
 [tool.ruff.format]
-exclude = ["README.md"]
+exclude = ["README.md", "docs/src/content/docs/archive/**"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "C901", "PLR0912", "PLR0915"]

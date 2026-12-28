@@ -1,4 +1,7 @@
-# xtBridge HTTP/SSE 协议规范
+---
+title: HTTP / SSE 协议规范
+description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB1 列式二进制帧协议完整规范。
+---
 
 本文档定义 xtBridge 大 QMT 内核对外暴露的 `/v1/*` HTTP/1.1、SSE 与 `XTB1` 二进制帧协议，供跨语言客户端（Go、Rust、Java、Node.js 等）或运维脚本直接对接。
 
@@ -56,7 +59,7 @@
 | `FORBIDDEN_HOST` | 403 | `Host` 头非法或回环监听收到非本机 `Host` |
 | `UNAUTHORIZED` | 401 | 缺失或错误的 `X-Bridge-Token` |
 | `VERSION_MISMATCH` | 409 | `X-Bridge-Version` 与内核版本不一致 |
-| `BODY_TOO_LARGE` | 413 | 请求体超过 `256 KiB` 限制 |
+| `BODY_TOO_LARGE` | 413 | 请求体超过上限（常规 `256 KiB`，`/v1/native/*` 为 `4 MiB`） |
 | `NOT_FOUND` | 404 | 路由不存在 |
 | `DATA_BUSY` | 503 | 远程 `xtdata` 工作线程排队已满 |
 | `TRADER_DISABLED` | 200 | 当前实例未配置 `ACCOUNT_IDS`（纯行情实例） |
@@ -88,7 +91,7 @@
 {
   "ok": true,
   "data": {
-    "version": "0.1.1",
+    "version": "0.2.0",
     "boot_id": "1735000000000-18766",
     "account_ids": ["8880001", "8880002"],
     "accounts_ready": {"8880001": true, "8880002": true},
@@ -240,7 +243,7 @@
 
 ```text
 event: hello
-data: {"version":"0.1.1","boot_id":"1735000000000-18766","last_seq":12,"gap":false,"account_ids":["8880001"],"subscribed_account_ids":["8880001"],"ready":true,"accounts_ready":{"8880001":true},"trading_date":"2026-12-24"}
+data: {"version":"0.2.0","boot_id":"1735000000000-18766","last_seq":12,"gap":false,"account_ids":["8880001"],"subscribed_account_ids":["8880001"],"ready":true,"accounts_ready":{"8880001":true},"trading_date":"2026-12-24"}
 ```
 
 - **增量回放**：重连时在请求头携带 `Last-Event-ID: {boot_id}-{seq}`。若 `boot_id` 一致且未超出内核环形缓冲（默认 2000 条），`gap` 为 `false`，内核在 `hello` 后自动补发缺失事件。

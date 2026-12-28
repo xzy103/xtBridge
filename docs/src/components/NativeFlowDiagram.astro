@@ -1,0 +1,63 @@
+---
+// 轻量内联 SVG：Native 模式实盘 Push 与回测 Pull 方向对比
+---
+
+<figure class="xtb-diagram" style="margin: 1.5rem 0;">
+	<svg
+		viewBox="0 0 720 190"
+		width="100%"
+		role="img"
+		aria-label="Native 模式两种工作流：实盘模拟盘为编辑器主动 Push 到大 QMT 内核；历史回测为大 QMT 反向 Pull 编辑器本地服务"
+		style="display: block; max-width: 720px; height: auto; font-family: var(--sl-font, system-ui, sans-serif);"
+	>
+		<defs>
+			<marker
+				id="xtb-flow-arrow"
+				viewBox="0 0 10 10"
+				refX="9"
+				refY="5"
+				markerWidth="7"
+				markerHeight="7"
+				orient="auto"
+			>
+				<path d="M 0 1 L 10 5 L 0 9 z" fill="var(--sl-color-accent)" />
+			</marker>
+		</defs>
+
+		<!-- 第一行：Push 模式 -->
+		<rect x="10" y="12" width="700" height="74" rx="8" fill="var(--sl-color-bg-nav)" stroke="var(--sl-color-hairline)" />
+		<text x="26" y="34" font-size="12" font-weight="600" fill="var(--sl-color-accent)">
+			实盘 / 模拟盘（Push 模式，默认 backtest=False）
+		</text>
+		<rect x="26" y="44" width="210" height="32" rx="6" fill="var(--sl-color-bg)" stroke="var(--sl-color-hairline)" />
+		<text x="131" y="64" text-anchor="middle" font-size="11.5" fill="var(--sl-color-text)">
+			外部编辑器：native.run()
+		</text>
+		<line x1="242" y1="60" x2="452" y2="60" stroke="var(--sl-color-accent)" stroke-width="1.6" marker-end="url(#xtb-flow-arrow)" />
+		<text x="347" y="53" text-anchor="middle" font-size="10.5" fill="var(--sl-color-gray-2)">
+			保存即推送源码至 ip:port（大 QMT 内核）
+		</text>
+		<rect x="460" y="44" width="234" height="32" rx="6" fill="var(--sl-color-bg)" stroke="var(--sl-color-hairline)" />
+		<text x="577" y="64" text-anchor="middle" font-size="11.5" fill="var(--sl-color-text)">
+			大 QMT 实盘页内核（监听 PORT）
+		</text>
+
+		<!-- 第二行：Pull 模式 -->
+		<rect x="10" y="102" width="700" height="74" rx="8" fill="var(--sl-color-bg-nav)" stroke="var(--sl-color-hairline)" />
+		<text x="26" y="124" font-size="12" font-weight="600" fill="var(--sl-color-accent)">
+			历史回测（Pull 模式，backtest=True）
+		</text>
+		<rect x="26" y="134" width="210" height="32" rx="6" fill="var(--sl-color-bg)" stroke="var(--sl-color-hairline)" />
+		<text x="131" y="154" text-anchor="middle" font-size="11.5" fill="var(--sl-color-text)">
+			外部编辑器（本地监听 ip:port）
+		</text>
+		<line x1="454" y1="150" x2="244" y2="150" stroke="var(--sl-color-accent)" stroke-width="1.6" marker-end="url(#xtb-flow-arrow)" />
+		<text x="349" y="143" text-anchor="middle" font-size="10.5" fill="var(--sl-color-gray-2)">
+			点击“回测”后主动拉取源码并回传日志
+		</text>
+		<rect x="460" y="134" width="234" height="32" rx="6" fill="var(--sl-color-bg)" stroke="var(--sl-color-hairline)" />
+		<text x="577" y="154" text-anchor="middle" font-size="11.5" fill="var(--sl-color-text)">
+			大 QMT 模型研究区内核（自动切 Pull）
+		</text>
+	</svg>
+</figure>
