@@ -1,16 +1,24 @@
 ---
 title: xtBridge
-description: 让原 miniQMT 策略无缝桥接大 QMT，并在外部 IDE 直接开发与调试大 QMT 原生策略。
+description: 让原有 miniQMT（xtquant）策略一行替换即可通过大 QMT 执行，并支持在外部 IDE 直接编写、热重载、回测与断点调试大 QMT（ContextInfo）原生策略。
 template: splash
 hero:
-  tagline: 一行 import 桥接 miniQMT，两行代码在外部 IDE 原生开发、热重载与断点调试大 QMT 策略。
+  tagline: 让原有 miniQMT 策略一行替换即可通过大 QMT 执行，并支持在外部 IDE 直接编写、热重载、回测与断点调试大 QMT 原生策略。
+  image:
+    light: ../../assets/logo-light.svg
+    dark: ../../assets/logo-dark.svg
+    alt: xtBridge
   actions:
     - text: 快速开始
-      link: /xtBridge/getting-started/quick-start/
-      icon: right-arrow
-    - text: 了解模式选型
       link: /xtBridge/getting-started/overview/
+      icon: right-arrow
+    - text: 在 GitHub 上查看
+      link: https://github.com/xzy103/xtBridge
+      icon: external
       variant: minimal
+      attrs:
+        target: _blank
+        rel: noopener noreferrer
 ---
 
 import { Card, CardGrid } from '@astrojs/starlight/components';
@@ -32,8 +40,8 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 	</Card>
 </CardGrid>
 
-:::caution[使用风险提示]
+:::note[风险提示]
 - 本项目未在所有券商环境与实盘情境下完成全覆盖测试，使用本项目产生的交易风险与损失需自行承担。
 - miniQMT 桥接模式目前面向股票账户，暂不包括两融、期货/期权、银证转账、新股申购查询、智能算法单与约券。
-- 不同券商大 QMT 权限与接口行为可能存在差异（项目开发基准为中航证券 QMT），建议先通过 `READ_ONLY = True` 或 `dry-run` 验证。
+- 不同券商大 QMT 权限与接口行为可能存在差异（项目开发基准为中航证券 QMT），建议先通过 `READ_ONLY = True` 验证。
 :::

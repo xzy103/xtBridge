@@ -1,13 +1,66 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 
+function externalLinksIntegration() {
+	return {
+		name: 'xtbridge-external-links',
+		hooks: {
+			'astro:config:setup': ({ config }) => {
+				const hastPlugins = config.markdown?.processor?.options?.hastPlugins;
+				if (!Array.isArray(hastPlugins)) return;
+				hastPlugins.push({
+					name: 'xtbridge-external-links',
+					element: {
+						filter: ['a'],
+						visit(node, ctx) {
+							const href = node.properties?.href;
+							if (typeof href !== 'string' || !/^https?:\/\//i.test(href)) return;
+							ctx.setProperty(node, 'target', '_blank');
+							const rel = new Set(
+								String(node.properties?.rel ?? '')
+									.split(/\s+/)
+									.filter(Boolean),
+							);
+							rel.add('noopener');
+							rel.add('noreferrer');
+							ctx.setProperty(node, 'rel', [...rel].join(' '));
+						},
+					},
+				});
+			},
+		},
+	};
+}
+
 export default defineConfig({
 	site: 'https://xzy103.github.io',
 	base: '/xtBridge',
 	integrations: [
+		externalLinksIntegration(),
 		starlight({
 			title: 'xtBridge',
 			description: '让原 miniQMT 策略无缝桥接大 QMT，并在外部 IDE 直接开发与调试大 QMT 原生策略。',
+			logo: {
+				light: './src/assets/logo-light.svg',
+				dark: './src/assets/logo-dark.svg',
+				replacesTitle: false,
+			},
+			components: {
+				SocialIcons: './src/components/SocialIcons.astro',
+				EditLink: './src/components/EditLink.astro',
+			},
+			favicon: '/favicon.svg',
+			head: [
+				{
+					tag: 'link',
+					attrs: {
+						rel: 'icon',
+						type: 'image/svg+xml',
+						href: '/xtBridge/favicon.svg',
+					},
+				},
+			],
+			customCss: ['./src/styles/custom.css'],
 			defaultLocale: 'root',
 			locales: {
 				root: {
@@ -29,7 +82,7 @@ export default defineConfig({
 				{
 					label: '开始使用',
 					items: [
-						{ label: '简介与模式选型', slug: 'getting-started/overview' },
+						{ label: '入门与概览', slug: 'getting-started/overview' },
 						{ label: '快速开始', slug: 'getting-started/quick-start' },
 						{ label: '内核配置与安全', slug: 'getting-started/kernel-config' },
 					],

@@ -19,26 +19,26 @@ from xtbridge import xtdata, xttrader, xttype, xtconstant
 import xtbridge
 from xtbridge import xtdata, xttrader
 
-# 同机运行且使用默认端口 18766 时，可省略或直接空参调用
+# 同机运行且使用默认端口 18766 时，可省略或空参
 xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-token")
 ```
 
-:::note[原有连接调用无需删除]
-代码里原有的 `XtQuantTrader(path, session)`、`xtdata.connect()` 与 `xtdata.reconnect()` 可原样保留，其旧路径/地址参数不会覆盖 `xtbridge.connect()`。
+:::note[原有连接调用写法无需调整]
+代码里原有的 `XtQuantTrader(path, session)`、`xtdata.connect()` 与 `xtdata.reconnect()` 可原样保留，不会生效。
 :::
 
 | 参数 | 对应环境变量 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `ip` | `XTBRIDGE_IP` | `"127.0.0.1"` | 大 QMT 所在主机 IP（无需带协议或路径） |
+| `ip` | `XTBRIDGE_IP` | `"127.0.0.1"` | 大 QMT 所在主机 |
 | `trade_port` | `XTBRIDGE_TRADE_PORT` | `18766` | 大 QMT 交易内核端口 |
-| `data_port` | `XTBRIDGE_DATA_PORT` | `None` | 行情端口，按平台遵循下方路由规则 |
+| `data_port` | `XTBRIDGE_DATA_PORT` | `None` | 行情端口，遵循下方路由规则 |
 | `token` | `XTBRIDGE_TOKEN` | `""` | 与大 QMT 引导脚本 `API_TOKEN` 对应的鉴权令牌 |
 
-### `data_port = None` 时的平台路由规则
+**`data_port = None` 时的路由规则根据策略所在的运行环境确定：**
 
 - **Windows**：`xtbridge.xtdata` 直通本地原生 `xtquant.xtdata`，默认连接大 QMT 原生行情端口 `58610`。
-- **Linux / macOS（默认单内核）**：自动复用 `trade_port`，通过 HTTP/SSE + `XTB1` 二进制帧从大 QMT 内核拉取行情。
-- **Linux / macOS（高级双内核）**：显式传入独立数据内核的 `data_port`（与 `trade_port` 不同），实现交易与行情分流。
+- **Linux / macOS（单内核）**：自动复用 `trade_port`，通过 HTTP/SSE + `XTB1` 二进制帧从大 QMT 内核拉取行情。
+- **Linux / macOS（双内核）**：需要显式传入独立数据内核的 `data_port`（与 `trade_port` 不同），实现交易与行情分流。
 
 ## 常见部署拓扑
 
@@ -47,7 +47,7 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 		大 QMT 与策略脚本运行在同一台 Windows 主机：
 
 		- **大 QMT 内核配置**：仅填写 `ACCOUNT_IDS`，其余保持默认（按需可设 `API_TOKEN`）。
-		- **策略侧配置**：不调用或空参调用 `xtbridge.connect()`。
+		- **策略侧配置**：省略 `xtbridge.connect()` 或空参。
 	</TabItem>
 	<TabItem label="Windows 跨机">
 		大 QMT 与策略脚本分别运行在两台 Windows 主机：
@@ -62,9 +62,9 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 		```
 	</TabItem>
 	<TabItem label="Linux / macOS 单内核">
-		大 QMT 运行在 Windows，策略运行在 Linux / macOS，大 QMT 内只需启动一个内核同时承接交易与行情：
+		大 QMT 运行在 Windows，策略运行在 Linux / macOS，大 QMT 内只启动一个内核同时承接交易与行情：
 
-		- **大 QMT 内核配置**：同 Windows 跨机，配置 `ACCOUNT_IDS`、`ALLOWED_IPS` 与 `API_TOKEN`。
+		- **大 QMT 内核配置**：配置 `ACCOUNT_IDS`、`ALLOWED_IPS` 与 `API_TOKEN`。
 		- **策略侧配置**：
 
 		```python
@@ -87,7 +87,7 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 			ip="<QMT主机IP>",
 			trade_port=18766,
 			data_port=18767,
-			token="<your-token>",
+			token="<your-token>"
 		)
 		```
 	</TabItem>
@@ -95,14 +95,14 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 
 ## 单内核 vs 双内核怎么选
 
-仅当策略运行在 **Linux / macOS** 且需要远程行情时，才涉及单/双内核选择：
+仅当策略运行在 **Linux / macOS** 且需要远程行情（xtdata）时，才涉及单/双内核选择：
 
 - **单内核（默认推荐）**：内核已将 `xtdata` 查询、编码与压缩放入独立后台工作线程，常规单策略、中低频轮询下延迟与双内核基本一致，部署最简。
 - **双内核（按需启用）**：同一大 QMT 进程内的两个内核共享同一个 Python GIL，其核心价值是**故障域、权限域与发送缓冲隔离**，适合以下场景：
-  1. **权限隔离**：选股/研究脚本只连纯数据内核（`ACCOUNT_IDS = []`，禁用交易接口），防止误操作或打满行情队列影响实盘交易。
+  1. **权限隔离**：选股/研究脚本只连纯数据内核（`ACCOUNT_IDS = []`），防止误操作或打满行情队列影响实盘交易。
   2. **生命周期解耦**：需要单独重启数据内核、清理异常订阅或执行长耗时历史下载时，不影响交易内核在线与订单恢复。
   3. **大流量负载分离**：高频全推或大批量长周期 K 线/财务数据拉取时，避免大响应帧挤占交易连接缓冲。
-  4. **独立进程部署**：将交易与数据内核分置在两个独立大 QMT 进程时，可彻底避开同进程 GIL 竞争。
+  4. **独立进程部署**：将交易与数据内核分置在**两个独立大 QMT 进程**时，可彻底避开同进程 GIL 竞争。
 
 ## 多账号使用要点
 
@@ -111,11 +111,10 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 - **查询与下单**：与原生 `xtquant` 一致，每个请求通过 `StockAccount("8880001")` 明确指定目标账号。
 - **按账号过滤推送**：构造 `XtQuantTrader` 时可传入扩展关键字参数 `account_ids`，让该客户端只接收目标账号的 SSE 回调推送，避免多策略互相干扰：
 
-```python
-from xtbridge.xttrader import XtQuantTrader
-
-trader = XtQuantTrader("", session=1, account_ids=["8880001"])
-```
+  ```python
+  from xtbridge.xttrader import XtQuantTrader  
+  trader = XtQuantTrader("", session=1, account_ids=["8880001"])
+  ```
 
 - **可选同步确认等待**：可通过 `sync_wait_ms`（如 `sync_wait_ms=1000`）让同步 `order_stock` 在返回前短暂等待柜台已报/拒单回报，默认 `0` 表示立即返回。
 

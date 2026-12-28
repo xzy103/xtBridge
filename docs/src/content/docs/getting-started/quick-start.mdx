@@ -7,7 +7,7 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## 环境要求
 
-- **大 QMT 侧**：Windows 下的标准大 QMT 客户端，且内置 Python 环境为 **Python 3.12**。
+- **大 QMT 侧**：Windows 中大 QMT 客户端，且内置 Python 环境设置为 **Python 3.12**。
 - **策略运行侧**：Python **3.12+**（支持 Windows、Linux、macOS）。
 
 ## 启动大 QMT 内核
@@ -20,7 +20,7 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
    pip install xtbridge
    ```
 
-2. **生成大 QMT 内核引导脚本**
+2. **获取大 QMT 内核引导脚本**
 
    ```bash
    xtbridge bootstrap
@@ -28,11 +28,10 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 3. **在大 QMT 中新建并启动内核**
 
-   - 确认大 QMT 已切换至 Python 3.12。
-   - 新建一个空白策略（**不要勾选“原生 Python”**）。
+   - 新建一个空白策略（不勾选“原生 Python”）。
    - 复制粘贴上一步输出的全部引导代码（保留首行 `#coding:gbk`）。
-   - 修改配置区：填入资金账号 `ACCOUNT_IDS`；建议先保持 `READ_ONLY = True` 做初次联调，跨机访问务必设置 `API_TOKEN`。
-   - 保存策略并在**实盘页**启动（建议勾选“终端启动后自动运行”）。
+   - 修改配置区：填入资金账号 `ACCOUNT_IDS`，跨机访问建议设置 `API_TOKEN`。
+   - 保存策略并在实盘页启动（勾选“终端启动后自动运行”）。
 
 4. **验证内核连通性与健康状态**
 
@@ -46,8 +45,8 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 </Steps>
 
-:::caution[修改配置需重启大 QMT]
-更改引导脚本中的 `ACCOUNT_IDS`、`PORT`、`API_TOKEN`、`ALLOWED_IPS` 或 `READ_ONLY` 后，请**重启大 QMT 客户端**以确保全部配置生效。
+:::caution[提示]
+更改引导脚本中的配置后，请**重启大 QMT 客户端**以确保全部配置生效。
 :::
 
 ## 运行你的第一条策略
@@ -57,11 +56,11 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 		将原有 miniQMT 代码导包区的 `xtquant` 替换为 `xtbridge` 即可：
 
 		```python
-		# 原写法：from xtquant import xtdata, xttrader, xttype, xtconstant
-		from xtbridge import xtdata, xttrader, xttype, xtconstant
+		# from xtquant import xtdata, xttrader, ...
+		from xtbridge import xtdata, xttrader, ...
 
 		# 同机且使用默认端口 18766 时可省略 xtbridge.connect()
-		# 原有的 XtQuantTrader() / xtdata.connect() 保持不变即可
+		# 原有的 XtQuantTrader() / xtdata.connect() 保持不变
 		```
 
 		进一步了解跨机连接、多账号与双内核配置，参见 [miniQMT 桥接模式](../../guides/miniqmt-bridge/)。

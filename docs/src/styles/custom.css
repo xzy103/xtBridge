@@ -1,0 +1,108 @@
+/* 主题配色（暗色模式） */
+:root {
+	--sl-color-accent-low: #002640;
+	--sl-color-accent: #0071b1;
+	--sl-color-accent-high: #a4cef1;
+	--sl-color-white: #ffffff;
+	--sl-color-gray-1: #edeeed;
+	--sl-color-gray-2: #c1c2c1;
+	--sl-color-gray-3: #8b8c8b;
+	--sl-color-gray-4: #575857;
+	--sl-color-gray-5: #383838;
+	--sl-color-gray-6: #262726;
+	--sl-color-black: #181818;
+	--xtb-hero-overlay: rgba(0, 113, 177, 0.22);
+
+	/* 中英混排字体与代码字体 */
+	--sl-font: 'Inter', 'PingFang SC', 'Microsoft YaHei UI', 'Hiragino Sans GB', 'Noto Sans SC',
+		-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+	--sl-font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular,
+		Menlo, Monaco, Consolas, monospace;
+
+	/* 放宽正文宽度，提升协议文档与参数宽表的可读性 */
+	--sl-content-width: 52rem;
+	--sl-line-height: 1.78;
+}
+
+/* 主题配色（亮色模式） */
+:root[data-theme='light'] {
+	--sl-color-accent-low: #cfe6f9;
+	--sl-color-accent: #0071b1;
+	--sl-color-accent-high: #003557;
+	--sl-color-white: #181818;
+	--sl-color-gray-1: #262726;
+	--sl-color-gray-2: #383838;
+	--sl-color-gray-3: #575857;
+	--sl-color-gray-4: #8b8c8b;
+	--sl-color-gray-5: #c1c2c1;
+	--sl-color-gray-6: #edeeed;
+	--sl-color-gray-7: #f6f6f6;
+	--sl-color-black: #ffffff;
+	--xtb-hero-overlay: rgba(0, 113, 177, 0.12);
+}
+
+/* 首页三层柔光背景渐变与毛玻璃透明顶栏（仅作用于带 Hero 的首页） */
+[data-has-hero] .page {
+	background:
+		linear-gradient(215deg, var(--xtb-hero-overlay), transparent 40%),
+		radial-gradient(var(--xtb-hero-overlay), transparent 40%) no-repeat -60vw -40vh / 105vw 200vh,
+		radial-gradient(var(--xtb-hero-overlay), transparent 65%) no-repeat 50% calc(100% + 20rem) /
+			60rem 30rem;
+}
+
+[data-has-hero] header {
+	border-bottom: 1px solid transparent;
+	background-color: transparent;
+	-webkit-backdrop-filter: blur(16px);
+	backdrop-filter: blur(16px);
+}
+
+[data-has-hero] .hero > img {
+	filter: drop-shadow(0 0 3rem var(--xtb-hero-overlay));
+}
+
+/* 表格排版优化：表头更清晰、单元格间距更舒适 */
+.sl-markdown-content table {
+	width: 100%;
+	font-size: 0.92rem;
+	line-height: 1.65;
+}
+
+.sl-markdown-content th {
+	background-color: var(--sl-color-gray-6);
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+:root[data-theme='light'] .sl-markdown-content th {
+	background-color: var(--sl-color-gray-7);
+}
+
+.sl-markdown-content th,
+.sl-markdown-content td {
+	padding: 0.625rem 0.85rem;
+}
+
+/* 行内代码增加柔和圆角，提升中英代码混排辨识度 */
+.sl-markdown-content :not(pre) > code {
+	border-radius: 0.3rem;
+	padding: 0.14rem 0.38rem;
+	font-size: 0.86em;
+}
+
+/* 首页特性卡片微弱悬停反馈 */
+.card {
+	border-radius: 0.625rem;
+	transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.card:hover {
+	border-color: var(--sl-color-accent);
+}
+
+/* 内联 SVG 架构图居中与响应式间距 */
+.xtb-diagram {
+	display: flex;
+	justify-content: center;
+	margin: 1.5rem 0;
+}
