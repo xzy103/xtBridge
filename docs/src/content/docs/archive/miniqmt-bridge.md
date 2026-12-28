@@ -1,3 +1,7 @@
+---
+title: miniQMT 桥接模式（原版）
+---
+
 # miniQMT 桥接模式
 
 **miniQMT 桥接模式**：将导包区域包名 `xtquant` 修改为 `xtbridge` 后，实现让大 QMT 执行 miniQMT 代码的模式。

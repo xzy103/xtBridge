@@ -1,0 +1,93 @@
+---
+title: 离线仿真（dry-run）
+description: 无需安装或启动真实大 QMT，本地离线运行仿真网关进行策略联调、自动化测试与异常演练。
+---
+
+import { Tabs, TabItem } from '@astrojs/starlight/components';
+
+xtBridge 内置离线仿真模式（`dry-run`），可在本地单线程仿真宿主上驱动真实的 `xtbridge.kernel`，无需真实大 QMT 客户端、不触碰任何实盘资金。
+
+适合以下场景：
+
+- 在 Linux / macOS 或无 QMT 环境下开发与联调 miniQMT 策略
+- 在自动化测试或 Jupyter 中验证资金、持仓、佣金与回调时序
+- 主动演练柜台拒单、部分成交撤单、行情推送、跨日切换与内核重启对账
+- 为 Go / Rust / Node.js 等跨语言客户端提供本地可复现的 `/v1/*` 调试服务
+
+## 快速启动
+
+<Tabs>
+	<TabItem label="Python 内嵌">
+		`xtbridge.dry_run()` 会自动启动仿真网关并配置本地连接（退出上下文后自动还原原有连接配置）：
+
+		```python
+		import xtbridge
+		from xtbridge import xtconstant, xtdata
+		from xtbridge.xttrader import XtQuantTrader
+		from xtbridge.xttype import StockAccount
+
+		# 方式一：上下文用法（推荐，自动清理并还原配置）
+		with xtbridge.dry_run(account_id="8880001", cash=1_000_000, auto_fill=True) as env:
+			trader = XtQuantTrader("", session=1)
+			trader.start()
+			trader.connect()
+			acc = StockAccount("8880001")
+			oid = trader.order_stock(
+				acc, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
+			)
+			print("order_id:", oid)
+			trader.stop()
+
+		# 方式二：单行启动（进程退出时由 atexit 自动清理）
+		env = xtbridge.dry_run(account_id="8880001", auto_fill=True)
+		```
+	</TabItem>
+	<TabItem label="命令行独立网关">
+		在独立进程中启动本地仿真网关，可供外部脚本或其它语言客户端连接：
+
+		```bash
+		# 默认端口 18766、账号 8880001、开启自动成交
+		xtbridge dry-run --port 18766 --account 8880001 --auto-fill
+
+		# 多账号 + 自定义资金 + T+1 约束
+		xtbridge dry-run --account 8880001 --account 8880002 --cash 500000 --auto-fill --t-plus-one
+
+		# 纯行情模式（不启交易账号）
+		xtbridge dry-run --account ""
+		```
+
+		运行期间可另开终端用 `xtbridge doctor --trade-port 18766` 检查仿真内核健康状态，按 `Ctrl+C` 停止。
+	</TabItem>
+</Tabs>
+
+## 参数说明（Python API）
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `account_id` | `"8880001"` | 模拟资金账号，支持单账号字符串、多账号序列（如 `["8880001", "8880002"]`）或空序列（纯行情模式） |
+| `cash` | `1_000_000.0` | 初始可用资金，可传单一数值或按账号字典（如 `{"8880001": 500_000}`） |
+| `positions` | `None` | 初始持仓列表，如 `[{"stock_code": "600000.SH", "volume": 1000, "avg_price": 10.0}]`，多账号可按账号传字典 |
+| `prices` | `None` | 标的参考价字典，如 `{"600000.SH": 12.5}`，未指定标的默认 `10.0` |
+| `auto_fill` | `False` | `True` 时报单按委托价/参考价自动全部成交；`False` 时保持已报状态，等待撤单或手动撮合 |
+| `t_plus_one` | `False` | 是否启用 A 股 T+1 可卖数量约束 |
+| `commission_rate` | `0.0003` | 仿真佣金费率 |
+| `port` | `0` | 监听端口，`0` 表示自动分配空闲端口（通过 `env.port` 获取） |
+| `token` | `""` | 仿真内核鉴权令牌 |
+| `allowed_ips` | `("127.0.0.1",)` | 允许连接的来源 IP 白名单 |
+| `read_only` | `False` | 开启后禁止报单与撤单，与大 QMT 引导脚本行为一致 |
+| `auto_connect` | `True` | 启动时是否自动调用 `xtbridge.connect()` 指向本仿真网关（Windows 下同时路由远程 `xtdata`） |
+
+## 异常与交互演练控制句柄
+
+`xtbridge.dry_run()` 返回的 `DryRunEnv` 对象提供一组实用控制方法，便于编写单元测试和异常演练：
+
+| 方法 | 用途 |
+| --- | --- |
+| `env.fill_order(order_id, volume=None, price=None)` | 在 `auto_fill=False` 下手动撮合部分或全部成交 |
+| `env.reject_next_order(msg="...")` | 令下一笔委托触发单次柜台拒单 |
+| `env.set_reject_msg(msg \| None)` | 开启或关闭持续柜台拒单 |
+| `env.set_price(stock_code, price)` | 更新标的参考价并重算持仓浮盈与市值 |
+| `env.push_quote(stock_code, price, volume=1000)` | 更新标的价格并向 `xtdata` 订阅端推送实时行情 |
+| `env.set_clock(dt)` / `env.advance_clock(days=1)` | 推进虚拟时钟，用于演练跨日状态切换与恢复 |
+
+完整命令行参数清单见 [CLI 命令参考](../../reference/cli/)。

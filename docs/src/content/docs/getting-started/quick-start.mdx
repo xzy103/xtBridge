@@ -1,0 +1,87 @@
+---
+title: 快速开始
+description: 5 分钟完成 xtBridge 安装、大 QMT 内核启动与第一条策略验证。
+---
+
+import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
+
+## 环境要求
+
+- **大 QMT 侧**：Windows 下的标准大 QMT 客户端，且内置 Python 环境为 **Python 3.12**。
+- **策略运行侧**：Python **3.12+**（支持 Windows、Linux、macOS）。
+
+## 启动大 QMT 内核
+
+<Steps>
+
+1. **在策略环境中安装 `xtbridge`**
+
+   ```bash
+   pip install xtbridge
+   ```
+
+2. **生成大 QMT 内核引导脚本**
+
+   ```bash
+   xtbridge bootstrap
+   ```
+
+3. **在大 QMT 中新建并启动内核**
+
+   - 确认大 QMT 已切换至 Python 3.12。
+   - 新建一个空白策略（**不要勾选“原生 Python”**）。
+   - 复制粘贴上一步输出的全部引导代码（保留首行 `#coding:gbk`）。
+   - 修改配置区：填入资金账号 `ACCOUNT_IDS`；建议先保持 `READ_ONLY = True` 做初次联调，跨机访问务必设置 `API_TOKEN`。
+   - 保存策略并在**实盘页**启动（建议勾选“终端启动后自动运行”）。
+
+4. **验证内核连通性与健康状态**
+
+   在策略运行环境执行诊断命令：
+
+   ```bash
+   xtbridge doctor
+   ```
+
+   看到 `诊断完成: 失败 0 项` 即表示内核已就绪。若尚未安装大 QMT，也可先用 `xtbridge dry-run` 启动本地离线仿真网关进行体验。
+
+</Steps>
+
+:::caution[修改配置需重启大 QMT]
+更改引导脚本中的 `ACCOUNT_IDS`、`PORT`、`API_TOKEN`、`ALLOWED_IPS` 或 `READ_ONLY` 后，请**重启大 QMT 客户端**以确保全部配置生效。
+:::
+
+## 运行你的第一条策略
+
+<Tabs>
+	<TabItem label="miniQMT 桥接模式">
+		将原有 miniQMT 代码导包区的 `xtquant` 替换为 `xtbridge` 即可：
+
+		```python
+		# 原写法：from xtquant import xtdata, xttrader, xttype, xtconstant
+		from xtbridge import xtdata, xttrader, xttype, xtconstant
+
+		# 同机且使用默认端口 18766 时可省略 xtbridge.connect()
+		# 原有的 XtQuantTrader() / xtdata.connect() 保持不变即可
+		```
+
+		进一步了解跨机连接、多账号与双内核配置，参见 [miniQMT 桥接模式](../../guides/miniqmt-bridge/)。
+	</TabItem>
+	<TabItem label="大 QMT Native 模式">
+		在 VS Code / PyCharm 中打开标准大 QMT 策略文件，在顶部加入两行后直接运行：
+
+		```python
+		from xtbridge import native
+
+		native.run()
+
+		# 以下完全按大 QMT 原生格式编写
+		def init(ContextInfo):
+			print("strategy init")
+
+		def handlebar(ContextInfo):
+			pass
+		```
+
+		保存文件即自动热重载到大 QMT，日志实时回显到本地终端。进一步了解多文件项目、回测与断点调试，参见 [大 QMT Native 模式](../../guides/qmt-native/)。
+	</TabItem>
+</Tabs>
