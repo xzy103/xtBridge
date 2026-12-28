@@ -4,11 +4,10 @@ description: 在 VS Code / PyCharm 中直接编写、热重载、回测与断点
 ---
 
 import { Tabs, TabItem } from '@astrojs/starlight/components';
-import NativeFlowDiagram from '../../../components/NativeFlowDiagram.astro';
 
 如果你编写的是**大 QMT 原生策略**（使用 `ContextInfo`、`init`、`handlebar`、`passorder` 等），只需在脚本顶部调用 `native.run()`，即可在外部 IDE 直接运行、保存热重载、联调历史回测或远程断点调试，策略真正执行在大 QMT 进程内，保持**零 RPC 交易延迟**与全部大 QMT 原生能力。
 
-<NativeFlowDiagram />
+![Native 模式：Push 实盘与 Pull 回测流向](./assets/native-flow.svg)
 
 ## 入口参数
 
