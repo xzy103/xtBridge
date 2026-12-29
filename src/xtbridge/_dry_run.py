@@ -21,21 +21,19 @@ from typing import Any
 
 from . import __version__, _config, _state
 from . import xtconstant as _xtconst
-from ._common import drain_queue, normalize_account_ids, normalize_allowed_ips
-from ._dry_run_data import (
-    DEFAULT_DRY_RUN_PRICE as DEFAULT_DRY_RUN_PRICE,
+from ._common import (
+    DEFAULT_ALLOWED_IPS,
+    drain_queue,
+    normalize_account_ids,
+    normalize_allowed_ips,
 )
-from ._dry_run_data import (
-    DryRunXtDataBackend as DryRunXtDataBackend,
-)
-from ._dry_run_data import split_stock_code
+from ._dry_run_data import DryRunXtDataBackend, split_stock_code
 from .kernel import RUNTIMES_ATTR, KernelServer, mount
 from .kernel.mapper import BROKER_PRICE_TYPE_TO_MINI, TERMINAL_ORDER_STATUSES
 
 DEFAULT_DRY_RUN_PORT = 18766
 DEFAULT_DRY_RUN_ACCOUNT = "8880001"
 DEFAULT_DRY_RUN_CASH = 1_000_000.0
-DEFAULT_DRY_RUN_ALLOWED_IPS: tuple[str, ...] = ("127.0.0.1",)
 DEFAULT_COMMISSION_RATE = 0.0003
 
 _MINI_TO_BROKER_PRICE_TYPE: dict[int, int] = {
@@ -176,39 +174,40 @@ class _SimContextInfo:
         return self.xtdata_backend.get_instrument_detail(stock_code)
 
 
-class DryRunEnv:
-    """离线 ``dry-run`` 仿真内核环境句柄。
+class MockQmt:
+    """离线仿真大 QMT 内核实例与控制句柄。
 
-    既支持 ``with xtbridge.dry_run(...) as env:`` 上下文自动清理并还原配置，
-    也支持单行 ``xtbridge.dry_run(...)`` 启动并在进程退出时由 ``atexit`` 自动释放。
+    通过 ``xtbridge.mock_qmt(...)`` 启动，进程退出时由 ``atexit`` 自动释放，
+    也可显式调用 ``close()`` 提前停止。
     """
 
     def __init__(
         self,
-        account_id: str | Sequence[str] = DEFAULT_DRY_RUN_ACCOUNT,
+        account_ids: str | Sequence[str] = DEFAULT_DRY_RUN_ACCOUNT,
         *,
+        port: int = 0,
+        token: str = "",
+        allowed_ips: Sequence[str] | None = None,
+        read_only: bool = False,
         cash: float | Mapping[str, float] = DEFAULT_DRY_RUN_CASH,
         positions: (
             Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None
         ) = None,
         prices: Mapping[str, float] | None = None,
-        auto_fill: bool = False,
+        auto_fill: bool = True,
         commission_rate: float = DEFAULT_COMMISSION_RATE,
         t_plus_one: bool = False,
-        port: int = 0,
-        token: str = "",
-        allowed_ips: Sequence[str] = DEFAULT_DRY_RUN_ALLOWED_IPS,
-        read_only: bool = False,
         poll_interval_sec: float = 0.01,
         order_delay_sec: float = 0.02,
         cancel_delay_sec: float = 0.02,
-        auto_connect: bool = True,
         initial_dt: datetime.datetime | None = None,
+        _register: bool = True,
     ) -> None:
-        self.account_ids: tuple[str, ...] = normalize_account_ids(account_id)
+        self.account_ids: tuple[str, ...] = normalize_account_ids(account_ids)
         self.requested_port = int(port)
         self.token = str(token)
-        self.allowed_ips = tuple(sorted(normalize_allowed_ips(allowed_ips)))
+        raw_allowed_ips = DEFAULT_ALLOWED_IPS if allowed_ips is None else allowed_ips
+        self.allowed_ips: list[str] = sorted(normalize_allowed_ips(raw_allowed_ips))
         self.read_only = bool(read_only)
         self.auto_fill = bool(auto_fill)
         self.commission_rate = max(0.0, float(commission_rate))
@@ -216,7 +215,8 @@ class DryRunEnv:
         self.poll_interval_sec = max(0.002, float(poll_interval_sec))
         self.order_delay_sec = max(0.0, float(order_delay_sec))
         self.cancel_delay_sec = max(0.0, float(cancel_delay_sec))
-        self.auto_connect = bool(auto_connect)
+        self._register = bool(_register)
+        self._registered = False
         self._clock_dt: datetime.datetime | None = initial_dt
 
         self.xtdata_backend = DryRunXtDataBackend(prices=prices)
@@ -239,7 +239,6 @@ class DryRunEnv:
         self._start_error: BaseException | None = None
         self._thread: threading.Thread | None = None
         self._globals: dict[str, Any] = {}
-        self._saved_config: _config.ExplicitConfigSnapshot | None = None
         self._closed = False
         self._started = False
         self._atexit_registered = False
@@ -775,6 +774,7 @@ class DryRunEnv:
             allowed_ips=self.allowed_ips,
             read_only=self.read_only,
             skip_upgrade=True,
+            _reloaded=True,
             enable_audit_log=False,
             audit_echo=False,
             xtdata_provider=lambda: self.xtdata_backend,
@@ -820,7 +820,7 @@ class DryRunEnv:
                 for k in [k for k, v in runtimes.items() if v is self.server]:
                     runtimes.pop(k, None)
 
-    def start(self) -> DryRunEnv:
+    def start(self) -> MockQmt:
         if self._started:
             return self
         self._closed = False
@@ -829,27 +829,21 @@ class DryRunEnv:
         self._ready_event.clear()
         self._thread = threading.Thread(
             target=self._run_loop,
-            name="xtbridge-dry-run",
+            name="xtbridge-mock-qmt",
             daemon=True,
         )
         self._thread.start()
         if not self._ready_event.wait(timeout=5.0):
             self._stop_event.set()
-            raise RuntimeError("dry-run 内核启动超时")
+            raise RuntimeError("仿真大 QMT 内核启动超时")
         if self._start_error is not None:
             self._stop_event.set()
             raise self._start_error
         self._started = True
 
-        if self.auto_connect:
-            self._saved_config = _config.snapshot_explicit_config()
-            _config.connect(
-                ip=self.host,
-                trade_port=self.port,
-                data_port=self.port,
-                token=self.token,
-            )
-            _config.set_force_remote_data(True)
+        if self._register:
+            _register_mock(self)
+            self._registered = True
 
         if not self._atexit_registered:
             atexit.register(self._atexit_cleanup)
@@ -869,7 +863,9 @@ class DryRunEnv:
                 atexit.unregister(self._atexit_cleanup)
             self._atexit_registered = False
 
-        if self.auto_connect:
+        was_registered = self._registered
+        self._registered = False
+        if was_registered:
             remote_mod = sys.modules.get("xtbridge._xtdata_remote")
             if remote_mod is not None and hasattr(remote_mod, "disconnect"):
                 with contextlib.suppress(Exception):
@@ -882,18 +878,13 @@ class DryRunEnv:
         self._thread = None
         self._started = False
 
-        if self._saved_config is not None:
-            _config.restore_explicit_config(self._saved_config)
-            self._saved_config = None
-            _state.reset_instance_state()
+        if was_registered:
+            saved = _unregister_mock(self)
+            if saved is not None and _config.is_force_remote_data():
+                _config.restore_explicit_config(saved)
+                _state.reset_instance_state()
 
     stop = close
-
-    def __enter__(self) -> DryRunEnv:
-        return self.start()
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
 
     # ======================== 演练与控制接口 ========================
 
@@ -973,43 +964,158 @@ class DryRunEnv:
         return self._clock_dt
 
 
-def dry_run(
-    account_id: str | Sequence[str] = DEFAULT_DRY_RUN_ACCOUNT,
+_MOCK_LOCK = threading.Lock()
+_ACTIVE_MOCKS: list[MockQmt] = []
+_DRY_RUN_SAVED_CONFIG: _config.ExplicitConfigSnapshot | None = None
+
+
+def _register_mock(inst: MockQmt) -> None:
+    with _MOCK_LOCK:
+        if inst not in _ACTIVE_MOCKS:
+            _ACTIVE_MOCKS.append(inst)
+
+
+def _unregister_mock(inst: MockQmt) -> _config.ExplicitConfigSnapshot | None:
+    global _DRY_RUN_SAVED_CONFIG
+    with _MOCK_LOCK:
+        if inst in _ACTIVE_MOCKS:
+            _ACTIVE_MOCKS.remove(inst)
+        if _ACTIVE_MOCKS:
+            return None
+        saved = _DRY_RUN_SAVED_CONFIG
+        _DRY_RUN_SAVED_CONFIG = None
+        return saved
+
+
+def _resolve_explicit_mock_port(
+    port: int | None,
     *,
+    env_name: str,
+    label: str,
+    active_ports: set[int],
+) -> int | None:
+    eff_port = port or _config.parse_env_port(env_name)
+    if eff_port is None:
+        return None
+    if eff_port not in active_ports:
+        raise RuntimeError(
+            f"{label}端口 {eff_port} 不属于当前进程启动的 mock_qmt 实例"
+            f"（已启动端口: {sorted(active_ports)}），已拒绝连接以防误连真实大 QMT"
+        )
+    return eff_port
+
+
+def _resolve_mock_ports(
+    active_mocks: Sequence[MockQmt],
+    trade_port: int | None,
+    data_port: int | None,
+) -> tuple[int, int]:
+    validated_trade = _config.validate_port(trade_port, "trade_port")
+    validated_data = _config.validate_port(data_port, "data_port")
+    if len(active_mocks) == 1:
+        sole_port = active_mocks[0].port
+        return sole_port, sole_port
+
+    active_ports = {m.port for m in active_mocks}
+    resolved_trade = _resolve_explicit_mock_port(
+        validated_trade,
+        env_name="XTBRIDGE_TRADE_PORT",
+        label="交易",
+        active_ports=active_ports,
+    )
+    if resolved_trade is None:
+        trade_mocks = [m for m in active_mocks if m.account_ids]
+        if len(trade_mocks) != 1:
+            raise RuntimeError(
+                f"当前存在多个 mock_qmt 实例（端口: {sorted(active_ports)}），"
+                "请通过 trade_port 指定交易仿真端口"
+            )
+        resolved_trade = trade_mocks[0].port
+
+    resolved_data = _resolve_explicit_mock_port(
+        validated_data,
+        env_name="XTBRIDGE_DATA_PORT",
+        label="行情",
+        active_ports=active_ports,
+    )
+    if resolved_data is None:
+        data_only = [m for m in active_mocks if not m.account_ids]
+        resolved_data = data_only[0].port if len(data_only) == 1 else resolved_trade
+
+    return resolved_trade, resolved_data
+
+
+def mock_qmt(
+    account_ids: str | Sequence[str] = DEFAULT_DRY_RUN_ACCOUNT,
+    *,
+    port: int = 0,
+    token: str = "",
+    allowed_ips: Sequence[str] | None = None,
+    read_only: bool = False,
     cash: float | Mapping[str, float] = DEFAULT_DRY_RUN_CASH,
     positions: (
         Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None
     ) = None,
     prices: Mapping[str, float] | None = None,
-    auto_fill: bool = False,
+    auto_fill: bool = True,
     commission_rate: float = DEFAULT_COMMISSION_RATE,
     t_plus_one: bool = False,
-    port: int = 0,
-    token: str = "",
-    allowed_ips: Sequence[str] = DEFAULT_DRY_RUN_ALLOWED_IPS,
-    read_only: bool = False,
-    auto_connect: bool = True,
-) -> DryRunEnv:
-    """启动本地离线 ``dry-run`` 仿真大 QMT 内核并返回控制句柄。
+) -> MockQmt:
+    """在本地后台启动离线仿真大 QMT 内核并返回控制句柄。
 
-    既支持上下文用法（退出自动关闭并还原连接配置），
-    也支持单行调用（进程退出时由 ``atexit`` 自动清理）。
+    参数与大 QMT 内核引导脚本一致（``account_ids`` / ``port`` / ``token`` / ``allowed_ips`` /
+    ``read_only``），并支持初始资金、持仓、参考价与撮合规则配置；配合 ``xtbridge.dry_run(...)``
+    即可将原 miniQMT 策略无缝切换至离线仿真，进程退出时自动清理资源。
     """
-    env = DryRunEnv(
-        account_id=account_id,
+    env = MockQmt(
+        account_ids=account_ids,
+        port=port,
+        token=token,
+        allowed_ips=allowed_ips,
+        read_only=read_only,
         cash=cash,
         positions=positions,
         prices=prices,
         auto_fill=auto_fill,
         commission_rate=commission_rate,
         t_plus_one=t_plus_one,
-        port=port,
-        token=token,
-        allowed_ips=allowed_ips,
-        read_only=read_only,
-        auto_connect=auto_connect,
     )
     return env.start()
+
+
+def dry_run(
+    ip: str | None = None,
+    trade_port: int | None = None,
+    data_port: int | None = None,
+    token: str | None = None,
+) -> _config.BridgeConfig:
+    """将客户端连接切换至当前进程启动的 ``xtbridge.mock_qmt(...)`` 仿真内核。
+
+    参数签名与 ``xtbridge.connect(...)`` 完全一致，可直接将 ``connect`` 替换为 ``dry_run``：
+    - 仅允许连接本进程已启动的仿真内核，避免误连真实大 QMT；
+    - 单仿真实例时自动忽略传入或环境变量中的远端 ``ip`` / 端口并绑定至该本地实例；
+    - 多仿真实例时按 ``trade_port`` / ``data_port`` 精确匹配对应仿真内核；
+    - 同时强制将 ``xtbridge.xtdata`` 路由至仿真内核，不触碰本地原生 ``xtquant``。
+    """
+    global _DRY_RUN_SAVED_CONFIG
+    del ip  # 仿真模式始终绑定本机回环，忽略远端 IP 以防误连真实大 QMT
+    with _MOCK_LOCK:
+        active_mocks = list(_ACTIVE_MOCKS)
+        if not active_mocks:
+            raise RuntimeError(
+                "未找到运行中的仿真大 QMT，请先调用 xtbridge.mock_qmt(...) 启动仿真内核"
+            )
+        target_trade_port, target_data_port = _resolve_mock_ports(
+            active_mocks, trade_port, data_port
+        )
+        if _DRY_RUN_SAVED_CONFIG is None:
+            _DRY_RUN_SAVED_CONFIG = _config.snapshot_explicit_config()
+    return _config.configure_dry_run(
+        ip="127.0.0.1",
+        trade_port=target_trade_port,
+        data_port=target_data_port,
+        token=token,
+    )
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:
@@ -1041,8 +1147,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--auto-fill",
         action=argparse.BooleanOptionalAction,
-        default=False,
-        help="报单后自动按委托价/参考价全部成交（默认关闭）",
+        default=True,
+        help="报单后自动按委托价/参考价全部成交（默认开启，可用 --no-auto-fill 关闭）",
     )
     parser.add_argument(
         "--t-plus-one",
@@ -1085,6 +1191,22 @@ def _parse_cli_accounts(raw_accounts: list[str] | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(out))
 
 
+def _wait_for_interrupt() -> None:
+    stop_flag = threading.Event()
+    prev_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        with contextlib.suppress(ValueError, OSError):
+            prev_sigterm = signal.signal(signal.SIGTERM, lambda _sig, _frame: stop_flag.set())
+    try:
+        with contextlib.suppress(KeyboardInterrupt):
+            while not stop_flag.is_set():
+                stop_flag.wait(0.5)
+    finally:
+        if prev_sigterm is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+
 def run_dry_run(argv: Sequence[str] | None = None) -> int:
     """CLI 入口：``xtbridge dry-run [选项]``。"""
     parser = _build_cli_parser()
@@ -1094,32 +1216,25 @@ def run_dry_run(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
     accounts = _parse_cli_accounts(ns.account)
-    cli_allowed_ips = (
-        tuple(ns.allowed_ip) if ns.allowed_ip is not None else DEFAULT_DRY_RUN_ALLOWED_IPS
-    )
+    cli_allowed_ips = list(ns.allowed_ip) if ns.allowed_ip is not None else None
     try:
-        env = DryRunEnv(
-            account_id=accounts,
-            cash=ns.cash,
-            auto_fill=bool(ns.auto_fill),
-            commission_rate=ns.commission_rate,
-            t_plus_one=bool(ns.t_plus_one),
+        env = MockQmt(
+            account_ids=accounts,
             port=ns.port,
             token=ns.token,
             allowed_ips=cli_allowed_ips,
             read_only=bool(ns.read_only),
-            auto_connect=False,
+            cash=ns.cash,
+            auto_fill=bool(ns.auto_fill),
+            commission_rate=ns.commission_rate,
+            t_plus_one=bool(ns.t_plus_one),
+            _register=False,
         )
     except ValueError as exc:
         print(f"参数错误: {exc}", file=sys.stderr)
         return 2
 
-    stop_flag = threading.Event()
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        stop_flag.set()
-
-    with env:
+    with contextlib.closing(env.start()):
         bind_host = env.server.bind_host if env.server is not None else env.host
         print(
             f"xtBridge Dry-Run v{__version__} 已启动: http://{bind_host}:{env.port}\n"
@@ -1129,18 +1244,6 @@ def run_dry_run(argv: Sequence[str] | None = None) -> int:
             "按 Ctrl+C 停止仿真网关。",
             flush=True,
         )
-        prev_sigterm = None
-        if hasattr(signal, "SIGTERM"):
-            with contextlib.suppress(ValueError, OSError):
-                prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
-        try:
-            while not stop_flag.is_set():
-                stop_flag.wait(0.5)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            if prev_sigterm is not None:
-                with contextlib.suppress(ValueError, OSError):
-                    signal.signal(signal.SIGTERM, prev_sigterm)
+        _wait_for_interrupt()
     print("xtBridge Dry-Run 已停止。")
     return 0

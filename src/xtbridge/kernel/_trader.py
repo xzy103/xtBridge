@@ -773,13 +773,10 @@ class _TraderMixin:
         self._send_ok(conn, {"order_id": order_id, "order_sysid": "", "queued": True}, close=close)
 
     @staticmethod
-    def _parse_cancel_order_id(raw_order_id: Any) -> tuple[int, bool]:
+    def _parse_cancel_order_id(raw_order_id: Any) -> int | None:
         if raw_order_id is None or not str(raw_order_id).strip():
-            return -1, True
-        parsed_oid = parse_int(raw_order_id)
-        if parsed_oid is None:
-            return -1, False
-        return parsed_oid, True
+            return -1
+        return parse_int(raw_order_id)
 
     @staticmethod
     def _resolve_cancel_target(
@@ -807,8 +804,7 @@ class _TraderMixin:
         reg = self.registries[account_id]
         client_req_id = str(req.get("client_req_id", "")).strip()
         order_sysid = str(req.get("order_sysid", "")).strip()
-        order_id, valid_oid = self._parse_cancel_order_id(req.get("order_id"))
-        if not valid_oid:
+        if (order_id := self._parse_cancel_order_id(req.get("order_id"))) is None:
             self._send_err(conn, 200, "INVALID_PARAM", "invalid order_id", close=close)
             return
 

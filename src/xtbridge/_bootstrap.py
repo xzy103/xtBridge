@@ -8,11 +8,13 @@ from __future__ import annotations
 import sys
 from collections.abc import Sequence
 
+from . import __version__
+
 BOOTSTRAP_SCRIPT = r"""#coding:gbk
 
 # --------------- 配置区 ---------------
 ACCOUNT_IDS = ["你的资金账号"]  # 股票资金账号列表，支持多账号
-XTBRIDGE_VERSION = "latest"    # "latest" 每次启动拉取最新；指定版本如 "0.1.0" 已匹配则跳过拉取
+XTBRIDGE_VERSION = "latest"    # "latest" 每次启动拉取最新；指定版本如 "0.2.1" 已匹配则跳过拉取
 PORT = 18766                   # 监听端口；同一大 QMT 内可并行多个内核实例 PORT 不能相同
 API_TOKEN = ""                 # 默认留空不鉴权；跨机访问强烈建议设为强随机令牌
 ALLOWED_IPS = ["127.0.0.1"]    # 允许连接的 IP 列表；默认仅本机，["0.0.0.0"] 不限制，不能为空
@@ -26,7 +28,7 @@ except ModuleNotFoundError:
     import importlib, os, subprocess, sys
     _ver = XTBRIDGE_VERSION.strip() if isinstance(XTBRIDGE_VERSION, str) else ""
     if not _ver:
-        raise ValueError('XTBRIDGE_VERSION 不能为空，请设为 "latest" 或具体版本号（如 "0.1.0"）')
+        raise ValueError('XTBRIDGE_VERSION 不能为空，请设为 "latest" 或具体版本号（如 "0.2.1"）')
     _py = os.path.join(os.path.dirname(sys.executable), "python312", "python.exe")
     _spec = "xtbridge[kernel]" if _ver == "latest" else f"xtbridge[kernel]=={_ver}"
     _res = subprocess.run(
@@ -69,12 +71,14 @@ _CLI_USAGE = (
     "用法:\n"
     "  xtbridge bootstrap            打印大 QMT 内核引导脚本\n"
     "  xtbridge doctor [选项]        检查内核连通性、安全配置与运行健康状态\n"
-    "  xtbridge dry-run [选项]       启动离线仿真大 QMT 网关"
+    "  xtbridge dry-run [选项]       启动离线仿真大 QMT 网关\n"
+    "  xtbridge -v, --version        打印当前版本号\n"
+    "  xtbridge -h, --help           打印命令帮助信息"
 )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI 入口：``xtbridge bootstrap`` / ``doctor`` / ``dry-run``。"""
+    """CLI 入口：``xtbridge bootstrap`` / ``doctor`` / ``dry-run`` / ``--version``。"""
     args = list(sys.argv[1:] if argv is None else argv)
     match args:
         case [] | ["bootstrap"]:
@@ -85,16 +89,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             return run_doctor(rest)
         case ["dry-run", *rest]:
-            from .dry_run import run_dry_run
+            from ._dry_run import run_dry_run
 
             return run_dry_run(rest)
+        case ["-v" | "--version"]:
+            print(f"xtbridge {__version__}")
+            return 0
         case ["-h" | "--help"]:
             print(_CLI_USAGE)
             return 0
         case _:
             print(
                 f"未知参数: {' '.join(args)}"
-                "（用法: xtbridge bootstrap | xtbridge doctor | xtbridge dry-run）",
+                "（用法: xtbridge bootstrap | xtbridge doctor | xtbridge dry-run | xtbridge --version）",
                 file=sys.stderr,
             )
             return 2

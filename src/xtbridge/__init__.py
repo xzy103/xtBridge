@@ -12,16 +12,17 @@ from ._config import BridgeConfig, connect, get_config
 
 if TYPE_CHECKING:
     from . import native
-    from .dry_run import DryRunEnv, dry_run
+    from ._dry_run import MockQmt, dry_run, mock_qmt
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __all__ = [
     "BridgeConfig",
-    "DryRunEnv",
+    "MockQmt",
     "__version__",
     "connect",
     "dry_run",
     "get_config",
+    "mock_qmt",
     "native",
     "xtdata",
 ]
@@ -32,8 +33,8 @@ def __getattr__(name: str) -> Any:
         module = importlib.import_module(f"xtbridge.{name}")
         globals()[name] = module
         return module
-    if name in ("dry_run", "DryRunEnv"):
-        module = importlib.import_module("xtbridge.dry_run")
+    if name in ("dry_run", "mock_qmt", "MockQmt"):
+        module = importlib.import_module("xtbridge._dry_run")
         attr = getattr(module, name)
         globals()[name] = attr
         return attr

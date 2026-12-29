@@ -7,17 +7,17 @@ description: xtBridge 仓库开发环境搭建、静态检查、自动化测试�
 
 项目使用 `uv` 管理 Python 3.12 虚拟环境与依赖：
 
-```bash
+```bash frame="terminal"
 uv sync
 # 如需使用国内镜像
-# uv sync --default-index https://mirrors.aliyun.com/pypi/simple/
+# uv sync --default-index https://pypi.tuna.tsinghua.edu.cn/simple
 ```
 
 ## 静态检查与自动化测试
 
 提交变更前需确保以下命令全部通过：
 
-```bash
+```bash frame="terminal"
 uv run ruff format --check .
 uv run ruff check .
 uv run ty check
@@ -39,10 +39,11 @@ uv run pytest -n auto --maxprocesses=8
    C:\QMT\中航证券QMT实盘-交易端\bin.x64\python312\python.exe -m pip install --no-deps -e C:\workspace\xtBridge
    ```
 
-2. 运行 `uv run xtbridge bootstrap` 获取内核引导脚本并粘贴到大 QMT，填入 `ACCOUNT_IDS`，并将 `XTBRIDGE_VERSION` 设为当前本地版本号（如 `"0.2.0"`，跳过 PyPI 拉取）后启动。若同一大 QMT 内运行多个实例，修改源码后需先停止全部实例再重启。
+2. 运行 `uv run xtbridge bootstrap` 获取内核引导脚本并粘贴到大 QMT，填入 `ACCOUNT_IDS`，并将 `XTBRIDGE_VERSION` 设为当前本地版本号（如 `"0.2.1"`，跳过 PyPI 拉取）后启动。若同一大 QMT 内运行多个实例，修改源码后需先停止全部实例再重启大 QMT。
 3. 验证链路：
    - 在策略侧执行 `uv run xtbridge doctor` 检查版本一致性、安全配置与账号 `ready` 状态。
-   - 实盘联调时先将引导脚本设为 `READ_ONLY = True` 验证查询与回调，再切回 `False` 进行盘中小单验证，并检查 `userdata/logs/xtbridge_YYYYMMDD.log` 审计日志。
+   - 实盘联调时先将引导脚本设为 `READ_ONLY = True` 验证查询与回调，再切回 `False` 进行盘中小单验证，并检查 `userdata\logs\xtbridge_YYYYMMDD.log` 审计日志。
+   - 日志目录：`<大QMT安装目录>\bin.x64\userdata\logs`。
 
 ## 打包构建
 
@@ -62,9 +63,9 @@ uv build
 
 ## 本地预览文档站
 
-文档站基于 Astro Starlight，位于 `docs/` 目录，使用 `pnpm` 管理：
+文档站基于 [Astro Starlight](https://github.com/withastro/starlight)，位于 `docs/` 目录，使用 `pnpm` 管理：
 
-```bash
+```bash frame="terminal"
 pnpm --dir docs install
 pnpm --dir docs dev      # 本地热重载预览
 pnpm --dir docs build    # 静态产物构建验证

@@ -1,0 +1,95 @@
+<svg viewBox="0 0 740 382" width="740" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif; }
+  </style>
+
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-green" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#22c55e"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
+    </marker>
+    <marker id="arrow-orange" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#f59e0b"/>
+    </marker>
+  </defs>
+
+  <!-- 画布背景，保障暗色页面下的可读性 -->
+  <rect x="0" y="0" width="740" height="382" fill="#ffffff"/>
+
+  <!-- 标题：顶部边距 22px，y = 22 + 16*0.75 = 34，居中于内容中心 x=370 -->
+  <text x="370" y="34" font-size="16" font-weight="600" fill="#1e293b" text-anchor="middle">xtBridge 整体架构</text>
+
+  <!-- 1. 底层：虚线分组容器 -->
+  <!-- 外部环境分组框: x=24, y=52, width=692, height=98, right=716, bottom=150 -->
+  <rect x="24" y="52" width="692" height="98" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4"/>
+  <text x="34" y="66" font-size="11" fill="#64748b">外部策略与开发环境（Windows / Linux / macOS）</text>
+
+  <!-- 大 QMT 客户端分组框: x=24, y=180, width=692, height=180, right=716, bottom=360 -->
+  <rect x="24" y="180" width="692" height="180" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4"/>
+  <text x="34" y="194" font-size="11" fill="#64748b">大 QMT 客户端（Windows · Python 3.12 · xtbridge.kernel）</text>
+
+  <!-- 2. 中层：连接线与箭头 -->
+  <!-- 外部层 (bottom=150) <-> 大 QMT 内核层 (top=180)，间距 30px -->
+  <!-- 列 1 (cx=142): HTTP/SSE + XTB1 -->
+  <path d="M135,155 L135,169" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <path d="M149,175 L149,161" fill="none" stroke="#22c55e" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+  <text x="163" y="169" font-size="10" fill="#64748b" text-anchor="start">HTTP/SSE · XTB1</text>
+
+  <!-- 列 2 (cx=370): Push / Pull / DAP -->
+  <path d="M363,155 L363,169" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <path d="M377,175 L377,161" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="391" y="169" font-size="10" fill="#64748b" text-anchor="start">Push / Pull / DAP</text>
+
+  <!-- 列 3 (cx=598): 健康探测 -->
+  <path d="M598,155 L598,169" fill="none" stroke="#f59e0b" stroke-width="1.5" marker-end="url(#arrow-orange)"/>
+  <text x="612" y="169" font-size="10" fill="#64748b" text-anchor="start">/v1/health 探测</text>
+
+  <!-- 内核三模块 (bottom=262) -> 大 QMT 原生引擎 (top=290)，间距 28px -->
+  <path d="M142,267 L142,279" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+  <path d="M370,267 L370,279" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+  <path d="M598,267 L598,279" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- 3. 顶层：实体方框与文字 -->
+  <!-- 外部层 - 列 1: x=42, y=80, w=200, h=54, right=242, bottom=134 -->
+  <rect x="42" y="80" width="200" height="54" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="142" y="102" font-size="12" font-weight="600" fill="#1e40af" text-anchor="middle">miniQMT 桥接模式</text>
+  <text x="142" y="120" font-size="10" fill="#1e40af" text-anchor="middle">import xtbridge 替代 xtquant</text>
+
+  <!-- 外部层 - 列 2: x=270, y=80, w=200, h=54, right=470, bottom=134 -->
+  <rect x="270" y="80" width="200" height="54" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.5"/>
+  <text x="370" y="102" font-size="12" font-weight="600" fill="#6b21a8" text-anchor="middle">大 QMT Native 模式</text>
+  <text x="370" y="120" font-size="10" fill="#6b21a8" text-anchor="middle">native.run() · 外部 IDE 开发</text>
+
+  <!-- 外部层 - 列 3: x=498, y=80, w=200, h=54, right=698, bottom=134 -->
+  <rect x="498" y="80" width="200" height="54" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="598" y="102" font-size="12" font-weight="600" fill="#b45309" text-anchor="middle">CLI 诊断与仿真</text>
+  <text x="598" y="120" font-size="10" fill="#b45309" text-anchor="middle">bootstrap · doctor · dry-run</text>
+
+  <!-- 内核层 - 列 1: x=42, y=208, w=200, h=54, right=242, bottom=262 -->
+  <rect x="42" y="208" width="200" height="54" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="142" y="230" font-size="12" font-weight="600" fill="#1e40af" text-anchor="middle">Trader &amp; XtData 服务</text>
+  <text x="142" y="248" font-size="10" fill="#1e40af" text-anchor="middle">报撤单 · 对账 · 远程行情线程</text>
+
+  <!-- 内核层 - 列 2: x=270, y=208, w=200, h=54, right=470, bottom=262 -->
+  <rect x="270" y="208" width="200" height="54" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.5"/>
+  <text x="370" y="230" font-size="12" font-weight="600" fill="#6b21a8" text-anchor="middle">Native 执行与调试</text>
+  <text x="370" y="248" font-size="10" fill="#6b21a8" text-anchor="middle">热重载 · 熔断 · PDB / DAP</text>
+
+  <!-- 内核层 - 列 3: x=498, y=208, w=200, h=54, right=698, bottom=262 -->
+  <rect x="498" y="208" width="200" height="54" rx="6" fill="#fce7f3" stroke="#ec4899" stroke-width="1.5"/>
+  <text x="598" y="230" font-size="12" font-weight="600" fill="#9d174d" text-anchor="middle">安全与运维网关</text>
+  <text x="598" y="248" font-size="10" fill="#9d174d" text-anchor="middle">白名单 · Token · READ_ONLY</text>
+
+  <!-- 底层原生引擎: x=42, y=290, w=656, h=54, right=698, bottom=344 -->
+  <rect x="42" y="290" width="656" height="54" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="370" y="312" font-size="12" font-weight="600" fill="#166534" text-anchor="middle">大 QMT 原生引擎（ContextInfo / passorder / xtdata）</text>
+  <text x="370" y="330" font-size="10" fill="#166534" text-anchor="middle">直连券商柜台与本地行情服务 · 审计日志写入 userdata/logs</text>
+</svg>

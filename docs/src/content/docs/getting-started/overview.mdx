@@ -1,22 +1,25 @@
 ---
-title: 简介与模式选型
+title: 入门与概览
 description: 理解大 QMT、miniQMT 与 xtBridge 内核概念，并选择适合你的工作模式。
 ---
 
-import ArchitectureDiagram from '../../../components/ArchitectureDiagram.astro';
+import { Image } from 'astro:assets';
+import architectureDiagram from './assets/architecture.svg';
 
 xtBridge 在大 QMT 内部运行一个零第三方依赖的轻量 HTTP/SSE 内核，将大 QMT 的交易、行情与原生策略执行能力暴露给外部 Python 环境与 IDE。
 
-<ArchitectureDiagram />
+<div class="xtb-diagram">
+	<Image src={architectureDiagram} alt="xtBridge 整体架构" loading="eager" />
+</div>
 
 ## 核心概念
 
 | 概念 | 说明 |
 | --- | --- |
 | **miniQMT** | 启动 QMT 时勾选“极简模式”，策略代码在软件外部通过 `xtquant` 运行，自由度高，但并非所有券商或账户都支持。 |
-| **大 QMT** | 启动 QMT 时不勾选极简模式，策略需在软件内以 `ContextInfo` 形态运行，与 miniQMT 代码不互通。 |
-| **xtquant** | miniQMT 官方库（仅 Windows），包含交易模块 `xttrader` 与行情模块 `xtdata`。 |
-| **内核（Kernel）** | 粘贴到大 QMT 中运行的引导脚本，启动 `xtbridge.kernel` HTTP/SSE 服务。同一大 QMT 内可并行运行多个不同端口的内核。 |
+| **大 QMT** | 启动 QMT 时不勾选“极简模式”，策略需在软件内以 `ContextInfo` 形态运行，与 miniQMT 代码不互通。 |
+| **xtquant** | miniQMT 的官方库（仅支持 Windows），包含交易模块 `xttrader` 与行情模块 `xtdata`。 |
+| **内核 Kernel** | 粘贴到大 QMT 中运行的引导脚本，用于启动 HTTP/SSE 服务。同一大 QMT 内可并行运行多个不同端口的内核。 |
 
 ## 两种模式怎么选
 
@@ -24,19 +27,19 @@ xtBridge 提供两种互补的使用方式，共享同一份大 QMT 内核：
 
 | 对比维度 | miniQMT 桥接模式 | 大 QMT Native 模式 |
 | --- | --- | --- |
-| **适用人群** | 已有 miniQMT（`xtquant`）策略，或希望在 Linux / macOS 外部进程运行策略 | 编写标准大 QMT（`ContextInfo` / `passorder`）策略，希望在 VS Code / PyCharm 开发调试 |
-| **接入方式** | 将 `from xtquant import ...` 改为 `from xtbridge import ...` | 在大 QMT 策略顶部加 `from xtbridge import native; native.run()` |
+| **适用人群** | 已有 miniQMT（`xtquant`）策略，或希望在 Linux / macOS 外部进程运行策略 | 编写标准大 QMT（`ContextInfo`）策略，希望在 VS Code / PyCharm 开发调试 |
+| **接入方式** | 将 `from xtquant import ...` 改为 `from xtbridge import ...` | 在大 QMT 策略顶部加 `from xtbridge import native` |
 | **策略执行位置** | 外部 Python 进程（通过 HTTP/SSE 调用大 QMT 内核） | 大 QMT 进程内部（外部编辑器负责推送代码、收日志与远程调试） |
 | **交易延迟** | 本地回环约毫秒级 RPC 开销 | **零 RPC 延迟**，策略直接在大 QMT 进程内下单 |
 | **支持品种与能力** | 股票现货（多账号、同步/异步报撤单、SSE 推送、远程 `xtdata`） | **保留大 QMT 全部原生能力**（含回测、各类内置交易函数） |
 | **开发调试体验** | 本地直接调试外部脚本，支持 `dry-run` 离线仿真 | 支持保存即热重载、历史回测、非阻塞快照、远程 PDB 与 VS Code 原生断点 |
 
-:::tip[选型建议]
-- 已有 `xtquant` 代码、需要多语言/跨平台部署、或依赖第三方重量级 Python 生态（如独立数据服务、深度学习框架）：选 **[miniQMT 桥接模式](../../guides/miniqmt-bridge/)**。
-- 新写或维护大 QMT 原生策略、追求零桥接延迟、或需要用到大 QMT 历史回测与非股票原生接口：选 **[大 QMT Native 模式](../../guides/qmt-native/)**。
-:::
+<h4>选型建议</h4>
+
+- 选 **[miniQMT 桥接模式](../../guides/miniqmt-bridge/)**：已有 `xtquant` 代码、需要多语言/跨平台部署、或依赖第三方重量级 Python 生态（如独立数据服务、深度学习框架）。
+- 选 **[大 QMT Native 模式](../../guides/qmt-native/)**：新写或维护大 QMT 原生策略、追求零桥接延迟、或需要用到大 QMT 历史回测与非股票原生接口。
 
 ## 参考资料
 
-- [miniQMT 官方文档](https://dict.thinktrader.net/nativeApi/xttrader.html)
+- [miniQMT 官方文档](https://dict.thinktrader.net/nativeApi/start_now.html)
 - [大 QMT 官方文档](https://dict.thinktrader.net/innerApi/start_now.html)

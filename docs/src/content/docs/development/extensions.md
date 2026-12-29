@@ -11,5 +11,5 @@ description: 当前尚未内置的高级扩展与非股票账户能力参考，�
    扩展信用委托 `opType` 映射，以及 `query_credit_detail`、`query_stk_compacts` 等两融查询端点。
 3. **期货 / 期权账户（`FUTURE` / `STOCK_OPTION`）**
    扩展开平今昨 `opType`、`direction` / `offset_flag` 映射与期货持仓统计。
-4. **其它非常用交易接口**
+4. **其他非常用交易接口**
    银证转账（`bank_transfer_*` / `query_bank_*`）、新股申购查询（`query_new_purchase_limit` / `query_ipo_data`）、智能算法单（`*_smart_algo*`）与约券（`smt_*`）。

@@ -188,6 +188,21 @@ class PullRunner:
         self.flush_logs(done=True)
 
 
+_LIFECYCLE_CALLBACKS: tuple[tuple[str, str], ...] = (
+    ("after_init", "on_after_init"),
+    ("handlebar", "on_handlebar"),
+)
+
+_TRADE_CALLBACKS: tuple[tuple[str, str, bool], ...] = (
+    ("account_callback", "on_account_callback", False),
+    ("order_callback", "on_order_callback", False),
+    ("deal_callback", "on_deal_callback", False),
+    ("position_callback", "on_position_callback", False),
+    ("orderError_callback", "on_order_error_callback", True),
+    ("cancelError_callback", "on_cancel_error_callback", True),
+)
+
+
 def _make_lifecycle_cb(
     cb_name: str,
     method_name: str,
@@ -212,22 +227,22 @@ def _make_trade_cb(
     *,
     with_msg: bool = False,
 ) -> Callable[..., None]:
+    def _dispatch(ContextInfo: Any, *args: Any) -> None:
+        if (pull := get_pull()) is not None:
+            pull.on_callback(cb_name, ContextInfo, *args)
+        elif get_server is not None and (srv := get_server()) is not None:
+            getattr(srv, srv_method)(ContextInfo, *args)
+
     if with_msg:
 
         def _cb_with_msg(ContextInfo: Any, info: Any, msg: str = "") -> None:
-            if (pull := get_pull()) is not None:
-                pull.on_callback(cb_name, ContextInfo, info, msg)
-            elif get_server is not None and (srv := get_server()) is not None:
-                getattr(srv, srv_method)(ContextInfo, info, msg)
+            _dispatch(ContextInfo, info, msg)
 
         _cb_with_msg.__name__ = cb_name
         return _cb_with_msg
 
     def _cb(ContextInfo: Any, info: Any) -> None:
-        if (pull := get_pull()) is not None:
-            pull.on_callback(cb_name, ContextInfo, info)
-        elif get_server is not None and (srv := get_server()) is not None:
-            getattr(srv, srv_method)(ContextInfo, info)
+        _dispatch(ContextInfo, info)
 
     _cb.__name__ = cb_name
     return _cb
@@ -243,28 +258,13 @@ def install_qmt_callbacks(
     extra: dict[str, Any] | None = None,
 ) -> None:
     """将大 QMT 生命周期与 6 个交易回调统一绑定到策略全局命名空间。"""
-    bindings: dict[str, Any] = {
-        "init": init_fn,
-        "after_init": _make_lifecycle_cb("after_init", "on_after_init", get_pull, get_server),
-        "handlebar": _make_lifecycle_cb("handlebar", "on_handlebar", get_pull, get_server),
-        "stop": stop_fn,
-        "account_callback": _make_trade_cb(
-            "account_callback", "on_account_callback", get_pull, get_server
-        ),
-        "order_callback": _make_trade_cb(
-            "order_callback", "on_order_callback", get_pull, get_server
-        ),
-        "deal_callback": _make_trade_cb("deal_callback", "on_deal_callback", get_pull, get_server),
-        "position_callback": _make_trade_cb(
-            "position_callback", "on_position_callback", get_pull, get_server
-        ),
-        "orderError_callback": _make_trade_cb(
-            "orderError_callback", "on_order_error_callback", get_pull, get_server, with_msg=True
-        ),
-        "cancelError_callback": _make_trade_cb(
-            "cancelError_callback", "on_cancel_error_callback", get_pull, get_server, with_msg=True
-        ),
-    }
+    bindings: dict[str, Any] = {"init": init_fn, "stop": stop_fn}
+    for cb_name, method_name in _LIFECYCLE_CALLBACKS:
+        bindings[cb_name] = _make_lifecycle_cb(cb_name, method_name, get_pull, get_server)
+    for cb_name, srv_method, with_msg in _TRADE_CALLBACKS:
+        bindings[cb_name] = _make_trade_cb(
+            cb_name, srv_method, get_pull, get_server, with_msg=with_msg
+        )
     if extra:
         bindings.update(extra)
     target_globals.update(bindings)

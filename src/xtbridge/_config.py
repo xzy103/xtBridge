@@ -184,6 +184,7 @@ def connect(
         trade_port=validate_port(trade_port, "trade_port"),
         data_port=validate_port(data_port, "data_port"),
         token=_normalize_token(token),
+        force_remote_data=False,
     )
     cfg = get_config()
     warn_non_loopback_without_token(
@@ -196,6 +197,24 @@ def connect(
         stacklevel=3,
     )
     return cfg
+
+
+def configure_dry_run(
+    *,
+    ip: str,
+    trade_port: int,
+    data_port: int,
+    token: str | None,
+) -> BridgeConfig:
+    """将全局连接配置原子切换至本地仿真内核，并强制行情走远程通道。"""
+    _set_explicit(
+        ip=ip,
+        trade_port=trade_port,
+        data_port=data_port,
+        token=_normalize_token(token),
+        force_remote_data=True,
+    )
+    return get_config()
 
 
 def get_config() -> BridgeConfig:
