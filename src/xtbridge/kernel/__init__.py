@@ -90,7 +90,7 @@ def _installed_version() -> str:
 
 def _normalize_target_version(target_version: str) -> str:
     if not isinstance(target_version, str) or not (want := target_version.strip()):
-        raise ValueError('XTBRIDGE_VERSION 不能为空，请设为 "latest" 或具体版本号（如 "0.2.0"）')
+        raise ValueError('XTBRIDGE_VERSION 不能为空，请设为 "latest" 或具体版本号（如 "0.2.1"）')
     return want
 
 

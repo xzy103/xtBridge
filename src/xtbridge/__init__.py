@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from . import native
     from ._dry_run import MockQmt, dry_run, mock_qmt
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 __all__ = [
     "BridgeConfig",
     "MockQmt",

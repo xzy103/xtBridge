@@ -91,7 +91,7 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
   {
     "ok": true,
     "data": {
-      "version": "0.2.0",
+      "version": "0.2.1",
       "boot_id": "1735000000000-18766",
       "account_ids": ["8880001", "8880002"],
       "accounts_ready": {"8880001": true, "8880002": true},
@@ -244,7 +244,7 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 
 ```text
 event: hello
-data: {"version":"0.2.0","boot_id":"1735000000000-18766","last_seq":12,"gap":false,"account_ids":["8880001"],"subscribed_account_ids":["8880001"],"ready":true,"accounts_ready":{"8880001":true},"trading_date":"2026-12-24"}
+data: {"version":"0.2.1","boot_id":"1735000000000-18766","last_seq":12,"gap":false,"account_ids":["8880001"],"subscribed_account_ids":["8880001"],"ready":true,"accounts_ready":{"8880001":true},"trading_date":"2026-12-24"}
 ```
 
 - **增量回放**：重连时在请求头携带 `Last-Event-ID: {boot_id}-{seq}`。若 `boot_id` 一致且未超出内核环形缓冲（默认 2000 条），`gap` 为 `false`，内核在 `hello` 后自动补发缺失事件。

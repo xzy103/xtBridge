@@ -19,7 +19,7 @@ xtbridge doctor --ip 192.168.31.100 --trade-port 18766 --data-port 18767 --token
 ### 输出示例
 
 ```text
-xtBridge Doctor v0.2.0 (platform=win32)
+xtBridge Doctor v0.2.1 (platform=win32)
 配置摘要: ip=192.168.31.100 trade_port=18766 data_port=auto token=(未设置)
   [WARN] 目标为非本机地址 (192.168.31.100) 但未配置 token，跨机实盘强烈建议开启鉴权
 
