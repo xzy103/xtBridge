@@ -35,6 +35,7 @@ jobs:
       - name: Smoke-test built wheel with dry-run
         run: |
           uv run --isolated --no-project --with dist/*.whl python - <<'PY'
+          import contextlib
           import importlib.resources
           import time
           import xtbridge
@@ -46,36 +47,41 @@ jobs:
           assert xtbridge.__version__
           assert importlib.resources.files("xtbridge").joinpath("py.typed").is_file()
 
-          with xtbridge.dry_run(
-              account_id="8880001",
-              cash=100_000.0,
-              prices={"600000.SH": 10.0},
-              auto_fill=True,
-          ) as env:
+          with (
+              contextlib.closing(
+                  xtbridge.mock_qmt(
+                      account_ids="8880001",
+                      cash=100_000.0,
+                      prices={"600000.SH": 10.0},
+                      auto_fill=True,
+                  )
+              ) as qmt,
+              contextlib.ExitStack() as stack,
+          ):
+              xtbridge.dry_run()
               trader = XtQuantTrader("", session=1)
               trader.start()
-              try:
-                  assert trader.connect() == 0
-                  acc = StockAccount("8880001")
-                  oid = trader.order_stock(
-                      acc, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
-                  )
-                  assert oid > 0
-                  deadline = time.monotonic() + 3.0
-                  while time.monotonic() < deadline and not trader.query_stock_positions(acc):
-                      time.sleep(0.02)
-                  pos = trader.query_stock_position(acc, "600000.SH")
-                  assert pos is not None and pos.volume == 100
+              stack.callback(trader.stop)
 
-                  xtdata.enable_hello = False
-                  ticks = xtdata.get_full_tick(["600000.SH"])
-                  assert ticks["600000.SH"]["lastPrice"] == 10.0
-                  bars = xtdata.get_market_data_ex(["close"], ["600000.SH"], period="1d", count=2)
-                  assert len(bars["600000.SH"]) == 2
+              assert trader.connect() == 0
+              acc = StockAccount("8880001")
+              oid = trader.order_stock(
+                  acc, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
+              )
+              assert oid > 0
+              deadline = time.monotonic() + 3.0
+              while time.monotonic() < deadline and not trader.query_stock_positions(acc):
+                  time.sleep(0.02)
+              pos = trader.query_stock_position(acc, "600000.SH")
+              assert pos is not None and pos.volume == 100
 
-                  assert _bootstrap.main(["doctor", "--trade-port", str(env.port)]) == 0
-              finally:
-                  trader.stop()
+              xtdata.enable_hello = False
+              ticks = xtdata.get_full_tick(["600000.SH"])
+              assert ticks["600000.SH"]["lastPrice"] == 10.0
+              bars = xtdata.get_market_data_ex(["close"], ["600000.SH"], period="1d", count=2)
+              assert len(bars["600000.SH"]) == 2
+
+              assert _bootstrap.main(["doctor", "--trade-port", str(qmt.port)]) == 0
 
           print("Wheel dry-run smoke test passed:", xtbridge.__version__)
           PY

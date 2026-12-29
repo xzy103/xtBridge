@@ -21,21 +21,19 @@ from typing import Any
 
 from . import __version__, _config, _state
 from . import xtconstant as _xtconst
-from ._common import drain_queue, normalize_account_ids, normalize_allowed_ips
-from ._dry_run_data import (
-    DEFAULT_DRY_RUN_PRICE as DEFAULT_DRY_RUN_PRICE,
+from ._common import (
+    DEFAULT_ALLOWED_IPS,
+    drain_queue,
+    normalize_account_ids,
+    normalize_allowed_ips,
 )
-from ._dry_run_data import (
-    DryRunXtDataBackend as DryRunXtDataBackend,
-)
-from ._dry_run_data import split_stock_code
+from ._dry_run_data import DryRunXtDataBackend, split_stock_code
 from .kernel import RUNTIMES_ATTR, KernelServer, mount
 from .kernel.mapper import BROKER_PRICE_TYPE_TO_MINI, TERMINAL_ORDER_STATUSES
 
 DEFAULT_DRY_RUN_PORT = 18766
 DEFAULT_DRY_RUN_ACCOUNT = "8880001"
 DEFAULT_DRY_RUN_CASH = 1_000_000.0
-DEFAULT_DRY_RUN_ALLOWED_IPS: tuple[str, ...] = ("127.0.0.1",)
 DEFAULT_COMMISSION_RATE = 0.0003
 
 _MINI_TO_BROKER_PRICE_TYPE: dict[int, int] = {
@@ -208,7 +206,7 @@ class MockQmt:
         self.account_ids: tuple[str, ...] = normalize_account_ids(account_ids)
         self.requested_port = int(port)
         self.token = str(token)
-        raw_allowed_ips = DEFAULT_DRY_RUN_ALLOWED_IPS if allowed_ips is None else allowed_ips
+        raw_allowed_ips = DEFAULT_ALLOWED_IPS if allowed_ips is None else allowed_ips
         self.allowed_ips: list[str] = sorted(normalize_allowed_ips(raw_allowed_ips))
         self.read_only = bool(read_only)
         self.auto_fill = bool(auto_fill)
@@ -989,45 +987,22 @@ def _unregister_mock(inst: MockQmt) -> _config.ExplicitConfigSnapshot | None:
         return saved
 
 
-def _resolve_multi_mock_trade_port(
-    active_mocks: Sequence[MockQmt],
-    by_port: Mapping[int, MockQmt],
-    trade_port: int | None,
-) -> int:
-    eff_trade = trade_port or _config.parse_env_port("XTBRIDGE_TRADE_PORT")
-    if eff_trade is not None:
-        if eff_trade not in by_port:
-            raise RuntimeError(
-                f"交易端口 {eff_trade} 不属于当前进程启动的 mock_qmt 实例"
-                f"（已启动端口: {sorted(by_port)}），已拒绝连接以防误连真实大 QMT"
-            )
-        return eff_trade
-    trade_mocks = [m for m in active_mocks if m.account_ids]
-    if len(trade_mocks) == 1:
-        return trade_mocks[0].port
-    raise RuntimeError(
-        f"当前存在多个 mock_qmt 实例（端口: {sorted(by_port)}），请通过 trade_port 指定交易仿真端口"
-    )
-
-
-def _resolve_multi_mock_data_port(
-    active_mocks: Sequence[MockQmt],
-    by_port: Mapping[int, MockQmt],
-    data_port: int | None,
-    resolved_trade_port: int,
-) -> int:
-    eff_data = data_port or _config.parse_env_port("XTBRIDGE_DATA_PORT")
-    if eff_data is not None:
-        if eff_data not in by_port:
-            raise RuntimeError(
-                f"行情端口 {eff_data} 不属于当前进程启动的 mock_qmt 实例"
-                f"（已启动端口: {sorted(by_port)}），已拒绝连接以防误连真实大 QMT"
-            )
-        return eff_data
-    data_only = [m for m in active_mocks if not m.account_ids]
-    if len(data_only) == 1:
-        return data_only[0].port
-    return resolved_trade_port
+def _resolve_explicit_mock_port(
+    port: int | None,
+    *,
+    env_name: str,
+    label: str,
+    active_ports: set[int],
+) -> int | None:
+    eff_port = port or _config.parse_env_port(env_name)
+    if eff_port is None:
+        return None
+    if eff_port not in active_ports:
+        raise RuntimeError(
+            f"{label}端口 {eff_port} 不属于当前进程启动的 mock_qmt 实例"
+            f"（已启动端口: {sorted(active_ports)}），已拒绝连接以防误连真实大 QMT"
+        )
+    return eff_port
 
 
 def _resolve_mock_ports(
@@ -1040,11 +1015,33 @@ def _resolve_mock_ports(
     if len(active_mocks) == 1:
         sole_port = active_mocks[0].port
         return sole_port, sole_port
-    by_port = {m.port: m for m in active_mocks}
-    resolved_trade = _resolve_multi_mock_trade_port(active_mocks, by_port, validated_trade)
-    resolved_data = _resolve_multi_mock_data_port(
-        active_mocks, by_port, validated_data, resolved_trade
+
+    active_ports = {m.port for m in active_mocks}
+    resolved_trade = _resolve_explicit_mock_port(
+        validated_trade,
+        env_name="XTBRIDGE_TRADE_PORT",
+        label="交易",
+        active_ports=active_ports,
     )
+    if resolved_trade is None:
+        trade_mocks = [m for m in active_mocks if m.account_ids]
+        if len(trade_mocks) != 1:
+            raise RuntimeError(
+                f"当前存在多个 mock_qmt 实例（端口: {sorted(active_ports)}），"
+                "请通过 trade_port 指定交易仿真端口"
+            )
+        resolved_trade = trade_mocks[0].port
+
+    resolved_data = _resolve_explicit_mock_port(
+        validated_data,
+        env_name="XTBRIDGE_DATA_PORT",
+        label="行情",
+        active_ports=active_ports,
+    )
+    if resolved_data is None:
+        data_only = [m for m in active_mocks if not m.account_ids]
+        resolved_data = data_only[0].port if len(data_only) == 1 else resolved_trade
+
     return resolved_trade, resolved_data
 
 
@@ -1194,6 +1191,22 @@ def _parse_cli_accounts(raw_accounts: list[str] | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(out))
 
 
+def _wait_for_interrupt() -> None:
+    stop_flag = threading.Event()
+    prev_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        with contextlib.suppress(ValueError, OSError):
+            prev_sigterm = signal.signal(signal.SIGTERM, lambda _sig, _frame: stop_flag.set())
+    try:
+        with contextlib.suppress(KeyboardInterrupt):
+            while not stop_flag.is_set():
+                stop_flag.wait(0.5)
+    finally:
+        if prev_sigterm is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+
 def run_dry_run(argv: Sequence[str] | None = None) -> int:
     """CLI 入口：``xtbridge dry-run [选项]``。"""
     parser = _build_cli_parser()
@@ -1221,13 +1234,7 @@ def run_dry_run(argv: Sequence[str] | None = None) -> int:
         print(f"参数错误: {exc}", file=sys.stderr)
         return 2
 
-    stop_flag = threading.Event()
-
-    def _on_signal(_signum: int, _frame: Any) -> None:
-        stop_flag.set()
-
-    env.start()
-    try:
+    with contextlib.closing(env.start()):
         bind_host = env.server.bind_host if env.server is not None else env.host
         print(
             f"xtBridge Dry-Run v{__version__} 已启动: http://{bind_host}:{env.port}\n"
@@ -1237,20 +1244,6 @@ def run_dry_run(argv: Sequence[str] | None = None) -> int:
             "按 Ctrl+C 停止仿真网关。",
             flush=True,
         )
-        prev_sigterm = None
-        if hasattr(signal, "SIGTERM"):
-            with contextlib.suppress(ValueError, OSError):
-                prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
-        try:
-            while not stop_flag.is_set():
-                stop_flag.wait(0.5)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            if prev_sigterm is not None:
-                with contextlib.suppress(ValueError, OSError):
-                    signal.signal(signal.SIGTERM, prev_sigterm)
-    finally:
-        env.close()
+        _wait_for_interrupt()
     print("xtBridge Dry-Run 已停止。")
     return 0

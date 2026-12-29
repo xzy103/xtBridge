@@ -783,8 +783,7 @@ class XtQuantTrader:
             queued = queued_map.pop(client_req_id, [])
             if not queued or cb is None:
                 return
-            inline = resp_exec is self.executor
-            if not inline:
+            if resp_exec is not self.executor:
                 for ev_name, ev_data in queued:
                     self._submit_cb(
                         self.executor,

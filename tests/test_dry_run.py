@@ -45,15 +45,12 @@ def test_dry_run_requires_mock_qmt_and_mock_qmt_has_no_context_manager() -> None
     with pytest.raises(RuntimeError, match="mock_qmt"):
         xtbridge.dry_run()
 
-    qmt = xtbridge.mock_qmt(account_ids=["8880001"])
-    try:
+    with contextlib.closing(xtbridge.mock_qmt(account_ids=["8880001"])) as qmt:
         assert not hasattr(qmt, "__enter__")
         assert not hasattr(qmt, "__exit__")
         assert qmt.auto_fill is True
         assert qmt.allowed_ips == ["127.0.0.1"]
         assert isinstance(qmt.allowed_ips, list)
-    finally:
-        qmt.close()
 
 
 def test_mock_qmt_and_dry_run_full_trade_accounting_and_remote_isolation(
@@ -65,12 +62,13 @@ def test_mock_qmt_and_dry_run_full_trade_accounting_and_remote_isolation(
     xtbridge.connect(ip="127.0.0.1", trade_port=19999, token="prev-tok")
     before = xtbridge.get_config()
 
-    qmt = xtbridge.mock_qmt(
-        account_ids=["8880001"],
-        cash=100_000.0,
-        commission_rate=0.001,
-    )
-    try:
+    with contextlib.closing(
+        xtbridge.mock_qmt(
+            account_ids=["8880001"],
+            cash=100_000.0,
+            commission_rate=0.001,
+        )
+    ) as qmt:
         # 原 connect 的远端 IP 与实盘端口参数保持不变，安全路由到本地 mock_qmt
         cfg = xtbridge.dry_run(
             ip="192.168.1.99",
@@ -132,8 +130,6 @@ def test_mock_qmt_and_dry_run_full_trade_accounting_and_remote_isolation(
             assert wait_until(lambda: len(cb.order_errors) == 1)
             assert cb.order_errors[0].error_msg is not None
             assert "可用资金不足" in cb.order_errors[0].error_msg
-    finally:
-        qmt.close()
 
     # 关闭全部 mock_qmt 后自动还原先前连接配置与远程行情开关
     assert xtbridge.get_config() == before
@@ -141,8 +137,7 @@ def test_mock_qmt_and_dry_run_full_trade_accounting_and_remote_isolation(
 
 
 def test_mock_qmt_strict_account_and_token_validation() -> None:
-    qmt = xtbridge.mock_qmt(account_ids=["8880001"], token="secret-tok")
-    try:
+    with contextlib.closing(xtbridge.mock_qmt(account_ids=["8880001"], token="secret-tok")) as qmt:
         # 令牌不匹配时拒绝访问
         xtbridge.dry_run(token="wrong-tok")
         with contextlib.closing(BridgeHttpClient(qmt.url, token="wrong-tok")) as bad_client:
@@ -169,15 +164,16 @@ def test_mock_qmt_strict_account_and_token_validation() -> None:
                 )
                 == -1
             )
-    finally:
-        qmt.close()
 
 
 @pytest.mark.usefixtures("isolate_xtdata_modules")
 def test_dual_mock_qmt_port_matching_and_non_mock_port_rejection() -> None:
-    trade_qmt = xtbridge.mock_qmt(account_ids=["8880001"], cash=200_000.0)
-    data_qmt = xtbridge.mock_qmt(account_ids=[], prices={"600000.SH": 15.5})
-    try:
+    with (
+        contextlib.closing(xtbridge.mock_qmt(account_ids=["8880001"], cash=200_000.0)) as trade_qmt,
+        contextlib.closing(
+            xtbridge.mock_qmt(account_ids=[], prices={"600000.SH": 15.5})
+        ) as data_qmt,
+    ):
         # 禁止连接不属于本进程 mock_qmt 的端口，防误连真实大 QMT
         with pytest.raises(RuntimeError, match="mock_qmt"):
             xtbridge.dry_run(trade_port=18766, data_port=data_qmt.port)
@@ -198,19 +194,17 @@ def test_dual_mock_qmt_port_matching_and_non_mock_port_rejection() -> None:
             asset = trader.query_stock_asset(ACCOUNT)
             assert asset is not None
             assert asset.cash == pytest.approx(200_000.0)
-    finally:
-        trade_qmt.close()
-        data_qmt.close()
 
 
 def test_mock_qmt_manual_partial_fill_cancel_and_restart_drill() -> None:
-    qmt = xtbridge.mock_qmt(
-        account_ids=["8880001"],
-        cash=50_000.0,
-        auto_fill=False,
-        commission_rate=0.0,
-    )
-    try:
+    with contextlib.closing(
+        xtbridge.mock_qmt(
+            account_ids=["8880001"],
+            cash=50_000.0,
+            auto_fill=False,
+            commission_rate=0.0,
+        )
+    ) as qmt:
         xtbridge.dry_run()
         with _connected_trader(502, reconnect_delays=(0.05, 0.1)) as (trader, cb):
             oid = trader.order_stock(
@@ -255,22 +249,21 @@ def test_mock_qmt_manual_partial_fill_cancel_and_restart_drill() -> None:
             assert cb.connected.wait(timeout=3.0)
             orders = trader.query_stock_orders(ACCOUNT)
             assert any(o.order_id == oid for o in orders)
-    finally:
-        qmt.close()
 
 
 @pytest.mark.usefixtures("isolate_xtdata_modules")
 def test_mock_qmt_offline_xtdata_and_push_quote() -> None:
-    qmt = xtbridge.mock_qmt(
-        account_ids=["8880001", "8880002"],
-        cash={"8880001": 100_000.0, "8880002": 200_000.0},
-        positions={
-            "8880001": [{"stock_code": "600000.SH", "volume": 200, "avg_price": 11.0}],
-            "8880002": [{"stock_code": "000001.SZ", "volume": 300, "avg_price": 9.5}],
-        },
-        prices={"600000.SH": 12.5},
-    )
-    try:
+    with contextlib.closing(
+        xtbridge.mock_qmt(
+            account_ids=["8880001", "8880002"],
+            cash={"8880001": 100_000.0, "8880002": 200_000.0},
+            positions={
+                "8880001": [{"stock_code": "600000.SH", "volume": 200, "avg_price": 11.0}],
+                "8880002": [{"stock_code": "000001.SZ", "volume": 300, "avg_price": 9.5}],
+            },
+            prices={"600000.SH": 12.5},
+        )
+    ) as qmt:
         xtbridge.dry_run()
         with _connected_trader(506) as (trader, _cb):
             p1 = trader.query_stock_position(StockAccount("8880001"), "600000.SH")
@@ -296,8 +289,6 @@ def test_mock_qmt_offline_xtdata_and_push_quote() -> None:
         assert wait_until(lambda: len(pushed) >= 1)
         assert pushed[-1]["600000.SH"][-1]["close"] == pytest.approx(13.2)
         xtdata.unsubscribe_quote(sub_id)
-    finally:
-        qmt.close()
 
 
 def test_dry_run_cli_subprocess_starts_and_serves_requests() -> None:
@@ -345,14 +336,15 @@ def test_dry_run_cli_subprocess_starts_and_serves_requests() -> None:
 
 @pytest.mark.usefixtures("isolate_xtdata_modules")
 def test_mock_qmt_preserves_explicit_prices_emits_zero_position_and_empty_market_data() -> None:
-    qmt = xtbridge.mock_qmt(
-        account_ids=["8880001"],
-        cash=100_000.0,
-        prices={"600000.SH": 10.0},
-        positions=[{"stock_code": "600000.SH", "volume": 100, "avg_price": 8.0}],
-        commission_rate=0.0,
-    )
-    try:
+    with contextlib.closing(
+        xtbridge.mock_qmt(
+            account_ids=["8880001"],
+            cash=100_000.0,
+            prices={"600000.SH": 10.0},
+            positions=[{"stock_code": "600000.SH", "volume": 100, "avg_price": 8.0}],
+            commission_rate=0.0,
+        )
+    ) as qmt:
         xtbridge.dry_run()
         xtdata: Any = xtbridge.xtdata
         xtdata.enable_hello = False
@@ -385,5 +377,3 @@ def test_mock_qmt_preserves_explicit_prices_emits_zero_position_and_empty_market
                 lambda: any(p.stock_code == "600000.SH" and p.volume == 0 for p in cb.positions)
             )
             assert trader.query_stock_positions(ACCOUNT) == []
-    finally:
-        qmt.close()

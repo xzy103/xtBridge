@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 import pathlib
 import sys
 from dataclasses import dataclass
@@ -61,9 +62,7 @@ def _module_name_for(path: pathlib.Path) -> tuple[str, bool]:
 
 def _is_type_checking_guard(test: ast.expr) -> bool:
     match test:
-        case ast.Name(id="TYPE_CHECKING"):
-            return True
-        case ast.Attribute(attr="TYPE_CHECKING"):
+        case ast.Name(id="TYPE_CHECKING") | ast.Attribute(attr="TYPE_CHECKING"):
             return True
         case _:
             return False
@@ -148,6 +147,7 @@ def _parse_module(path: pathlib.Path) -> _ModuleInfo:
     )
 
 
+@functools.cache
 def _load_package_modules() -> dict[str, _ModuleInfo]:
     modules: dict[str, _ModuleInfo] = {}
     for path in sorted(PKG_ROOT.rglob("*.py")):
@@ -186,36 +186,42 @@ def test_zero_third_party_dependencies_for_kernel_native_and_core_modules() -> N
     assert not lazy_violations, "\n".join(lazy_violations)
 
 
+def _check_domain_dependency(mod_name: str, target: str, lineno: int) -> list[str]:
+    if mod_name == "xtbridge._common":
+        return [f"{mod_name}:{lineno} 底层共享模块不得依赖 {target}"]
+
+    if _is_in_subpackage(mod_name, "xtbridge.kernel"):
+        if _is_in_subpackage(target, "xtbridge.kernel") or target in _KERNEL_ALLOWED_ROOT_DEPS:
+            return []
+        return [f"{mod_name}:{lineno} 内核域不得依赖 {target}"]
+
+    violations: list[str] = []
+    if (
+        _is_in_subpackage(target, "xtbridge.kernel")
+        and target != "xtbridge.kernel"
+        and target.removeprefix("xtbridge.kernel.").startswith("_")
+    ):
+        violations.append(f"{mod_name}:{lineno} 不得穿透导入内核私有模块 {target}")
+
+    if _is_in_subpackage(mod_name, "xtbridge.native") and (
+        _is_in_subpackage(target, "xtbridge.kernel") or target in _NATIVE_FORBIDDEN_DEPS
+    ):
+        violations.append(f"{mod_name}:{lineno} native 域不得依赖 {target}")
+
+    return violations
+
+
 def test_module_domain_boundaries() -> None:
     modules = _load_package_modules()
     known = set(modules)
-    violations: list[str] = []
-
-    for mod_name, info in sorted(modules.items()):
-        for raw_target, lineno in info.runtime_internal:
-            target = _canonical_internal_module(raw_target, known)
-
-            if mod_name == "xtbridge._common":
-                violations.append(f"{mod_name}:{lineno} 底层共享模块不得依赖 {target}")
-                continue
-
-            if _is_in_subpackage(mod_name, "xtbridge.kernel"):
-                if not (
-                    _is_in_subpackage(target, "xtbridge.kernel")
-                    or target in _KERNEL_ALLOWED_ROOT_DEPS
-                ):
-                    violations.append(f"{mod_name}:{lineno} 内核域不得依赖 {target}")
-                continue
-
-            if _is_in_subpackage(target, "xtbridge.kernel"):
-                sub = target.removeprefix("xtbridge.kernel.")
-                if target != "xtbridge.kernel" and sub.startswith("_"):
-                    violations.append(f"{mod_name}:{lineno} 不得穿透导入内核私有模块 {target}")
-
-            if _is_in_subpackage(mod_name, "xtbridge.native") and (
-                _is_in_subpackage(target, "xtbridge.kernel") or target in _NATIVE_FORBIDDEN_DEPS
-            ):
-                violations.append(f"{mod_name}:{lineno} native 域不得依赖 {target}")
+    violations = [
+        violation
+        for mod_name, info in sorted(modules.items())
+        for raw_target, lineno in info.runtime_internal
+        for violation in _check_domain_dependency(
+            mod_name, _canonical_internal_module(raw_target, known), lineno
+        )
+    ]
 
     assert not violations, "\n".join(violations)
 
@@ -254,65 +260,57 @@ def test_no_runtime_circular_imports() -> None:
     assert not cycles, "检测到运行时循环导入:\n" + "\n".join(cycles)
 
 
-def _is_os_path_dirname_call(node: ast.AST) -> bool:
-    return (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "dirname"
-        and isinstance(node.func.value, ast.Attribute)
-        and node.func.value.attr == "path"
-        and isinstance(node.func.value.value, ast.Name)
-        and node.func.value.value.id == "os"
-    )
+def _is_os_path_dirname_call(node: ast.AST | None) -> bool:
+    match node:
+        case ast.Call(
+            func=ast.Attribute(
+                attr="dirname",
+                value=ast.Attribute(attr="path", value=ast.Name(id="os")),
+            )
+        ):
+            return True
+        case _:
+            return False
+
+
+def _collect_kernel_sandbox_violations(mod_name: str, tree: ast.Module) -> list[str]:
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        match node:
+            case ast.Import(names=names):
+                for alias in names:
+                    if _is_in_subpackage(alias.name, "importlib.metadata"):
+                        violations.append(
+                            f"{mod_name}:{node.lineno} 内核禁止导入 importlib.metadata"
+                        )
+            case ast.ImportFrom(module=mod, names=names):
+                if mod and _is_in_subpackage(mod, "importlib.metadata"):
+                    violations.append(f"{mod_name}:{node.lineno} 内核禁止导入 importlib.metadata")
+                if any(alias.name == "spec_from_file_location" for alias in names):
+                    violations.append(
+                        f"{mod_name}:{node.lineno} 内核禁止使用 spec_from_file_location"
+                    )
+            case ast.Attribute(attr="spec_from_file_location"):
+                violations.append(f"{mod_name}:{node.lineno} 内核禁止使用 spec_from_file_location")
+            case ast.Attribute(attr="metadata", value=ast.Name(id="importlib")):
+                violations.append(f"{mod_name}:{node.lineno} 内核禁止访问 importlib.metadata")
+            case ast.Attribute(attr="executable", value=ast.Name(id="sys")) if (
+                not _is_os_path_dirname_call(parents.get(node))
+            ):
+                violations.append(f"{mod_name}:{node.lineno} 内核禁止直接使用 sys.executable")
+
+    return violations
 
 
 def test_kernel_sandbox_safety_guards() -> None:
     modules = _load_package_modules()
-    violations: list[str] = []
-
-    for mod_name, info in sorted(modules.items()):
-        if not _is_in_subpackage(mod_name, "xtbridge.kernel"):
-            continue
-
-        parents: dict[ast.AST, ast.AST] = {}
-        for parent in ast.walk(info.tree):
-            for child in ast.iter_child_nodes(parent):
-                parents[child] = parent
-
-        for node in ast.walk(info.tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    if alias.name == "importlib.metadata" or alias.name.startswith(
-                        "importlib.metadata."
-                    ):
-                        violations.append(
-                            f"{mod_name}:{node.lineno} 内核禁止导入 importlib.metadata"
-                        )
-            elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
-                if mod == "importlib.metadata" or mod.startswith("importlib.metadata."):
-                    violations.append(f"{mod_name}:{node.lineno} 内核禁止导入 importlib.metadata")
-                if any(alias.name == "spec_from_file_location" for alias in node.names):
-                    violations.append(
-                        f"{mod_name}:{node.lineno} 内核禁止使用 spec_from_file_location"
-                    )
-            elif isinstance(node, ast.Attribute):
-                if node.attr == "spec_from_file_location":
-                    violations.append(
-                        f"{mod_name}:{node.lineno} 内核禁止使用 spec_from_file_location"
-                    )
-                elif (
-                    node.attr == "metadata"
-                    and isinstance(node.value, ast.Name)
-                    and node.value.id == "importlib"
-                ):
-                    violations.append(f"{mod_name}:{node.lineno} 内核禁止访问 importlib.metadata")
-                elif (
-                    node.attr == "executable"
-                    and isinstance(node.value, ast.Name)
-                    and node.value.id == "sys"
-                    and not _is_os_path_dirname_call(parents.get(node, ast.AST()))
-                ):
-                    violations.append(f"{mod_name}:{node.lineno} 内核禁止直接使用 sys.executable")
+    violations = [
+        violation
+        for mod_name, info in sorted(modules.items())
+        if _is_in_subpackage(mod_name, "xtbridge.kernel")
+        for violation in _collect_kernel_sandbox_violations(mod_name, info.tree)
+    ]
 
     assert not violations, "\n".join(violations)

@@ -101,11 +101,10 @@ def test_bootstrap_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert _bootstrap.main([]) == 0
     assert capsys.readouterr().out == out
 
-    assert _bootstrap.main(["-v"]) == 0
-    assert capsys.readouterr().out.strip() == f"xtbridge {xtbridge.__version__}"
-
-    assert _bootstrap.main(["--version"]) == 0
-    assert capsys.readouterr().out.strip() == f"xtbridge {xtbridge.__version__}"
+    expected_version = f"xtbridge {xtbridge.__version__}"
+    for flag in ("-v", "--version"):
+        assert _bootstrap.main([flag]) == 0
+        assert capsys.readouterr().out.strip() == expected_version
 
     assert _bootstrap.main(["--help"]) == 0
     help_out = capsys.readouterr().out
@@ -115,25 +114,22 @@ def test_bootstrap_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert _bootstrap.main(["unknown"]) == 2
     assert "未知参数" in capsys.readouterr().err
 
-    proc = subprocess.run(
-        [sys.executable, "-X", "utf8", "-m", "xtbridge", "bootstrap"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
+    def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", "-m", "xtbridge", *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+
+    proc = run_cli("bootstrap")
     assert proc.returncode == 0
     assert _bootstrap.BOOTSTRAP_SCRIPT.rstrip() in proc.stdout
 
-    ver_proc = subprocess.run(
-        [sys.executable, "-X", "utf8", "-m", "xtbridge", "--version"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
+    ver_proc = run_cli("--version")
     assert ver_proc.returncode == 0
-    assert ver_proc.stdout.strip() == f"xtbridge {xtbridge.__version__}"
+    assert ver_proc.stdout.strip() == expected_version
 
 
 # ======================== Mapper & Registry 单元测试 ========================

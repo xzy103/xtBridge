@@ -189,17 +189,18 @@ def _print_health_details(
         )
 
 
-def _check_trade_kernel(
-    ip: str,
-    trade_port: int,
-    *,
-    token: str,
-    timeout: float,
-    report: _DoctorReport,
-) -> str:
-    trade_url = f"http://{ip}:{trade_port}"
+class _DoctorOptions(NamedTuple):
+    ip: str
+    trade_port: int
+    data_port: int | None
+    token: str
+    timeout: float
+
+
+def _check_trade_kernel(opts: _DoctorOptions, report: _DoctorReport) -> str:
+    trade_url = f"http://{opts.ip}:{opts.trade_port}"
     print(f"\n[1/2] 检查交易内核 ({trade_url})")
-    rtt_ms, trade_health, err = _probe_kernel(trade_url, token=token, timeout=timeout)
+    rtt_ms, trade_health, err = _probe_kernel(trade_url, token=opts.token, timeout=opts.timeout)
     if err is not None or trade_health is None:
         report.fail(f"交易内核探测失败 ({rtt_ms}ms): {err}")
         return ""
@@ -209,43 +210,33 @@ def _check_trade_kernel(
     return str(trade_health.get("boot_id", ""))
 
 
-def _check_windows_data_channel(
-    ip: str,
-    data_port: int | None,
-    *,
-    timeout: float,
-    report: _DoctorReport,
-) -> None:
+def _check_windows_data_channel(opts: _DoctorOptions, report: _DoctorReport) -> None:
     if importlib.util.find_spec("xtquant") is not None:
         report.ok("本地 xtquant 包已安装（Windows 原生直通模式）")
     else:
         report.warn("Windows 环境未检测到 xtquant 包，无法使用原生 xtbridge.xtdata")
 
-    native_port = data_port if data_port is not None else DEFAULT_NATIVE_DATA_PORT
-    ok, tcp_ms, tcp_err = _probe_tcp(ip, native_port, timeout)
+    native_port = opts.data_port if opts.data_port is not None else DEFAULT_NATIVE_DATA_PORT
+    ok, tcp_ms, tcp_err = _probe_tcp(opts.ip, native_port, opts.timeout)
     if ok:
-        report.ok(f"大 QMT 原生行情端口可达 ({ip}:{native_port}, {tcp_ms}ms)")
+        report.ok(f"大 QMT 原生行情端口可达 ({opts.ip}:{native_port}, {tcp_ms}ms)")
     else:
-        report.warn(f"大 QMT 原生行情端口不可达 ({ip}:{native_port}): {tcp_err}")
+        report.warn(f"大 QMT 原生行情端口不可达 ({opts.ip}:{native_port}): {tcp_err}")
 
 
 def _check_remote_data_channel(
-    ip: str,
-    trade_port: int,
-    data_port: int | None,
+    opts: _DoctorOptions,
     *,
-    token: str,
-    timeout: float,
     trade_boot_id: str,
     report: _DoctorReport,
 ) -> None:
-    remote_port = data_port if data_port is not None else trade_port
-    if remote_port == trade_port:
+    remote_port = opts.data_port if opts.data_port is not None else opts.trade_port
+    if remote_port == opts.trade_port:
         report.ok(f"非 Windows 远程 xtdata 复用交易内核端口 ({remote_port}，单内核模式)")
         return
 
-    data_url = f"http://{ip}:{remote_port}"
-    rtt_ms, data_health, err = _probe_kernel(data_url, token=token, timeout=timeout)
+    data_url = f"http://{opts.ip}:{remote_port}"
+    rtt_ms, data_health, err = _probe_kernel(data_url, token=opts.token, timeout=opts.timeout)
     if err is not None or data_health is None:
         report.fail(f"独立行情内核探测失败 ({data_url}, {rtt_ms}ms): {err}")
         return
@@ -254,14 +245,6 @@ def _check_remote_data_channel(
     _print_health_details("行情内核", data_health, expect_cap="xtdata", report=report)
     if trade_boot_id and str(data_health.get("boot_id", "")) == trade_boot_id:
         report.warn("交易与行情配置指向了同一个内核实例 (boot_id 相同)")
-
-
-class _DoctorOptions(NamedTuple):
-    ip: str
-    trade_port: int
-    data_port: int | None
-    token: str
-    timeout: float
 
 
 def _resolve_doctor_options(ns: argparse.Namespace) -> _DoctorOptions:
@@ -299,23 +282,13 @@ def run_doctor(argv: Sequence[str] | None = None) -> int:
     report = _DoctorReport()
     _print_doctor_header(opts, report)
 
-    trade_boot_id = _check_trade_kernel(
-        opts.ip, opts.trade_port, token=opts.token, timeout=opts.timeout, report=report
-    )
+    trade_boot_id = _check_trade_kernel(opts, report)
 
     print("\n[2/2] 检查行情通道")
     if sys.platform == "win32":
-        _check_windows_data_channel(opts.ip, opts.data_port, timeout=opts.timeout, report=report)
+        _check_windows_data_channel(opts, report)
     else:
-        _check_remote_data_channel(
-            opts.ip,
-            opts.trade_port,
-            opts.data_port,
-            token=opts.token,
-            timeout=opts.timeout,
-            trade_boot_id=trade_boot_id,
-            report=report,
-        )
+        _check_remote_data_channel(opts, trade_boot_id=trade_boot_id, report=report)
 
     print(f"\n诊断完成: 失败 {len(report.failures)} 项, 警告 {len(report.warnings)} 项")
     return 1 if report.failures else 0

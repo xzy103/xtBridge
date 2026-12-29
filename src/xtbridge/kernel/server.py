@@ -593,10 +593,6 @@ class KernelServer(_TraderMixin):
             return f"account_id {account_id!r} is not configured"
         return None
 
-    def _mark_trader_used(self) -> None:
-        if not self.trader_active:
-            self.trader_active = True
-
     def _mark_native_used(self) -> None:
         if not self.native_active:
             self.native_active = True
@@ -699,12 +695,14 @@ class KernelServer(_TraderMixin):
             )
             return
 
-        self._mark_trader_used()
-        handled = (
-            self._dispatch_trader_get(conn, path, qs, headers, close=close)
-            if method == "GET"
-            else method == "POST" and self._dispatch_trader_post(conn, path, body, close=close)
-        )
+        self.trader_active = True
+        match method:
+            case "GET":
+                handled = self._dispatch_trader_get(conn, path, qs, headers, close=close)
+            case "POST":
+                handled = self._dispatch_trader_post(conn, path, body, close=close)
+            case _:
+                handled = False
         if not handled:
             self._send_err(conn, 404, "NOT_FOUND", f"not found: {method} {path}", close=close)
 

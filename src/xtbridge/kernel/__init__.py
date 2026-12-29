@@ -16,7 +16,8 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, TypedDict
 
 from .._common import DEFAULT_ALLOWED_IPS, normalize_account_ids, normalize_allowed_ips
 from .pull_runner import PullRunner, install_qmt_callbacks, mount_pull
@@ -252,86 +253,85 @@ def _resolve_backtest_pull_url(
     return f"http://{host}:{port}"
 
 
+class _KernelKwargs(TypedDict):
+    account_ids: tuple[str, ...]
+    port: int
+    token: str
+    allowed_ips: tuple[str, ...]
+    read_only: bool
+    poll_interval: str
+    pending_cancel_timeout: float
+    sse_heartbeat_sec: float
+    sse_buffer_size: int
+    data_sub_grace_sec: float
+    enable_audit_log: bool
+    audit_log_dir: str
+    audit_echo: bool
+    xtdata_provider: Callable[[], Any] | None
+    now_fn: Callable[[], float] | None
+    datetime_fn: Callable[[], datetime.datetime] | None
+
+
+@dataclass(slots=True)
 class _MountSession:
     """封装单个挂载实例的内核与回测 Pull 生命周期状态。"""
 
-    def __init__(
-        self,
-        *,
-        target_globals: dict[str, Any],
-        qmt_globals_snapshot: dict[str, Any],
-        accts: tuple[str, ...],
-        ips_tuple: tuple[str, ...],
-        port: int,
-        token: str,
-        read_only: bool,
-        pull_url: str,
-        poll_interval: str,
-        enable_audit_log: bool,
-        audit_log_dir: str,
-        audit_echo: bool,
-        kernel_kwargs: dict[str, Any],
-    ) -> None:
-        self.target_globals = target_globals
-        self.qmt_globals_snapshot = qmt_globals_snapshot
-        self.accts = accts
-        self.ips_tuple = ips_tuple
-        self.port = port
-        self.token = token
-        self.read_only = read_only
-        self.pull_url = pull_url
-        self.poll_interval = poll_interval
-        self.enable_audit_log = enable_audit_log
-        self.audit_log_dir = audit_log_dir
-        self.audit_echo = audit_echo
-        self.kernel_kwargs = kernel_kwargs
-        self.active_server: KernelServer | None = None
-        self.active_pull: PullRunner | None = None
+    target_globals: dict[str, Any]
+    qmt_globals_snapshot: dict[str, Any]
+    pull_url: str
+    kernel_kwargs: _KernelKwargs
+    active_server: KernelServer | None = None
+    active_pull: PullRunner | None = None
+
+    def _init_backtest_pull(self, ContextInfo: Any) -> None:
+        _close_server(self.active_server)
+        self.active_server = None
+        kw = self.kernel_kwargs
+        resolved_url = _resolve_backtest_pull_url(self.pull_url, kw["allowed_ips"], kw["port"])
+        self.active_pull = PullRunner(
+            pull_url=resolved_url,
+            target_globals=self.target_globals,
+            qmt_globals_snapshot=self.qmt_globals_snapshot,
+            token=kw["token"],
+            read_only=kw["read_only"],
+            enable_audit_log=kw["enable_audit_log"],
+            audit_log_dir=kw["audit_log_dir"],
+            audit_echo=kw["audit_echo"],
+        )
+        self.active_pull.on_init(ContextInfo)
 
     def init(self, ContextInfo: Any) -> None:
         # 模型研究 / 历史回测模式（do_back_test=True）：自动走 Pull-on-Start 拉取执行
         if bool(getattr(ContextInfo, "do_back_test", False)):
-            _close_server(self.active_server)
-            self.active_server = None
-            resolved_url = _resolve_backtest_pull_url(self.pull_url, self.ips_tuple, self.port)
-            self.active_pull = PullRunner(
-                pull_url=resolved_url,
-                target_globals=self.target_globals,
-                qmt_globals_snapshot=self.qmt_globals_snapshot,
-                token=self.token,
-                read_only=self.read_only,
-                enable_audit_log=self.enable_audit_log,
-                audit_log_dir=self.audit_log_dir,
-                audit_echo=self.audit_echo,
-            )
-            self.active_pull.on_init(ContextInfo)
+            self._init_backtest_pull(ContextInfo)
             return
 
         self.active_pull = None
-        if self.accts:
-            ContextInfo.account_id = self.accts[0]
-            for aid in self.accts:
+        kw = self.kernel_kwargs
+        if accts := kw["account_ids"]:
+            ContextInfo.account_id = accts[0]
+            for aid in accts:
                 ContextInfo.set_account(aid)
 
         # 仅关闭本策略自身或其目标固定端口上的旧实例，不干扰其他端口运行中的实例
         _close_server(self.active_server)
         self.active_server = None
-        if self.port > 0:
-            _close_server(_get_runtimes().get(self.port))
+        if (port := kw["port"]) > 0:
+            _close_server(_get_runtimes().get(port))
 
         srv = create_kernel(
             self.target_globals,
             qmt_globals_snapshot=self.qmt_globals_snapshot,
-            **self.kernel_kwargs,
+            **kw,
         )
         srv.set_context(ContextInfo)
         self.active_server = srv
         _get_runtimes()[srv.bound_port] = srv
-        ContextInfo.run_time("poll_io", self.poll_interval, "2026-01-01 00:00:00", "SH")
+        ContextInfo.run_time("poll_io", kw["poll_interval"], "2026-01-01 00:00:00", "SH")
         srv.logger.info(
             f"xtbridge kernel v{srv.version} started on http://{srv.bind_host}:{srv.bound_port} "
             f"accounts={list(srv.account_ids)} capabilities={srv.capabilities} "
-            f"poll={self.poll_interval} boot_id={srv.boot_id}"
+            f"poll={kw['poll_interval']} boot_id={srv.boot_id}"
         )
 
     def poll_io(self, ContextInfo: Any) -> None:
@@ -385,7 +385,7 @@ def mount(
     want_version = _normalize_target_version(version)
     accts = normalize_account_ids(account_ids)
     ips_tuple = tuple(sorted(normalize_allowed_ips(allowed_ips)))
-    kernel_kwargs: dict[str, Any] = {
+    kernel_kwargs: _KernelKwargs = {
         "account_ids": accts,
         "port": port,
         "token": token,
@@ -425,16 +425,7 @@ def mount(
     session = _MountSession(
         target_globals=target_globals,
         qmt_globals_snapshot=dict(target_globals),
-        accts=accts,
-        ips_tuple=ips_tuple,
-        port=port,
-        token=token,
-        read_only=read_only,
         pull_url=pull_url,
-        poll_interval=poll_interval,
-        enable_audit_log=enable_audit_log,
-        audit_log_dir=audit_log_dir,
-        audit_echo=audit_echo,
         kernel_kwargs=kernel_kwargs,
     )
     install_qmt_callbacks(
