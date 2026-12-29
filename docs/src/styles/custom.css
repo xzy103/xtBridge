@@ -13,15 +13,17 @@
 	--sl-color-black: #181818;
 	--xtb-hero-overlay: rgba(0, 113, 177, 0.22);
 
-	/* 中英混排字体与代码字体 */
-	--sl-font: 'Inter', 'PingFang SC', 'Microsoft YaHei UI', 'Hiragino Sans GB', 'Noto Sans SC',
-		-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-	--sl-font-mono: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular,
-		Menlo, Monaco, Consolas, monospace;
+	/* 中英混排字体（自托管 Inter + 系统中文兜底）与代码字体（自托管 Cascadia Code） */
+	--sl-font: 'Inter Variable', 'Inter', 'Microsoft YaHei UI', 'Microsoft YaHei', 'PingFang SC',
+		'Hiragino Sans GB', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+		sans-serif;
+	--sl-font-mono: 'Cascadia Code Variable', 'Cascadia Code', 'JetBrains Mono', 'Fira Code',
+		ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Microsoft YaHei UI', 'Microsoft YaHei',
+		'PingFang SC', 'Noto Sans SC', monospace;
 
 	/* 放宽正文宽度，提升协议文档与参数宽表的可读性 */
-	--sl-content-width: 52rem;
-	--sl-line-height: 1.78;
+	--sl-content-width: 56rem;
+	--sl-line-height: 1.8;
 }
 
 /* 主题配色（亮色模式） */
@@ -61,11 +63,12 @@
 	filter: drop-shadow(0 0 3rem var(--xtb-hero-overlay));
 }
 
-/* 表格排版优化：表头更清晰、单元格间距更舒适 */
+/* 表格排版优化：表头更清晰、单元格间距更舒适、数值列等宽对齐 */
 .sl-markdown-content table {
 	width: 100%;
 	font-size: 0.92rem;
 	line-height: 1.65;
+	font-variant-numeric: tabular-nums;
 }
 
 .sl-markdown-content th {
@@ -90,6 +93,14 @@
 	font-size: 0.86em;
 }
 
+/* 代码禁用连字，避免协议与 CLI 文档中 !=、>=、-> 等符号产生阅读歧义 */
+.sl-markdown-content code,
+.sl-markdown-content pre,
+.expressive-code code,
+.expressive-code pre {
+	font-variant-ligatures: none;
+}
+
 /* 首页特性卡片微弱悬停反馈 */
 .card {
 	border-radius: 0.625rem;
@@ -100,9 +111,32 @@
 	border-color: var(--sl-color-accent);
 }
 
-/* 内联 SVG 架构图居中与响应式间距 */
+/* 内联 SVG 架构图居中、暗色模式柔和过渡与响应式间距 */
 .xtb-diagram {
 	display: flex;
 	justify-content: center;
 	margin: 1.5rem 0;
+}
+
+.xtb-diagram starlight-image-zoom-zoomable,
+.sl-markdown-content starlight-image-zoom-zoomable:has(> img[src$='.svg']) {
+	display: block;
+	width: fit-content;
+	max-width: 100%;
+	margin-inline: auto;
+}
+
+.xtb-diagram img,
+.sl-markdown-content img[src$='.svg'] {
+	display: block;
+	margin-inline: auto;
+	border-radius: 0.625rem;
+	border: 1px solid var(--sl-color-gray-5);
+	transition: filter 0.2s ease, border-color 0.2s ease;
+}
+
+:root[data-theme='dark'] .xtb-diagram img,
+:root[data-theme='dark'] .sl-markdown-content img[src$='.svg'] {
+	filter: brightness(0.92) contrast(1.02);
+	box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
 }

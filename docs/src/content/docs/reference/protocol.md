@@ -10,16 +10,16 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 ### 1.1 传输与请求头
 
 - **基础协议**：`HTTP/1.1`（默认支持 `Keep-Alive`），建议客户端开启 `TCP_NODELAY`。
-- **请求体限制**：常规接口上限 `256 KiB`；`/v1/native/*` 路由放宽至 `4 MiB`（超限返回 `413 BODY_TOO_LARGE`）；请求头上限 `32 KiB`。
+- **请求体与请求头限制**：常规接口请求体上限 `256 KiB`，`/v1/native/*` 路由放宽至 `4 MiB`（超限返回 `413 BODY_TOO_LARGE`）；请求头上限 `32 KiB`（超限返回 `400 INVALID_PARAM`）。
 - **公共请求头**：
 
   | 请求头 | 是否必填 | 说明 |
   | --- | --- | --- |
-  | `X-Bridge-Version` | 除 `/v1/ping` 外必填 | 客户端版本号，须与内核版本完全一致，不一致返回 `409   VERSION_MISMATCH` |
+  | `X-Bridge-Version` | 除 `/v1/ping` 外必填 | 客户端版本号，须与内核版本完全一致，不一致返回 `409 VERSION_MISMATCH` |
   | `X-Bridge-Token` | 内核配置 `API_TOKEN` 时必填 | 鉴权令牌，采用恒定时间比对，失败返回 `401 UNAUTHORIZED` |
   | `Content-Type` | `POST` 携带请求体时必填 | `application/json; charset=utf-8` |
-  | `Accept-Encoding` | 可选 | 传入 `gzip` 时，超过 4 KiB 的远程行情 JSON 响应将自动以 `Content-Encoding: gzip` 返  回 |
-  | `Accept` | 远程二进制行情端点可选 | `application/x-xtbridge-frame`（详见第 5 节 `XTB1` 帧规范） |
+  | `Accept-Encoding` | 可选 | 传入 `gzip` 时，超过 4 KiB 的远程行情 JSON 响应将自动以 `Content-Encoding: gzip` 返回 |
+  | `Accept` | 远程二进制行情端点可选 | 客户端可声明 `application/x-xtbridge-frame`（服务端不校验该请求头，标注为 `XTB1` 的端点固定返回二进制帧，详见 [5.3 节](#53-xtb1-列式二进制帧格式)） |
   | `Last-Event-ID` | 交易 SSE 重连可选 | 格式 `{boot_id}-{seq}`，用于增量回放与 `gap` 判定 |
 
 - **安全校验约束**：
@@ -31,7 +31,7 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 
 除 `XTB1` 二进制帧和 SSE 事件流外，所有 JSON 响应统一使用如下包络：
 
-```json
+```jsonc
 // 成功
 {
   "ok": true,
@@ -67,7 +67,7 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 | `ACCOUNT_MISMATCH` | 200 / 400 | `account_id` 未配置，或多账号模式下未指定 `account_id` |
 | `ACCOUNT_NOT_READY` | 200 | 目标账号尚未登录成功或未完成委托映射恢复 |
 | `BOOT_ID_MISMATCH` | 200 | 幂等重试时内核已重启或跨日（`expected_boot_id` 不匹配），拒绝重发 |
-| `READ_ONLY` | 200 | 内核处于 `READ_ONLY=True` 只读模式，禁止报单、撤单与全撤 |
+| `READ_ONLY` | 200 | 内核处于 `READ_ONLY=True` 只读模式，桥接模式禁止报单、撤单与全撤（Native 模式同时拦截全部写入型内置交易函数） |
 | `TRADING_PAUSED` | 200 | 管理员已通过 `/v1/admin/pause` 暂停新下单 |
 | `ORDER_REJECTED` | 200 | 柜台或大 QMT 本地拒单（若已分配单号，`data` 携带 `{"order_id": ...}`） |
 | `QMT_API_ERROR` | 200 | 调用大 QMT 内置交易函数失败或异常 |
@@ -120,10 +120,11 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 
 返回内核详细诊断快照，包含：
 
-- 基础信息：`version`、`boot_id`、`uptime`、`capabilities`、`bind_host`、`port`、`insecure_open`、`read_only`、`trading_paused`。
+- 基础信息：`version`、`boot_id`、`uptime`、`capabilities`、`bind_host`、`port`、`insecure_open`、`read_only`、`trader_active`、`native_active`、`trading_paused`。
 - `poll`：`count`、`last_ms`、`max_ms`。
 - `trader`（纯行情实例为 `null`）：`account_ids`、`ready`、`trading_date`、`accounts`（各账号的 `status`、`ready`、`tracked_orders`、`pending_cancels`）、`sse_clients`、`sse_buffer_len`、`last_seq`、`tracked_orders`、`pending_http_acks`、`pending_cancels`、`last_callbacks`。
 - `xtdata`：`ready`、`queue_depth`、`queue_max`、`active_subscriptions`、`data_sse_clients`、`grace_clients`。
+- `native`：`deployed`、`generation`、`deploy_count`、`entry`、`entry_path`、`code_hash`、`files`、`callbacks`、`read_only`、`handlebar_count`、`last_deploy_ms`、`last_handlebar_ms`、`registered_run_times`、`scheduled_count`、`circuit_open`、`consecutive_errors`、`last_error`、`log_seq`、`log_sse_clients`、`debug`。
 
 ### 2.3 `POST /v1/admin/pause`
 
@@ -210,7 +211,7 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 
 - 请求体（二选一，或同时提供）：
 
-  ```json
+  ```jsonc
   {"account_id": "8880001", "order_id": 360000001, "client_req_id": "..."}
   // 或
   {"account_id": "8880001", "market": "SH", "order_sysid": "100001", "client_req_id": "..."}
@@ -327,37 +328,33 @@ data: {"version":"0.2.0","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
     | `"bytes"` | `"v": "<latin-1>"` | 原始字节串 |
     | `"tuple"` | `"items": [...]` | 元组 |
     | `"dict"` | `"items": [[k, v], ...]` | 含非字符串键或含 `"__xtb__"` 键的字典 |
-    | `"ndarray"` | `"dtype"`, `"shape"`, `"offset"`, `"nbytes"` | 连续 C 布局数值/布尔/无对象结构化数组，字节位于     `body[offset : offset+nbytes]` |
+    | `"ndarray"` | `"dtype"`, `"shape"`, `"offset"`, `"nbytes"` | 连续 C 布局数值/布尔/无对象结构化数组，字节位于 `body[offset : offset+nbytes]` |
     | `"ndarray_obj"` | `"dtype"`, `"shape"`, `"items"` | 对象或字符串数组 |
-    | `"dataframe"` | `"index"`, `"columns": [{"name", "data"}, ...]` | 列式表格，`index` 支持 `range` /     `datetime` / `ndarray` / `values`，列 `data` 支持 `ndarray` / `datetime` / `str` / `json` |
+    | `"dataframe"` | `"index"`, `"columns": [{"name", "data"}, ...]` | 列式表格，`index` 支持 `range` / `datetime` / `ndarray` / `values`，列 `data` 支持 `ndarray` / `datetime` / `str` / `json` |
     | `"series"` | `"name"`, `"index"`, `"data"` | 一维带索引序列 |
 
 ## 6. 大 QMT 原生代码热重载、远程调试与回测 Pull 端点
 
-### 6.1 实盘热重载与远程调试
+### 6.1 实盘热重载与远程调试（`/v1/native/*`）
 
-`/v1/native/*`
-
-所有统一内核实例均直接支持以下端点，并与交易/行情共用同一套安全策略（`ALLOWED_IPS`、`API_TOKEN`、`Host`/`Origin` 与 `READ_ONLY`）：
+所有统一内核实例均直接支持以下 `/v1/native/*` 端点，并与交易/行情共用同一套安全策略（`ALLOWED_IPS`、`API_TOKEN`、`Host`/`Origin` 与 `READ_ONLY`）：
 
 | 方法与路径 | 说明 | 请求体 / 响应要点 |
 | --- | --- | --- |
-| `POST /v1/native/deploy` | 原子部署单文件或多文件源码包 | 请求体：`{"files": {"mod": {"path": "...", "code": "..."}}, "entry": "mod", "mode": "hot"\|"reinit", "run_init": null}`；响应返回 `generation`、`code_hash`、`files`、`callbacks`、`hooks_called`、`hook_error`、`cancelled_schedules`、`output`、`elapsed_ms` |
+| `POST /v1/native/deploy` | 原子部署单文件或多文件源码包 | 请求体：`{"files": {"mod": {"path": "...", "code": "..."}}, "entry": "mod", "mode": "hot"\|"reinit", "run_init": null}`；响应返回 `generation`、`entry`、`entry_path`、`code_hash`、`files`、`mode`、`callbacks`、`hooks_called`、`hook_error`、`cancelled_schedules`、`output`、`elapsed_ms` |
 | `POST /v1/native/exec` | 在当前策略与 `ContextInfo` 上下文中求值/执行片段 | 请求体：`{"code": "...", "filename": "<native-eval>"}`；响应返回 `ok`、`result`、`output`、`error`、`elapsed_ms` |
 | `POST /v1/native/invoke` | 手动调用已部署策略的指定函数（如 `init` / `handlebar`） | 请求体：`{"func": "handlebar"}`；响应返回 `func`、`ok`、`result`、`error`、`elapsed_ms` |
-| `GET /v1/native/status` | 查询当前已部署策略及调试状态 | 返回 `deployed`、`generation`、`deploy_count`、`entry`、`code_hash`、`files`、`callbacks`、`read_only`、`handlebar_count`、`registered_run_times`、`scheduled_count`、`circuit_open`、`last_error`、`log_seq`、`debug` |
+| `GET /v1/native/status` | 查询当前已部署策略及调试状态 | 返回 `deployed`、`generation`、`deploy_count`、`entry`、`entry_path`、`code_hash`、`files`、`callbacks`、`read_only`、`handlebar_count`、`last_deploy_ms`、`last_handlebar_ms`、`registered_run_times`、`scheduled_count`、`circuit_open`、`consecutive_errors`、`last_error`、`log_seq`、`debug` |
 | `POST /v1/native/reset` | 卸载当前策略并清理托管定时器 | 响应返回 `stopped`、`cancelled_schedules` |
 | `GET /v1/native/logs` | 实时日志 SSE 流（支持 `Last-Event-ID: {boot_id}-n{seq}` 增量回放） | 首帧 `event: hello` 携带 `boot_id`、`gap`、`status`；日志帧 `event: log` 携带 `seq`、`level`（含 `stdout` / `snapshot` / `error` 等）、`source`、`text`、`generation`、`ts` |
 | `POST /v1/native/debug/start` | 启动会话级远程调试（独立 TCP Socket） | 请求体：`{"mode": "pdb"\|"dap", "breakpoints": [{"file": "...", "line": 10}], "timeout": 60.0, "port": 0}`；返回 `session_id`、`mode`、`host`、`port`、`token`、`timeout`、`breakpoints`、`warning` |
 | `POST /v1/native/debug/breakpoints` | 动态更新远程调试断点列表 | 请求体：`{"breakpoints": [{"file": "...", "line": 10, "condition": "..."}]}`；返回各断点 `verified` 状态 |
 | `POST /v1/native/debug/stop` | 停止远程调试会话并恢复执行 | 清理全部断点、释放独立 Socket 并唤醒暂停中的主线程 |
-| `GET /v1/native/debug/status` | 查询当前调试会话状态 | 返回 `active`、`mode`、`host`、`port`、`paused`、`client_connected`、`timeout`、`breakpoints` |
+| `GET /v1/native/debug/status` | 查询当前调试会话状态 | 返回 `active`、`mode`、`host`、`port`、`paused`、`client_connected`、`timeout`、`breakpoints`（调试激活时额外返回 `session_id`） |
 
-### 6.2 历史回测 Pull 代码服务
+### 6.2 历史回测 Pull 代码服务（`/v1/pull/*`）
 
-指外部调用侧暴露 `/v1/pull/*`。
-
-当外部策略脚本以 `native.run(backtest=True)`（默认端口 `18766`，多内核时可指定 `port=...`）启动本地代码服务后，大 QMT 回测（`do_back_test=True` 或 `mount_pull`）反向调用以下端点：
+当外部策略脚本以 `native.run(backtest=True)`（默认端口 `18766`，多内核时可指定 `port=...`）启动本地代码服务后，大 QMT 回测（`do_back_test=True` 或 `mount_pull`）反向调用外部调用侧暴露的以下 `/v1/pull/*` 端点：
 
 | 方法与路径 | 说明 | 请求 / 响应要点 |
 | --- | --- | --- |

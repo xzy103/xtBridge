@@ -15,7 +15,7 @@ from xtbridge import xtdata, xttrader, xttype, xtconstant
 
 通过 `xtbridge.connect()` 统一声明与大 QMT 的连接参数（按需懒连接）。优先级：**显式传参 > 环境变量 > 默认值**。
 
-```python
+```python title="strategy.py"
 import xtbridge
 from xtbridge import xtdata, xttrader
 
@@ -42,7 +42,7 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 
 ## 常见部署拓扑
 
-<Tabs>
+<Tabs syncKey="deploy-topology">
 	<TabItem label="Windows 同机（推荐）">
 		大 QMT 与策略脚本运行在同一台 Windows 主机：
 
@@ -55,11 +55,11 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 		- **大 QMT 内核配置**：`ALLOWED_IPS` 填入策略机 IP（或 `["0.0.0.0"]`），务必配置强随机 `API_TOKEN`。
 		- **策略侧配置**：
 
-		```python
-		import xtbridge
+		  ```python
+		  import xtbridge
 
-		xtbridge.connect(ip="<QMT主机IP>", token="<your-token>")
-		```
+		  xtbridge.connect(ip="<QMT主机IP>", token="<your-token>")
+		  ```
 	</TabItem>
 	<TabItem label="Linux / macOS 单内核">
 		大 QMT 运行在 Windows，策略运行在 Linux / macOS，大 QMT 内只启动一个内核同时承接交易与行情：
@@ -67,11 +67,11 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 		- **大 QMT 内核配置**：配置 `ACCOUNT_IDS`、`ALLOWED_IPS` 与 `API_TOKEN`。
 		- **策略侧配置**：
 
-		```python
-		import xtbridge
+		  ```python
+		  import xtbridge
 
-		xtbridge.connect(ip="<QMT主机IP>", token="<your-token>")
-		```
+		  xtbridge.connect(ip="<QMT主机IP>", token="<your-token>")
+		  ```
 	</TabItem>
 	<TabItem label="Linux / macOS 双内核">
 		在大 QMT 中分别启动**交易内核**与**数据内核**（端口不同）：
@@ -80,22 +80,22 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 		- **数据内核**：设 `ACCOUNT_IDS = []`、`PORT = 18767`、`ALLOWED_IPS`、`API_TOKEN`。
 		- **策略侧配置**：
 
-		```python
-		import xtbridge
+		  ```python
+		  import xtbridge
 
-		xtbridge.connect(
-			ip="<QMT主机IP>",
-			trade_port=18766,
-			data_port=18767,
-			token="<your-token>"
-		)
-		```
+		  xtbridge.connect(
+		      ip="<QMT主机IP>",
+		      trade_port=18766,
+		      data_port=18767,
+		      token="<your-token>",
+		  )
+		  ```
 	</TabItem>
 </Tabs>
 
-## 单内核 vs 双内核怎么选
+## 单内核 vs 双内核
 
-仅当策略运行在 **Linux / macOS** 且需要远程行情（xtdata）时，才涉及单/双内核选择：
+仅当策略运行在 **Linux / macOS** 且需要远程行情（`xtdata`）时，才涉及单/双内核选择：
 
 - **单内核（默认推荐）**：内核已将 `xtdata` 查询、编码与压缩放入独立后台工作线程，常规单策略、中低频轮询下延迟与双内核基本一致，部署最简。
 - **双内核（按需启用）**：同一大 QMT 进程内的两个内核共享同一个 Python GIL，其核心价值是**故障域、权限域与发送缓冲隔离**，适合以下场景：
@@ -112,7 +112,7 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 - **按账号过滤推送**：构造 `XtQuantTrader` 时可传入扩展关键字参数 `account_ids`，让该客户端只接收目标账号的 SSE 回调推送，避免多策略互相干扰：
 
   ```python
-  from xtbridge.xttrader import XtQuantTrader  
+  from xtbridge.xttrader import XtQuantTrader
   trader = XtQuantTrader("", session=1, account_ids=["8880001"])
   ```
 

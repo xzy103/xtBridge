@@ -14,7 +14,7 @@ BOOTSTRAP_SCRIPT = r"""#coding:gbk
 
 # --------------- 配置区 ---------------
 ACCOUNT_IDS = ["你的资金账号"]  # 股票资金账号列表，支持多账号
-XTBRIDGE_VERSION = "latest"    # "latest" 每次启动拉取最新；指定版本如 "0.1.0" 已匹配则跳过拉取
+XTBRIDGE_VERSION = "latest"    # "latest" 每次启动拉取最新；指定版本如 "0.2.0" 已匹配则跳过拉取
 PORT = 18766                   # 监听端口；同一大 QMT 内可并行多个内核实例 PORT 不能相同
 API_TOKEN = ""                 # 默认留空不鉴权；跨机访问强烈建议设为强随机令牌
 ALLOWED_IPS = ["127.0.0.1"]    # 允许连接的 IP 列表；默认仅本机，["0.0.0.0"] 不限制，不能为空
@@ -28,7 +28,7 @@ except ModuleNotFoundError:
     import importlib, os, subprocess, sys
     _ver = XTBRIDGE_VERSION.strip() if isinstance(XTBRIDGE_VERSION, str) else ""
     if not _ver:
-        raise ValueError('XTBRIDGE_VERSION 不能为空，请设为 "latest" 或具体版本号（如 "0.1.0"）')
+        raise ValueError('XTBRIDGE_VERSION 不能为空，请设为 "latest" 或具体版本号（如 "0.2.0"）')
     _py = os.path.join(os.path.dirname(sys.executable), "python312", "python.exe")
     _spec = "xtbridge[kernel]" if _ver == "latest" else f"xtbridge[kernel]=={_ver}"
     _res = subprocess.run(

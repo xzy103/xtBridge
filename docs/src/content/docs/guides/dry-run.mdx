@@ -3,8 +3,6 @@ title: 离线仿真（dry-run）
 description: 无需安装或启动真实大 QMT，通过 mock_qmt 与 dry_run 在本地完成 miniQMT 策略离线联调、自动化测试与异常演练。
 ---
 
-import { Tabs, TabItem } from '@astrojs/starlight/components';
-
 xtBridge 内置离线仿真模式，可在本地内存中构造一个模拟大 QMT 宿主并挂载真实的 `xtbridge.kernel` HTTP/SSE 服务（即**仿真网关**），无需安装或打开真实大 QMT 客户端、不触碰实盘资金与本地 `xtquant`。
 
 ## 仿真网关
@@ -21,44 +19,21 @@ xtBridge 内置离线仿真模式，可在本地内存中构造一个模拟大 Q
 1. `xtbridge.mock_qmt(...)` 对应大 QMT 内核，填写与大 QMT 内核引导脚本同名的内核参数（`account_ids`、`port`、`token`、`allowed_ips`、`read_only`）及仿真初始资金/行情参数，在本地后台启动仿真大 QMT。
 2. `xtbridge.dry_run(...)` 对应 `xtbridge.connect(...)`，参数、环境变量与其余 miniQMT 策略代码保持不变。
 
-<Tabs>
-	<TabItem label="原实盘写法">
-		```python
-		import xtbridge
-		from xtbridge.xttrader import XtQuantTrader
-
-
-
-
-		# 连接真实大 QMT 内核
-		xtbridge.connect(ip="192.168.1.10", trade_port=18766, token="your-token")
-
-		# 策略代码
-		trader = XtQuantTrader("", session=1)
-		trader.start()
-		...
-		trader.stop()
-		```
-	</TabItem>
-	<TabItem label="离线仿真写法">
-		```python
-		import xtbridge
-		from xtbridge.xttrader import XtQuantTrader
-
-		# 启动本地仿真大 QMT
-		xtbridge.mock_qmt(account_ids=["8880001"], cash=1_000_000)
-
-		# 连接仿真内核 仅将 connect 改为 dry_run 参数与环境变量无需删改
-		xtbridge.dry_run(ip="192.168.1.10", trade_port=18766, token="your-token")
-
-		# 策略代码保持原样
-		trader = XtQuantTrader("", session=1)
-		trader.start()
-		...
-		trader.stop()
-		```
-	</TabItem>
-</Tabs>
+    ```python title="strategy.py" del={5} ins={6-7}
+    import xtbridge
+    from xtbridge.xttrader import XtQuantTrader
+    
+    # 原实盘连接方式 -> 替换为启动本地仿真大 QMT 并切换至 dry_run（原连接参数无需删改）
+    xtbridge.connect(ip="192.168.1.10", trade_port=18766, token="your-token")
+    xtbridge.mock_qmt(account_ids=["8880001"], cash=1_000_000)
+    xtbridge.dry_run(ip="192.168.1.10", trade_port=18766, token="your-token")
+    
+    # 策略代码保持原样
+    trader = XtQuantTrader("", session=1)
+    trader.start()
+    ...
+    trader.stop()
+    ```
 
 **隔离与安全机制**
 
@@ -73,7 +48,7 @@ xtBridge 内置离线仿真模式，可在本地内存中构造一个模拟大 Q
 
 如需在本地模拟交易与行情分离的双内核拓扑，可分别启动两个 `mock_qmt` 实例：
 
-```python
+```python title="dual_kernel_sim.py"
 import xtbridge
 
 trade_qmt = xtbridge.mock_qmt(account_ids=["8880001"], cash=500_000)
@@ -87,7 +62,7 @@ xtbridge.dry_run(trade_port=trade_qmt.port, data_port=data_qmt.port)
 
 使用 `xtbridge dry-run` 子命令在终端内启动一个独立进程，作为仿真网关，用来模拟大 QMT 内核，可用于 Go / Rust / Node.js 等跨语言客户端。
 
-```bash
+```bash frame="terminal"
 # 默认监听 18766、账号 8880001、初始资金 100 万、开启自动成交
 xtbridge dry-run --port 18766 --account 8880001
 
@@ -114,7 +89,7 @@ xtbridge dry-run --account ""
 | `allowed_ips` | `["127.0.0.1"]` | 允许连接的来源 IP 白名单 |
 | `read_only` | `False` | 只读保护开关，开启后禁止报单与撤单 |
 | `cash` | `1_000_000.0` | 初始可用资金，可传单一数值或按账号字典（如 `{"8880001": 500_000}`） |
-| `positions` | `None` | 初始持仓列表，如 `[{"stock_code": "600000.SH", "volume": 1000, "avg_price": 10.0}]`；多账号写法： `{"8880001": [...], "8880002": [...]}` |
+| `positions` | `None` | 初始持仓列表，如 `[{"stock_code": "600000.SH", "volume": 1000, "avg_price": 10.0}]`；多账号写法：`{"8880001": [...], "8880002": [...]}` |
 | `prices` | `None` | 标的参考价字典，如 `{"600000.SH": 12.5}`，未指定标的默认 `10.0` |
 | `auto_fill` | `True` | `True` 时报单按委托价/参考价自动全部成交；`False` 时保持已报状态，等待撤单或手动撮合 |
 | `t_plus_one` | `False` | 是否启用 A 股 T+1 可卖约束 |
@@ -126,10 +101,10 @@ xtbridge dry-run --account ""
 
 ```python
 xtbridge.dry_run(
-	ip: str | None = None,
-	trade_port: int | None = None,
-	data_port: int | None = None,
-	token: str | None = None,
+    ip: str | None = None,
+    trade_port: int | None = None,
+    data_port: int | None = None,
+    token: str | None = None,
 )
 ```
 
@@ -144,7 +119,7 @@ xtbridge.dry_run(
 
 `xtbridge.mock_qmt(...)` 会返回 `MockQmt` 控制句柄，可用于单元测试、手工分笔撮合、拒单注入与重启对账演练，示例：
 
-```python
+```python title="test_dry_run_demo.py"
 import xtbridge
 from xtbridge import xtconstant
 from xtbridge.xttrader import XtQuantTrader
@@ -155,32 +130,32 @@ qmt = xtbridge.mock_qmt(account_ids=["8880001"], cash=100_000, auto_fill=False)
 xtbridge.dry_run()
 
 try:
-	trader = XtQuantTrader("", session=1)
-	trader.start()
-	trader.connect()
-	acc = StockAccount("8880001")
+    trader = XtQuantTrader("", session=1)
+    trader.start()
+    trader.connect()
+    acc = StockAccount("8880001")
 
-	# 下单后保持已报状态，手动撮合部分成交并撤单
-	oid = trader.order_stock(
-		acc, "600000.SH", xtconstant.STOCK_BUY, 1000, xtconstant.FIX_PRICE, 10.0
-	)
-	qmt.fill_order(oid, volume=400, price=10.0)
-	trader.cancel_order_stock(acc, oid)
+    # 下单后保持已报状态，手动撮合部分成交并撤单
+    oid = trader.order_stock(
+        acc, "600000.SH", xtconstant.STOCK_BUY, 1000, xtconstant.FIX_PRICE, 10.0
+    )
+    qmt.fill_order(oid, volume=400, price=10.0)
+    trader.cancel_order_stock(acc, oid)
 
-	# 注入下一次委托拒单
-	qmt.reject_next_order("模拟风控拒单")
-	trader.stop()
+    # 注入下一次委托拒单
+    qmt.reject_next_order("模拟风控拒单")
+    trader.stop()
 finally:
-	qmt.close()
+    qmt.close()
 ```
 
 | 方法 | 用途 |
 | --- | --- |
-| `qmt.fill_order(order_id, volume=None, price=None)` | 在 `auto_fill=False` 下手动撮合部分或全部成交 |
+| `qmt.fill_order(order_id, *, volume=None, price=None, account_id=None)` | 在 `auto_fill=False` 下手动撮合部分或全部成交（`volume`/`price`/`account_id` 为仅限关键字参数） |
 | `qmt.reject_next_order(msg="...")` | 令下一笔委托触发单次柜台拒单 |
 | `qmt.set_reject_msg(msg \| None)` | 开启或关闭持续柜台拒单 |
 | `qmt.set_price(stock_code, price)` | 更新标的参考价并重算持仓浮盈与市值 |
-| `qmt.push_quote(stock_code, price, volume=1000)` | 更新标的价格并向 `xtdata` 订阅端推送实时行情 |
+| `qmt.push_quote(stock_code, price, *, volume=1000)` | 更新标的价格并向 `xtdata` 订阅端推送实时行情（`volume` 为仅限关键字参数） |
 | `qmt.set_clock(dt)` / `qmt.advance_clock(days=1)` | 推进虚拟时钟，用于演练跨日状态切换与恢复 |
-| `qmt.restart()` | 模拟大 QMT 重载并切换 `boot_id`，演练断线重连与对账 |
-| `qmt.close()` | 立即停止仿真内核并还原先前连接配置 |
+| `qmt.restart(*, keep_port=True)` | 模拟大 QMT 重载并切换 `boot_id`，演练断线重连与对账 |
+| `qmt.close()` / `qmt.stop()` | 立即停止仿真内核并还原先前连接配置 |

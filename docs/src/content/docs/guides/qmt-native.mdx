@@ -4,7 +4,7 @@ description: 在 VS Code / PyCharm 中直接编写、热重载、回测与断点
 ---
 
 import { Image } from 'astro:assets';
-import { Tabs, TabItem } from '@astrojs/starlight/components';
+import { Badge, FileTree, Tabs, TabItem } from '@astrojs/starlight/components';
 import nativeFlowDiagram from './assets/native-flow.svg';
 
 如果你编写的是**大 QMT 原生策略**（使用 `ContextInfo`、`init`、`handlebar`、`passorder` 等），只需在脚本顶部调用 `native.run()`，即可在外部 IDE 直接运行、保存热重载、联调历史回测或远程断点调试，策略真正执行在大 QMT 进程内，保持**零 RPC 交易延迟**与全部大 QMT 原生能力。
@@ -34,14 +34,14 @@ import nativeFlowDiagram from './assets/native-flow.svg';
 - **实盘 Push 模式（`backtest=False`）**：由开发机（运行外部 IDE 的机器）主动连接大 QMT，因此 `ip` 表示**要连接的大 QMT 主机地址**，未显式传参时会读取 `XTBRIDGE_IP`。
 - **回测 Pull 模式（`backtest=True`）**：由开发机启动一个临时代码服务，在大 QMT 中点击“回测”后反向拉取，因此 **`ip` 表示开发机自身的网络地址**。
 即使环境变量 `XTBRIDGE_IP` 配置的是大 QMT 主机 IP，Pull 模式也不会继承它，而是默认固定监听开发机回环地址 `127.0.0.1`。
-跨机回测时，须显式传入 `ip="0.0.0.0"` 或开发机的局域网 IP，同时在大 QMT 引导脚本的 `ALLOWED_IPS` 中填入该开发机 IP，供大 QMT 自动寻址拉取。
+跨机回测时，须显式传入 `ip="0.0.0.0"` 或开发机的局域网 IP，同时在大 QMT 引导脚本的 `ALLOWED_IPS` 中配置该开发机 IP；设置为 `["0.0.0.0"]` 或多 IP 大 QMT 会回退到 `127.0.0.1`。
 :::
 
 ## 实盘热重载（Push 模式）
 
 大 QMT 内核在**实盘页**启动后，直接在 VS Code / PyCharm 运行本地策略脚本。每次保存文件，改动会自动推送（Push）到大 QMT 并实时回显标准输出与错误堆栈。
 
-```python
+```python title="strategy.py" ins={3-5}
 # 可选导入：仅用于 IDE 类型补全与消除未定义红线，在大 QMT 内会自动绑定真实内置对象
 from xtbridge.native import ContextInfo, passorder
 from xtbridge import native
@@ -50,22 +50,35 @@ native.run()
 
 
 def init(ContextInfo: ContextInfo) -> None:
-	ContextInfo.counter = 0
-	ContextInfo.run_time("on_timer", "5nSecond", "2026-01-01 09:30:00")
+    ContextInfo.counter = 0
+    ContextInfo.run_time("on_timer", "5nSecond", "2026-01-01 09:30:00")
 
 
 def on_reload(ContextInfo: ContextInfo) -> None:
-	# 可选钩子：热重载时触发，可刷新配置参数同时保留 ContextInfo 已有运行状态
-	print("热更新完成，当前计数:", ContextInfo.counter)
+    # 可选钩子：热重载时触发，可刷新配置参数同时保留 ContextInfo 已有运行状态
+    print("热更新完成，当前计数:", ContextInfo.counter)
 
 
 def on_timer(ContextInfo: ContextInfo) -> None:
-	ContextInfo.counter += 1
+    ContextInfo.counter += 1
 
 
 def handlebar(ContextInfo: ContextInfo) -> None:
-	pass
+    pass
 ```
+
+### 多文件项目结构
+
+当策略拆分为多个模块时，传入 `project_dir=True`（或相对/绝对路径）即可整体打包热重载：
+
+<FileTree>
+- my_strategy/
+  - **strategy.py** 入口文件，顶部调用 `native.run(project_dir=True)`
+  - signals.py 因子与信号模块
+  - risk/
+    - \_\_init\_\_.py
+    - position.py 仓位与风控模块
+</FileTree>
 
 ### 热重载与运行时安全机制
 
@@ -79,40 +92,42 @@ def handlebar(ContextInfo: ContextInfo) -> None:
 
 大 QMT 内核在**模型研究 / 策略编辑区**运行时，会自动切换为 Pull 模式。在外部编辑器启动带 `backtest=True` 的脚本，再到大 QMT 策略面板点击“回测”，大 QMT 即会拉取最新代码并把回测日志回传到本地终端：
 
-```python
+```python title="backtest_strategy.py" ins={3}
 from xtbridge import native
 
 native.run(backtest=True)
 
 
 def init(ContextInfo):
-	ContextInfo.set_universe(["600000.SH"])
+    ContextInfo.set_universe(["600000.SH"])
 
 
 def handlebar(ContextInfo):
-	print("backtest bar:", ContextInfo.barpos)
+    print("backtest bar:", ContextInfo.barpos)
 ```
 
 ## 远程调试与非阻塞探针
 
 所有调试开关均由本地脚本控制，大 QMT 内核无需额外配置，按侵入程度由轻到重提供三种手段：
 
-<Tabs>
+<Tabs syncKey="debug-mode">
 	<TabItem label="非阻塞快照（推荐实盘）">
+		<Badge text="零阻塞 · 实盘安全" variant="success" />
 		不暂停大 QMT 主线程，实盘、模拟盘与回测均安全可用：
 
-		```python
+		```python title="strategy.py"
 		from xtbridge import native
 
 		def handlebar(ContextInfo):
-			# 将当前局部变量快照以标签形式推送到本地终端
-			native.snapshot(locals(), "check_signal")
+		    # 将当前局部变量快照以标签形式推送到本地终端
+		    native.snapshot(locals(), "check_signal")
 		```
 	</TabItem>
 	<TabItem label="命令行远程 PDB">
+		<Badge text="暂停主线程 · 建议回测/模拟盘" variant="caution" />
 		开启 `debug="on"`，并在目标代码行写入标准 Python `breakpoint()`：
 
-		```python
+		```python title="strategy.py"
 		from xtbridge import native
 
 		native.run(debug="on", debug_timeout=60)
@@ -121,9 +136,10 @@ def handlebar(ContextInfo):
 		命中断点后可在本地终端使用标准 `n` / `s` / `c` / `p` / `bt` / `l` 交互排查（输入 `:q` 断开）。停在断点期间会自动暂停背景日志刷屏，继续执行后恢复；超过 `debug_timeout` 无操作自动放行大 QMT。
 	</TabItem>
 	<TabItem label="VS Code 原生红点（DAP）">
+		<Badge text="暂停主线程 · 建议回测/模拟盘" variant="caution" />
 		开启 `debug="vscode"` 后，内核侧会启动轻量 DAP 调试服务（默认 `5678` 端口，若冲突自动分配空闲端口），并在终端打印可直接粘贴至 `.vscode/launch.json` 的配置：
 
-		```python
+		```python title="strategy.py"
 		from xtbridge import native
 
 		native.run(debug="vscode", debug_timeout=60)
@@ -131,17 +147,17 @@ def handlebar(ContextInfo):
 
 		典型的 `.vscode/launch.json` Attach 配置：
 
-		```json
+		```json title=".vscode/launch.json"
 		{
-			"version": "0.2.0",
-			"configurations": [
-				{
-					"name": "Attach to xtBridge QMT",
-					"type": "debugpy",
-					"request": "attach",
-					"connect": { "host": "127.0.0.1", "port": 5678 }
-				}
-			]
+		  "version": "0.2.0",
+		  "configurations": [
+		    {
+		      "name": "Attach QMT Native",
+		      "type": "debugpy",
+		      "request": "attach",
+		      "connect": { "host": "127.0.0.1", "port": 5678 }
+		    }
+		  ]
 		}
 		```
 

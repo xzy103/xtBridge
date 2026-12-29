@@ -1,5 +1,8 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
+import starlightImageZoom from 'starlight-image-zoom';
+import starlightLinksValidator from 'starlight-links-validator';
+import starlightLlmsTxt from 'starlight-llms-txt';
 
 function externalLinksIntegration() {
 	return {
@@ -39,7 +42,7 @@ export default defineConfig({
 		externalLinksIntegration(),
 		starlight({
 			title: 'xtBridge',
-			description: '让原 miniQMT 策略无缝桥接大 QMT，并在外部 IDE 直接开发与调试大 QMT 原生策略。',
+			description: '让原有 miniQMT 策略无缝桥接大 QMT，并支持在外部 IDE 直接编写、热重载、回测与断点调试大 QMT 原生策略。',
 			logo: {
 				light: './src/assets/logo-light.svg',
 				dark: './src/assets/logo-dark.svg',
@@ -50,17 +53,17 @@ export default defineConfig({
 				EditLink: './src/components/EditLink.astro',
 			},
 			favicon: '/favicon.svg',
-			head: [
-				{
-					tag: 'link',
-					attrs: {
-						rel: 'icon',
-						type: 'image/svg+xml',
-						href: '/xtBridge/favicon.svg',
-					},
-				},
+			lastUpdated: true,
+			plugins: [
+				starlightLinksValidator({ errorOnRelativeLinks: false }),
+				starlightLlmsTxt(),
+				starlightImageZoom(),
 			],
-			customCss: ['./src/styles/custom.css'],
+			customCss: [
+				'@fontsource-variable/inter',
+				'@fontsource-variable/cascadia-code',
+				'./src/styles/custom.css',
+			],
 			defaultLocale: 'root',
 			locales: {
 				root: {

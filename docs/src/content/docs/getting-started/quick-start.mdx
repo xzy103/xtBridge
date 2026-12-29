@@ -7,7 +7,7 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 ## 环境要求
 
-- **大 QMT 侧**：Windows 中大 QMT 客户端，且内置 Python 环境设置为 **Python 3.12**。
+- **大 QMT 侧**：Windows 上的大 QMT 客户端，且内置 Python 环境设置为 **Python 3.12**。
 - **策略运行侧**：Python **3.12+**（支持 Windows、Linux、macOS）。
 
 ## 启动大 QMT 内核
@@ -16,13 +16,13 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
 1. **在策略环境中安装 `xtbridge`**
 
-   ```bash
+   ```bash frame="terminal"
    pip install xtbridge
    ```
 
 2. **获取大 QMT 内核引导脚本**
 
-   ```bash
+   ```bash frame="terminal"
    xtbridge bootstrap
    ```
 
@@ -37,7 +37,7 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 
    在策略运行环境执行诊断命令：
 
-   ```bash
+   ```bash frame="terminal"
    xtbridge doctor
    ```
 
@@ -49,15 +49,15 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 更改引导脚本中的配置后，请**重启大 QMT 客户端**以确保全部配置生效。
 :::
 
-## 运行你的第一条策略
+## 编写策略
 
-<Tabs>
+<Tabs syncKey="work-mode">
 	<TabItem label="miniQMT 桥接模式">
 		将原有 miniQMT 代码导包区的 `xtquant` 替换为 `xtbridge` 即可：
 
-		```python
-		# from xtquant import xtdata, xttrader, ...
-		from xtbridge import xtdata, xttrader, ...
+		```python title="strategy.py" del={1} ins={2}
+		from xtquant import xtdata, xttrader, xttype, xtconstant
+		from xtbridge import xtdata, xttrader, xttype, xtconstant
 
 		# 同机且使用默认端口 18766 时可省略 xtbridge.connect()
 		# 原有的 XtQuantTrader() / xtdata.connect() 保持不变
@@ -68,17 +68,17 @@ import { Steps, Tabs, TabItem } from '@astrojs/starlight/components';
 	<TabItem label="大 QMT Native 模式">
 		在 VS Code / PyCharm 中打开标准大 QMT 策略文件，在顶部加入两行后直接运行：
 
-		```python
+		```python title="strategy.py" ins={1-3}
 		from xtbridge import native
 
 		native.run()
 
 		# 以下完全按大 QMT 原生格式编写
 		def init(ContextInfo):
-			print("strategy init")
+		    print("strategy init")
 
 		def handlebar(ContextInfo):
-			pass
+		    pass
 		```
 
 		保存文件即自动热重载到大 QMT，日志实时回显到本地终端。进一步了解多文件项目、回测与断点调试，参见 [大 QMT Native 模式](../../guides/qmt-native/)。

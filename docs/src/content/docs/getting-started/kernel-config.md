@@ -5,7 +5,7 @@ description: 大 QMT 引导脚本参数详解、多内核端口规划与实盘�
 
 通过 `xtbridge bootstrap` 输出的用于粘贴到大 QMT 的内核引导代码顶部包含以下配置项：
 
-```python
+```python title="xtbridge_kernel.py"
 ACCOUNT_IDS = ["你的资金账号"]
 XTBRIDGE_VERSION = "latest"
 PORT = 18766
@@ -15,7 +15,7 @@ READ_ONLY = False
 ```
 
 :::note[配置多个内核]
-支持在一个 QMT 中启动多个内核，多个内核的 `API_TOKEN` 不能相同。  
+支持在一个大 QMT 中启动多个内核，多个内核的 `PORT` 不能相同；跨机双内核部署时，各实例 `API_TOKEN` 应保持一致以便策略侧使用同一 `token` 连接。  
 多数情况下，只需要启动一个内核就能满足需求。
 :::
 
@@ -28,7 +28,7 @@ READ_ONLY = False
 | `PORT` | `18766` | 是 | 内核 HTTP/SSE 监听端口。运行多个内核时，各实例 `PORT` 必须不同。 |
 | `API_TOKEN` | `""` | 否 | 鉴权令牌，留空表示不校验令牌；非本机访问时强烈建议设置为强随机字符串。 |
 | `ALLOWED_IPS` | `["127.0.0.1"]` | 是 | 允许访问内核的来源 IP 白名单列表，默认仅本机可连；设为 `["0.0.0.0"]` 表示放开所有来源 IP。 |
-| `READ_ONLY` | `False` | 否 | 只读保护开关。设为 `True` 时仅允许查询，同时拦截 miniQMT 桥接模式与 Native 模式的全部下单、撤单与资金划转操作。 |
+| `READ_ONLY` | `False` | 否 | 只读保护开关。设为 `True` 时仅允许查询；miniQMT 桥接模式 和 Native 模式均适用。 |
 
 :::caution[配置变更与版本对齐]
 - 修改上述任意参数后，需**重启大 QMT 客户端**才能确保生效。

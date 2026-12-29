@@ -7,7 +7,7 @@ description: 使用 xtbridge doctor 诊断连通性与健康状态，掌握紧�
 
 `xtbridge doctor` 用于一键检查大 QMT 内核连通性、版本一致性、安全配置与运行指标：
 
-```bash
+```bash frame="terminal"
 # 同机单内核默认端口
 xtbridge doctor
 # 跨机或自定义端口示例
@@ -77,4 +77,4 @@ xtBridge Doctor v0.2.0 (platform=win32)
 | 同一大 QMT 启动多个内核失败 | 多个引导策略配置了相同的 `PORT` | 为每个内核分配独立端口（如 `18766`、`18767`），策略侧分别通过 `trade_port` / `data_port` / `port` 连接 |
 | 报单返回 `READ_ONLY` 或 Native 下单被拦截 | 引导脚本中 `READ_ONLY = True` | 确认联调无误后改为 `READ_ONLY = False` 并重启大 QMT |
 | 交易内核 `ready = False` 或报 `ACCOUNT_NOT_READY` | 大 QMT 资金账号未登录成功，或当日委托映射尚未恢复完成 | 确认大 QMT 交易端已登录资金账号并稍等片刻，用 `xtbridge doctor` 观察各账号 `ready` 状态 |
-| Native 回测模式大 QMT 拉不到代码 | 回测 Pull 服务默认仅监听 `127.0.0.1` 或端口不一致 | 确认策略脚本以 `native.run(backtest=True)` 启动；跨机回测时显式传入 `ip="0.0.0.0"` 并确保端口与大 QMT 引导脚本一致 |
+| Native 回测模式大 QMT 拉不到代码 | 回测 Pull 服务默认仅监听 `127.0.0.1`、端口不一致，或大 QMT 引导脚本 `ALLOWED_IPS` 未唯一指定开发机 IP | 确认策略脚本以 `native.run(backtest=True)` 启动；跨机回测时显式传入 `ip="0.0.0.0"`，并在大 QMT 引导脚本 `ALLOWED_IPS` 中仅配置该开发机 IP（设为 `["0.0.0.0"]` 或多个远端 IP 时大 QMT 会回退连接 `127.0.0.1`），同时确保端口一致且防火墙放行 |

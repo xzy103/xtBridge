@@ -21,7 +21,7 @@ xtbridge <subcommand> [选项]
 
 输出大 QMT 内核引导脚本，无额外参数，直接运行 `xtbridge` 命令效果相同。
 
-```bash
+```bash frame="terminal"
 xtbridge bootstrap
 ```
 
@@ -44,7 +44,7 @@ xtbridge doctor [--ip IP] [--trade-port PORT] [--data-port PORT] [--token TOKEN]
 
 <h4>示例</h4>
 
-```bash
+```bash frame="terminal"
 # 与大 QMT 同主机且使用内核默认配置
 xtbridge doctor
 
@@ -62,7 +62,7 @@ xtbridge doctor --ip 192.168.1.10 --trade-port 18766 --data-port 18767 --token y
 
 ## `xtbridge dry-run`
 
-在独立进程中启动本地离线仿真大 QMT 网关，按 `Ctrl+C` 停止，参考：[离线仿真](../../guides/dry-run)。
+在独立进程中启动本地离线仿真大 QMT 网关，按 `Ctrl+C` 停止，参考：[离线仿真](../../guides/dry-run/)。
 
 ```bash
 xtbridge dry-run [选项]
@@ -82,7 +82,7 @@ xtbridge dry-run [选项]
 
 <h4>示例</h4>
 
-```bash
+```bash frame="terminal"
 # 多账号 + 自定义资金 + T+1 约束 + 关闭自动成交
 xtbridge dry-run --port 18766 --account 8880001 --account 8880002 --cash 500000 --t-plus-one --no-auto-fill
 ```
