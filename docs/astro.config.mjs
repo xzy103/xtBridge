@@ -110,17 +110,6 @@ export default defineConfig({
 						{ label: '扩展方向参考', slug: 'development/extensions' },
 					],
 				},
-				{
-					label: '存档',
-					collapsed: true,
-					items: [
-						{ label: 'README（原版）', slug: 'archive/readme' },
-						{ label: 'miniQMT 桥接模式（原版）', slug: 'archive/miniqmt-bridge' },
-						{ label: 'Native 模式（原版）', slug: 'archive/qmt-native' },
-						{ label: 'HTTP/SSE 协议规范（原版）', slug: 'archive/protocol' },
-						{ label: '开发指南（原版）', slug: 'archive/development-guide' },
-					],
-				},
 			],
 		}),
 	],

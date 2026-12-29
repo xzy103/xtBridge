@@ -189,7 +189,7 @@ class MockQmt:
         *,
         port: int = 0,
         token: str = "",
-        allowed_ips: Sequence[str] = DEFAULT_DRY_RUN_ALLOWED_IPS,
+        allowed_ips: Sequence[str] | None = None,
         read_only: bool = False,
         cash: float | Mapping[str, float] = DEFAULT_DRY_RUN_CASH,
         positions: (
@@ -208,7 +208,8 @@ class MockQmt:
         self.account_ids: tuple[str, ...] = normalize_account_ids(account_ids)
         self.requested_port = int(port)
         self.token = str(token)
-        self.allowed_ips = tuple(sorted(normalize_allowed_ips(allowed_ips)))
+        raw_allowed_ips = DEFAULT_DRY_RUN_ALLOWED_IPS if allowed_ips is None else allowed_ips
+        self.allowed_ips: list[str] = sorted(normalize_allowed_ips(raw_allowed_ips))
         self.read_only = bool(read_only)
         self.auto_fill = bool(auto_fill)
         self.commission_rate = max(0.0, float(commission_rate))
@@ -1052,7 +1053,7 @@ def mock_qmt(
     *,
     port: int = 0,
     token: str = "",
-    allowed_ips: Sequence[str] = DEFAULT_DRY_RUN_ALLOWED_IPS,
+    allowed_ips: Sequence[str] | None = None,
     read_only: bool = False,
     cash: float | Mapping[str, float] = DEFAULT_DRY_RUN_CASH,
     positions: (
@@ -1202,9 +1203,7 @@ def run_dry_run(argv: Sequence[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
     accounts = _parse_cli_accounts(ns.account)
-    cli_allowed_ips = (
-        tuple(ns.allowed_ip) if ns.allowed_ip is not None else DEFAULT_DRY_RUN_ALLOWED_IPS
-    )
+    cli_allowed_ips = list(ns.allowed_ip) if ns.allowed_ip is not None else None
     try:
         env = MockQmt(
             account_ids=accounts,

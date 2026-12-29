@@ -3,17 +3,42 @@ title: 运维诊断与排障
 description: 使用 xtbridge doctor 诊断连通性与健康状态，掌握紧急风控接口、审计日志与常见问题排查方法。
 ---
 
-## 诊断工具（`xtbridge doctor`）
+## 诊断工具
 
 `xtbridge doctor` 用于一键检查大 QMT 内核连通性、版本一致性、安全配置与运行指标：
 
 ```bash
+# 同机单内核默认端口
 xtbridge doctor
 # 跨机或自定义端口示例
 xtbridge doctor --ip 192.168.31.100 --trade-port 18766 --data-port 18767 --token your-token
 ```
 
 参数解析优先级：**命令行传参 > 环境变量 > 内置默认值**。详细参数与退出码说明见 [CLI 命令参考](../../reference/cli/)。
+
+### 输出示例
+
+```text
+xtBridge Doctor v0.2.0 (platform=win32)
+配置摘要: ip=192.168.31.100 trade_port=18766 data_port=auto token=(未设置)
+  [WARN] 目标为非本机地址 (192.168.31.100) 但未配置 token，跨机实盘强烈建议开启鉴权
+
+[1/2] 检查交易内核 (http://192.168.31.100:18766)
+  [OK]   连通性与版本校验通过 (122.42ms)
+  [OK]   交易内核: boot_id=1798505479242-18766 listen=0.0.0.0:18766 uptime=9443.079s capabilities=['trader', 'xtdata', 'native']
+  [WARN] 交易内核 配置了 ALLOWED_IPS=['0.0.0.0'] 且未设置 API_TOKEN，任意主机均可免鉴权访问
+  [INFO] 主循环: count=944207 last=0.136ms max=4.52ms
+  [OK  ] 交易状态: accounts=['8880001'] ready=True sse_clients=0 orders=0 pending_cancels=0
+         [OK  ] 账号 8880001: status=0 ready=True orders=0 pending_cancels=0
+  [INFO] 行情服务: ready=False queue=0/64 subs=0 data_sse=0
+  [INFO] 原生热重载: deployed=False entry=- gen=0 log_sse=0 circuit_open=False
+
+[2/2] 检查行情通道
+  [OK]   本地 xtquant 包已安装（Windows 原生直通模式）
+  [OK]   大 QMT 原生行情端口可达 (192.168.31.100:58610, 27.63ms)
+
+诊断完成: 失败 0 项, 警告 2 项
+```
 
 ### 报告输出解读
 
@@ -44,7 +69,7 @@ xtbridge doctor --ip 192.168.31.100 --trade-port 18766 --data-port 18767 --token
 
 | 现象 / 报错 | 常见原因 | 排查与解决方法 |
 | --- | --- | --- |
-| 修改引导脚本配置后不生效 | 大 QMT 进程内模块状态或监听端口未完全释放 | **重启大 QMT 客户端**，再重新启动引导策略 |
+| 修改引导脚本配置后不生效 | 大 QMT 进程内模块状态或监听端口未完全释放 | 重启大 QMT 客户端，再重新启动引导策略 |
 | 启动引导脚本报错或语法异常 | 大 QMT 内置 Python 不是 3.12，或误勾选了“原生 Python” | 确认大 QMT 使用 Python 3.12，新建空白策略时不勾选“原生 Python”，且保留首行 `#coding:gbk` |
 | 返回 `409 VERSION_MISMATCH` | 策略端与大 QMT 内核的 `xtbridge` 版本不一致 | 在策略端执行 `pip install -U xtbridge`，或将大 QMT 引导脚本中 `XTBRIDGE_VERSION` 固定为与客户端相同的版本号后重启大 QMT |
 | 返回 `403 FORBIDDEN_IP` 或跨机无法连接 | 未配置 `ALLOWED_IPS` 或 Windows 防火墙拦截端口 | 在引导脚本将策略机 IP 加入 `ALLOWED_IPS`（并配 `API_TOKEN`），同时在 Windows 防火墙放行对应 `PORT` |

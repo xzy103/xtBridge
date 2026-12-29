@@ -8,6 +8,8 @@ from __future__ import annotations
 import sys
 from collections.abc import Sequence
 
+from . import __version__
+
 BOOTSTRAP_SCRIPT = r"""#coding:gbk
 
 # --------------- 配置区 ---------------
@@ -69,12 +71,14 @@ _CLI_USAGE = (
     "用法:\n"
     "  xtbridge bootstrap            打印大 QMT 内核引导脚本\n"
     "  xtbridge doctor [选项]        检查内核连通性、安全配置与运行健康状态\n"
-    "  xtbridge dry-run [选项]       启动离线仿真大 QMT 网关"
+    "  xtbridge dry-run [选项]       启动离线仿真大 QMT 网关\n"
+    "  xtbridge -v, --version        打印当前版本号\n"
+    "  xtbridge -h, --help           打印命令帮助信息"
 )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI 入口：``xtbridge bootstrap`` / ``doctor`` / ``dry-run``。"""
+    """CLI 入口：``xtbridge bootstrap`` / ``doctor`` / ``dry-run`` / ``--version``。"""
     args = list(sys.argv[1:] if argv is None else argv)
     match args:
         case [] | ["bootstrap"]:
@@ -88,13 +92,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             from ._dry_run import run_dry_run
 
             return run_dry_run(rest)
+        case ["-v" | "--version"]:
+            print(f"xtbridge {__version__}")
+            return 0
         case ["-h" | "--help"]:
             print(_CLI_USAGE)
             return 0
         case _:
             print(
                 f"未知参数: {' '.join(args)}"
-                "（用法: xtbridge bootstrap | xtbridge doctor | xtbridge dry-run）",
+                "（用法: xtbridge bootstrap | xtbridge doctor | xtbridge dry-run | xtbridge --version）",
                 file=sys.stderr,
             )
             return 2

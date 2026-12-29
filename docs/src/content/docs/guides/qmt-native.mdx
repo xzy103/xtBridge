@@ -20,7 +20,7 @@ import nativeFlowDiagram from './assets/native-flow.svg';
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `ip` | `"127.0.0.1"` | 见表后说明 |
-| `port` | `18766` | 大 QMT 内核端口，环境变量 `XTBRIDGE_NATIVE_PORT` |
+| `port` | `18766` | `ip` 对应的端口，环境变量 `XTBRIDGE_NATIVE_PORT` |
 | `token` | `""` | 大 QMT 内核设置的鉴权令牌，环境变量 `XTBRIDGE_TOKEN` |
 | `watch` | `True` | `True` 常驻监听文件变更并保存即热重载；`False` 单次推送后退出，用于正式发布 |
 | `reinit` | `False` | 是否在每次热重载时重新执行 `init(ContextInfo)` |

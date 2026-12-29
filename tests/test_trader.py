@@ -101,8 +101,16 @@ def test_bootstrap_cli(capsys: pytest.CaptureFixture[str]) -> None:
     assert _bootstrap.main([]) == 0
     assert capsys.readouterr().out == out
 
+    assert _bootstrap.main(["-v"]) == 0
+    assert capsys.readouterr().out.strip() == f"xtbridge {xtbridge.__version__}"
+
+    assert _bootstrap.main(["--version"]) == 0
+    assert capsys.readouterr().out.strip() == f"xtbridge {xtbridge.__version__}"
+
     assert _bootstrap.main(["--help"]) == 0
-    assert "xtbridge bootstrap" in capsys.readouterr().out
+    help_out = capsys.readouterr().out
+    assert "xtbridge bootstrap" in help_out
+    assert "--version" in help_out
 
     assert _bootstrap.main(["unknown"]) == 2
     assert "未知参数" in capsys.readouterr().err
@@ -116,6 +124,16 @@ def test_bootstrap_cli(capsys: pytest.CaptureFixture[str]) -> None:
     )
     assert proc.returncode == 0
     assert _bootstrap.BOOTSTRAP_SCRIPT.rstrip() in proc.stdout
+
+    ver_proc = subprocess.run(
+        [sys.executable, "-X", "utf8", "-m", "xtbridge", "--version"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert ver_proc.returncode == 0
+    assert ver_proc.stdout.strip() == f"xtbridge {xtbridge.__version__}"
 
 
 # ======================== Mapper & Registry 单元测试 ========================

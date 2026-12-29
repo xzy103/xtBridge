@@ -58,7 +58,7 @@ src = ["src", "tests"]
 extend-exclude = ["xtquant", "scripts", "docs/node_modules", "docs/dist", "docs/.astro"]
 
 [tool.ruff.format]
-exclude = ["README.md", "docs/src/content/docs/archive/**"]
+exclude = ["README.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "C901", "PLR0912", "PLR0915"]

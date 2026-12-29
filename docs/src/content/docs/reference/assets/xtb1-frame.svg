@@ -1,0 +1,76 @@
+<svg viewBox="0 0 800 194" width="800" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    text { font-family: 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', system-ui, sans-serif; }
+  </style>
+
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#3b82f6"/>
+    </marker>
+    <marker id="arrow-purple" markerWidth="8" markerHeight="8" refX="2" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0 L8,4 L0,8 L2,4 z" fill="#a855f7"/>
+    </marker>
+  </defs>
+
+  <!-- 画布背景，保障暗色页面下的可读性 -->
+  <rect x="0" y="0" width="800" height="194" fill="#ffffff"/>
+
+  <!-- 标题：顶部边距 22px，y = 22 + 16*0.75 = 34，居中于内容中心 x=400 -->
+  <text x="400" y="34" font-size="16" font-weight="600" fill="#1e293b" text-anchor="middle">XTB1 列式二进制帧结构</text>
+
+  <!-- 1. 底层：虚线分组容器 -->
+  <!-- 定长帧头分组框: x=20, y=52, width=422, height=118, right=442, bottom=170 -->
+  <rect x="20" y="52" width="422" height="118" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4"/>
+  <text x="30" y="66" font-size="11" fill="#64748b">定长帧头（9 B）</text>
+
+  <!-- 变长载荷分组框: x=468, y=52, width=312, height=118, right=780, bottom=170 -->
+  <rect x="468" y="52" width="312" height="118" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6,4"/>
+  <text x="478" y="66" font-size="11" fill="#64748b">变长载荷（N + M B）</text>
+
+  <!-- 2. 中层：顺序连接箭头（同轴 y=107，左右边距 5px / 11px） -->
+  <!-- magic (right=138) -> flags (left=164)，间距 26px -->
+  <path d="M143,107 L153,107" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+
+  <!-- flags (right=264) -> header_len (left=290)，间距 26px -->
+  <path d="M269,107 L279,107" fill="none" stroke="#3b82f6" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+
+  <!-- 定长帧头分组 (right=442) -> 变长载荷分组 (left=468)，间距 26px -->
+  <path d="M447,107 L457,107" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+
+  <!-- header (right=614) -> body (left=640)，间距 26px -->
+  <path d="M619,107 L629,107" fill="none" stroke="#a855f7" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+
+  <!-- 3. 顶层：字段方框、字段文案与字节偏移标注 -->
+  <!-- magic: x=34, y=80, w=104, h=54, right=138, bottom=134, cx=86 -->
+  <rect x="34" y="80" width="104" height="54" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="86" y="102" font-size="12" font-weight="600" fill="#1e40af" text-anchor="middle">magic (4 B)</text>
+  <text x="86" y="120" font-size="10" fill="#1e40af" text-anchor="middle">ASCII &quot;XTB1&quot;</text>
+  <text x="86" y="154" font-size="10" fill="#64748b" text-anchor="middle">偏移 0..3</text>
+
+  <!-- flags: x=164, y=80, w=100, h=54, right=264, bottom=134, cx=214 -->
+  <rect x="164" y="80" width="100" height="54" rx="6" fill="#fef3c7" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="214" y="102" font-size="12" font-weight="600" fill="#b45309" text-anchor="middle">flags (1 B)</text>
+  <text x="214" y="120" font-size="10" fill="#b45309" text-anchor="middle">bit0 / bit1</text>
+  <text x="214" y="154" font-size="10" fill="#64748b" text-anchor="middle">偏移 4</text>
+
+  <!-- header_len: x=290, y=80, w=138, h=54, right=428, bottom=134, cx=359 -->
+  <rect x="290" y="80" width="138" height="54" rx="6" fill="#dbeafe" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="359" y="102" font-size="12" font-weight="600" fill="#1e40af" text-anchor="middle">header_len (4 B)</text>
+  <text x="359" y="120" font-size="10" fill="#1e40af" text-anchor="middle">uint32 BE (N)</text>
+  <text x="359" y="154" font-size="10" fill="#64748b" text-anchor="middle">偏移 5..8</text>
+
+  <!-- header: x=482, y=80, w=132, h=54, right=614, bottom=134, cx=548 -->
+  <rect x="482" y="80" width="132" height="54" rx="6" fill="#f3e8ff" stroke="#a855f7" stroke-width="1.5"/>
+  <text x="548" y="102" font-size="12" font-weight="600" fill="#6b21a8" text-anchor="middle">header (N B)</text>
+  <text x="548" y="120" font-size="10" fill="#6b21a8" text-anchor="middle">JSON · 可 zlib</text>
+  <text x="548" y="154" font-size="10" fill="#64748b" text-anchor="middle">偏移 9 .. 9+N-1</text>
+
+  <!-- body: x=640, y=80, w=126, h=54, right=766, bottom=134, cx=703 -->
+  <rect x="640" y="80" width="126" height="54" rx="6" fill="#d1fae5" stroke="#22c55e" stroke-width="1.5"/>
+  <text x="703" y="102" font-size="12" font-weight="600" fill="#166534" text-anchor="middle">body (M B)</text>
+  <text x="703" y="120" font-size="10" fill="#166534" text-anchor="middle">字节流 · 可 zlib</text>
+  <text x="703" y="154" font-size="10" fill="#64748b" text-anchor="middle">偏移 9+N .. 末尾</text>
+</svg>

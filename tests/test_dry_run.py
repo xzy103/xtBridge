@@ -50,6 +50,8 @@ def test_dry_run_requires_mock_qmt_and_mock_qmt_has_no_context_manager() -> None
         assert not hasattr(qmt, "__enter__")
         assert not hasattr(qmt, "__exit__")
         assert qmt.auto_fill is True
+        assert qmt.allowed_ips == ["127.0.0.1"]
+        assert isinstance(qmt.allowed_ips, list)
     finally:
         qmt.close()
 
@@ -262,10 +264,21 @@ def test_mock_qmt_offline_xtdata_and_push_quote() -> None:
     qmt = xtbridge.mock_qmt(
         account_ids=["8880001", "8880002"],
         cash={"8880001": 100_000.0, "8880002": 200_000.0},
+        positions={
+            "8880001": [{"stock_code": "600000.SH", "volume": 200, "avg_price": 11.0}],
+            "8880002": [{"stock_code": "000001.SZ", "volume": 300, "avg_price": 9.5}],
+        },
         prices={"600000.SH": 12.5},
     )
     try:
         xtbridge.dry_run()
+        with _connected_trader(506) as (trader, _cb):
+            p1 = trader.query_stock_position(StockAccount("8880001"), "600000.SH")
+            p2 = trader.query_stock_position(StockAccount("8880002"), "000001.SZ")
+            assert p1 is not None
+            assert p1.volume == 200
+            assert p2 is not None
+            assert p2.volume == 300
         xtdata: Any = xtbridge.xtdata
         xtdata.enable_hello = False
 

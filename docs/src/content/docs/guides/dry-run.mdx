@@ -7,77 +7,67 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 xtBridge 内置离线仿真模式，可在本地内存中构造一个模拟大 QMT 宿主并挂载真实的 `xtbridge.kernel` HTTP/SSE 服务（即**仿真网关**），无需安装或打开真实大 QMT 客户端、不触碰实盘资金与本地 `xtquant`。
 
-## 什么是仿真网关与适用范围
+## 仿真网关
 
-在 xtBridge 中，**网关**指运行在大 QMT 内、对外提供 `/v1/*` HTTP/SSE 交易与行情服务的内核进程。离线仿真用纯 Python 内存撮合引擎（资金、持仓、委托、成交、佣金、虚拟时钟与仿真行情）替代真实券商柜台，上层仍运行完全相同的 `xtbridge.kernel` 协议栈，因此策略侧的通信链路与实盘一致。
+在 xtBridge 中，**网关**指运行在大 QMT 内、对外提供 `/v1/*` HTTP/SSE 交易与行情服务的**内核进程**。离线仿真网关用纯 Python 内存撮合引擎（资金、持仓、委托、成交、佣金、虚拟时钟与仿真行情）替代真实券商柜台，上层仍运行完全相同的 `xtbridge.kernel` 协议栈，因此策略侧的通信链路与实盘一致。
 
-- **适用范围**：主要面向 **miniQMT 桥接策略**（`XtQuantTrader` / `xtdata`）以及直接调用 `/v1/*` 协议的 Go / Rust / Node.js 等跨语言客户端。
-- **不包含能力**：仿真宿主不含大 QMT 原生历史回测与 `handlebar` 调度引擎，大 QMT Native 策略的回测与实盘调试请连接真实大 QMT。
+- **适用范围**：面向 **miniQMT 桥接策略**（`XtQuantTrader` / `xtdata`）以及直接调用 `/v1/*` 协议的 Go / Rust / Node.js 等跨语言客户端。
+- **不包括**：大 QMT Native 策略的回测与实盘调试。
 
-## Python 策略一键切换（`mock_qmt` + `dry_run`）
+## 策略脚本内仿真
 
-离线仿真把实盘时的“大 QMT 引导脚本 + `xtbridge.connect()`”一对一映射为两行调用：
+离线仿真把实盘时的“大 QMT 内核引导脚本 + `xtbridge.connect()`”一对一映射为两行调用：
 
-1. 在上方调用 `xtbridge.mock_qmt(...)`，填写与大 QMT 引导脚本同名的内核参数（`account_ids`、`port`、`token`、`allowed_ips`、`read_only`）及仿真初始资金/行情参数，在本地后台启动仿真大 QMT。
-2. 将原脚本中的 `xtbridge.connect(...)` 直接改名为 `xtbridge.dry_run(...)`，**参数、环境变量与其余 miniQMT 策略代码保持不变**。
+1. `xtbridge.mock_qmt(...)` 对应大 QMT 内核，填写与大 QMT 内核引导脚本同名的内核参数（`account_ids`、`port`、`token`、`allowed_ips`、`read_only`）及仿真初始资金/行情参数，在本地后台启动仿真大 QMT。
+2. `xtbridge.dry_run(...)` 对应 `xtbridge.connect(...)`，参数、环境变量与其余 miniQMT 策略代码保持不变。
 
 <Tabs>
-	<TabItem label="离线仿真写法">
+	<TabItem label="原实盘写法">
 		```python
 		import xtbridge
-		from xtbridge import xtconstant, xtdata
 		from xtbridge.xttrader import XtQuantTrader
-		from xtbridge.xttype import StockAccount
 
-		# 1. 启动本地仿真大 QMT（参数对齐大 QMT 内核引导脚本，默认自动分配空闲端口并开启自动成交）
-		xtbridge.mock_qmt(account_ids=["8880001"], cash=1_000_000)
 
-		# 2. 仅将 connect 改为 dry_run，原实盘参数与环境变量无需删改
-		xtbridge.dry_run(ip="192.168.1.10", trade_port=18766, token="your-token")
 
-		# 3. 下方 miniQMT 策略代码保持原样，不触碰真实大 QMT 与原生 xtquant
+
+		# 连接真实大 QMT 内核
+		xtbridge.connect(ip="192.168.1.10", trade_port=18766, token="your-token")
+
+		# 策略代码
 		trader = XtQuantTrader("", session=1)
 		trader.start()
-		trader.connect()
-		acc = StockAccount("8880001")
-		oid = trader.order_stock(
-			acc, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
-		)
-		asset = trader.query_stock_asset(acc)
-		print("order_id:", oid, "cash:", asset.cash if asset else None)
+		...
 		trader.stop()
 		```
 	</TabItem>
-	<TabItem label="原实盘写法对照">
+	<TabItem label="离线仿真写法">
 		```python
 		import xtbridge
-		from xtbridge import xtconstant, xtdata
 		from xtbridge.xttrader import XtQuantTrader
-		from xtbridge.xttype import StockAccount
 
-		# 实盘时由大 QMT 客户端运行内核引导脚本，策略侧直接 connect 连接
-		xtbridge.connect(ip="192.168.1.10", trade_port=18766, token="your-token")
+		# 启动本地仿真大 QMT
+		xtbridge.mock_qmt(account_ids=["8880001"], cash=1_000_000)
 
+		# 连接仿真内核 仅将 connect 改为 dry_run 参数与环境变量无需删改
+		xtbridge.dry_run(ip="192.168.1.10", trade_port=18766, token="your-token")
+
+		# 策略代码保持原样
 		trader = XtQuantTrader("", session=1)
 		trader.start()
-		trader.connect()
-		acc = StockAccount("8880001")
-		oid = trader.order_stock(
-			acc, "600000.SH", xtconstant.STOCK_BUY, 100, xtconstant.FIX_PRICE, 10.0
-		)
-		asset = trader.query_stock_asset(acc)
-		print("order_id:", oid, "cash:", asset.cash if asset else None)
+		...
 		trader.stop()
 		```
 	</TabItem>
 </Tabs>
 
-:::note[隔离与安全机制]
-- **防误连真实大 QMT**：`xtbridge.dry_run(...)` 仅允许连接当前进程通过 `xtbridge.mock_qmt(...)` 启动的本地仿真内核（若未先调用 `mock_qmt` 会直接报错）。单仿真实例时会自动忽略原 `connect` 参数及环境变量中的远端 `ip`、端口并路由到该本地实例；多仿真实例（如双内核仿真）时按端口精确匹配且拒绝连接非仿真端口。
-- **不触碰原生 `xtquant`**：`xtbridge.dry_run(...)` 会强制将 `xtbridge.xtdata` 路由至仿真内核，即使在 Windows 下也不会连向本地真实 `xtquant.xtdata`。
-- **严格账号校验**：`account_ids` 行为与大 QMT 引导脚本保持一致，策略里 `StockAccount(...)` 传入的账号必须包含在 `mock_qmt(account_ids=...)` 中，否则内核会返回 `ACCOUNT_MISMATCH`。
-- **自动清理**：仿真内核在 Python 进程退出时自动释放；在测试脚本中也可显式调用 `qmt.close()` 提前停止并还原先前连接配置。
-:::
+**隔离与安全机制**
+
+- **防误连真实大 QMT**：`xtbridge.dry_run(...)` 仅允许连接当前进程通过 `xtbridge.mock_qmt(...)` 启动的本地仿真内核。
+- **仿真单内核**：自动忽略原 `connect` 参数及环境变量中的 `ip`、`*_port`，直接路由到该本地实例。
+- **仿真多内核**：按 `xtbridge.mock_qmt()` 中的端口精确匹配，见下方示例。
+- **xtquant 处理**：强制将 `xtbridge.xtdata` 路由至仿真内核，包括 Windows 环境。
+- **严格账号校验**：策略中 `StockAccount(...)` 传入的账号必须包含在 `mock_qmt(account_ids=...)` 中，否则内核会返回 `ACCOUNT_MISMATCH`。
+- **自动清理**：仿真内核在 Python 进程退出时自动释放；在测试脚本中也可显式调用 `qmt.close()` 提前停止并还原先前连接配置，其中 `qmt = xtbridge.mock_qmt(...)`。
 
 ### 双内核仿真示例
 
@@ -93,9 +83,9 @@ data_qmt = xtbridge.mock_qmt(account_ids=[], prices={"600000.SH": 12.5})
 xtbridge.dry_run(trade_port=trade_qmt.port, data_port=data_qmt.port)
 ```
 
-## 命令行独立网关（供跨语言或独立进程联调）
+## 独立仿真网关
 
-对于 Go / Rust / Node.js 等跨语言客户端，或在独立终端常驻仿真服务的场景，可使用 `xtbridge dry-run` 子命令启动独立进程仿真网关：
+使用 `xtbridge dry-run` 子命令在终端内启动一个独立进程，作为仿真网关，用来模拟大 QMT 内核，可用于 Go / Rust / Node.js 等跨语言客户端。
 
 ```bash
 # 默认监听 18766、账号 8880001、初始资金 100 万、开启自动成交
@@ -114,25 +104,25 @@ xtbridge dry-run --account ""
 
 ### `xtbridge.mock_qmt(...)`
 
-内核参数与大 QMT 引导脚本一一对应，其余为仿真控制参数：
+内核参数与大 QMT [引导脚本参数](../../getting-started/kernel-config/#参数说明) 相同，其余为仿真控制参数：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `account_ids` | `"8880001"` | 模拟资金账号，支持单账号字符串、多账号序列（如 `["8880001", "8880002"]`）或空序列 `[]`（纯行情模式） |
 | `port` | `0` | 监听端口，`0` 表示自动分配本机空闲端口（避免与同机真实大 QMT 冲突，可通过 `qmt.port` 获取） |
-| `token` | `""` | 仿真内核鉴权令牌；留空时不校验令牌，设置后与 `dry_run(token=...)` 严格比对 |
-| `allowed_ips` | `("127.0.0.1",)` | 允许连接的来源 IP 白名单 |
+| `token` | `""` | 仿真内核鉴权令牌；留空时不校验令牌，设置后使用 `dry_run(token=...)` |
+| `allowed_ips` | `["127.0.0.1"]` | 允许连接的来源 IP 白名单 |
 | `read_only` | `False` | 只读保护开关，开启后禁止报单与撤单 |
 | `cash` | `1_000_000.0` | 初始可用资金，可传单一数值或按账号字典（如 `{"8880001": 500_000}`） |
-| `positions` | `None` | 初始持仓列表，如 `[{"stock_code": "600000.SH", "volume": 1000, "avg_price": 10.0}]`，多账号可按账号传字典 |
+| `positions` | `None` | 初始持仓列表，如 `[{"stock_code": "600000.SH", "volume": 1000, "avg_price": 10.0}]`；多账号写法： `{"8880001": [...], "8880002": [...]}` |
 | `prices` | `None` | 标的参考价字典，如 `{"600000.SH": 12.5}`，未指定标的默认 `10.0` |
 | `auto_fill` | `True` | `True` 时报单按委托价/参考价自动全部成交；`False` 时保持已报状态，等待撤单或手动撮合 |
-| `t_plus_one` | `False` | 是否启用 A 股 T+1 可卖数量约束 |
+| `t_plus_one` | `False` | 是否启用 A 股 T+1 可卖约束 |
 | `commission_rate` | `0.0003` | 仿真佣金费率 |
 
 ### `xtbridge.dry_run(...)`
 
-参数签名与 `xtbridge.connect(...)` 完全一致：
+参数与 `xtbridge.connect(...)` [完全一致](../miniqmt-bridge/#连接参数)：
 
 ```python
 xtbridge.dry_run(
@@ -146,13 +136,13 @@ xtbridge.dry_run(
 | 参数 | 说明 |
 | --- | --- |
 | `ip` | 仅作与 `connect()` 对齐的兼容参数；仿真模式始终绑定本机 `127.0.0.1`，防止误连远端真实大 QMT |
-| `trade_port` | 单 `mock_qmt` 实例时自动路由至该实例；多实例时用于指定交易仿真端口（拒绝非 `mock_qmt` 端口） |
-| `data_port` | 单 `mock_qmt` 实例时自动路由至该实例；多实例时用于指定行情仿真端口（拒绝非 `mock_qmt` 端口） |
-| `token` | 鉴权令牌，解析优先级与 `connect()` 一致（显式传参 > `XTBRIDGE_TOKEN` > `""`） |
+| `trade_port` | 单 `mock_qmt` 实例时自动路由至该实例；多实例时需要指定交易仿真端口 |
+| `data_port` | 单 `mock_qmt` 实例时自动路由至该实例；多实例时需要指定行情仿真端口 |
+| `token` | 鉴权令牌，解析优先级与 `connect()` 一致（显式传参 > 环境变量 `XTBRIDGE_TOKEN` > 默认值 `""`） |
 
-## 异常演练与控制句柄（`MockQmt`）
+## 控制句柄
 
-`xtbridge.mock_qmt(...)` 会返回 `MockQmt` 控制句柄，可用于单元测试、手工分笔撮合、拒单注入与重启对账演练：
+`xtbridge.mock_qmt(...)` 会返回 `MockQmt` 控制句柄，可用于单元测试、手工分笔撮合、拒单注入与重启对账演练，示例：
 
 ```python
 import xtbridge
@@ -160,6 +150,7 @@ from xtbridge import xtconstant
 from xtbridge.xttrader import XtQuantTrader
 from xtbridge.xttype import StockAccount
 
+# 返回控制句柄
 qmt = xtbridge.mock_qmt(account_ids=["8880001"], cash=100_000, auto_fill=False)
 xtbridge.dry_run()
 

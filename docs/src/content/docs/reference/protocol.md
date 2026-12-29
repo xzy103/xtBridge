@@ -13,14 +13,14 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 - **请求体限制**：常规接口上限 `256 KiB`；`/v1/native/*` 路由放宽至 `4 MiB`（超限返回 `413 BODY_TOO_LARGE`）；请求头上限 `32 KiB`。
 - **公共请求头**：
 
-| 请求头 | 是否必填 | 说明 |
-| --- | --- | --- |
-| `X-Bridge-Version` | 除 `/v1/ping` 外必填 | 客户端版本号，须与内核版本完全一致，不一致返回 `409 VERSION_MISMATCH` |
-| `X-Bridge-Token` | 内核配置 `API_TOKEN` 时必填 | 鉴权令牌，采用恒定时间比对，失败返回 `401 UNAUTHORIZED` |
-| `Content-Type` | `POST` 携带请求体时必填 | `application/json; charset=utf-8` |
-| `Accept-Encoding` | 可选 | 传入 `gzip` 时，超过 4 KiB 的远程行情 JSON 响应将自动以 `Content-Encoding: gzip` 返回 |
-| `Accept` | 远程二进制行情端点可选 | `application/x-xtbridge-frame`（详见第 5 节 `XTB1` 帧规范） |
-| `Last-Event-ID` | 交易 SSE 重连可选 | 格式 `{boot_id}-{seq}`，用于增量回放与 `gap` 判定 |
+  | 请求头 | 是否必填 | 说明 |
+  | --- | --- | --- |
+  | `X-Bridge-Version` | 除 `/v1/ping` 外必填 | 客户端版本号，须与内核版本完全一致，不一致返回 `409   VERSION_MISMATCH` |
+  | `X-Bridge-Token` | 内核配置 `API_TOKEN` 时必填 | 鉴权令牌，采用恒定时间比对，失败返回 `401 UNAUTHORIZED` |
+  | `Content-Type` | `POST` 携带请求体时必填 | `application/json; charset=utf-8` |
+  | `Accept-Encoding` | 可选 | 传入 `gzip` 时，超过 4 KiB 的远程行情 JSON 响应将自动以 `Content-Encoding: gzip` 返  回 |
+  | `Accept` | 远程二进制行情端点可选 | `application/x-xtbridge-frame`（详见第 5 节 `XTB1` 帧规范） |
+  | `Last-Event-ID` | 交易 SSE 重连可选 | 格式 `{boot_id}-{seq}`，用于增量回放与 `gap` 判定 |
 
 - **安全校验约束**：
   - 统一拒绝携带非空 `Origin` 头的请求（`403 FORBIDDEN_ORIGIN`），防止浏览器跨站访问。
@@ -87,34 +87,34 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 - 未携带有效 `X-Bridge-Token`（且内核已配置 Token）时，仅返回 `{"version": "..."}`。
 - 鉴权通过时返回完整摘要：
 
-```json
-{
-  "ok": true,
-  "data": {
-    "version": "0.2.0",
-    "boot_id": "1735000000000-18766",
-    "account_ids": ["8880001", "8880002"],
-    "accounts_ready": {"8880001": true, "8880002": true},
-    "account_statuses": {"8880001": 0, "8880002": 0},
-    "capabilities": ["trader", "xtdata", "native"],
-    "bind_host": "127.0.0.1",
-    "insecure_open": false,
-    "read_only": false,
-    "native_active": false,
-    "trading_paused": false,
-    "trader_active": true,
-    "ready": true,
-    "data_ready": false,
-    "uptime": 120.5,
-    "poll_count": 12000,
-    "sse_clients": 1,
-    "data_sse_clients": 0,
-    "data_subscriptions": 0,
-    "last_seq": 42
-  },
-  "ts": 1735000120.5
-}
-```
+  ```json
+  {
+    "ok": true,
+    "data": {
+      "version": "0.2.0",
+      "boot_id": "1735000000000-18766",
+      "account_ids": ["8880001", "8880002"],
+      "accounts_ready": {"8880001": true, "8880002": true},
+      "account_statuses": {"8880001": 0, "8880002": 0},
+      "capabilities": ["trader", "xtdata", "native"],
+      "bind_host": "127.0.0.1",
+      "insecure_open": false,
+      "read_only": false,
+      "native_active": false,
+      "trading_paused": false,
+      "trader_active": true,
+      "ready": true,
+      "data_ready": false,
+      "uptime": 120.5,
+      "poll_count": 12000,
+      "sse_clients": 1,
+      "data_sse_clients": 0,
+      "data_subscriptions": 0,
+      "last_seq": 42
+    },
+    "ts": 1735000120.5
+  }
+  ```
 
 ### 2.2 `GET /v1/health`
 
@@ -139,17 +139,17 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 - 请求体：`{}`（撤销所有已配置账号）或 `{"account_id": "8880001"}`（仅撤销指定账号）。
 - 响应 `data`：
 
-```json
-{
-  "total": 2,
-  "cancelled": [360000001],
-  "queued": [360000002],
-  "failed": [],
-  "by_account": {
-    "8880001": {"total": 2, "cancelled": [360000001], "queued": [360000002], "failed": []}
+  ```json
+  {
+    "total": 2,
+    "cancelled": [360000001],
+    "queued": [360000002],
+    "failed": [],
+    "by_account": {
+      "8880001": {"total": 2, "cancelled": [360000001], "queued": [360000002], "failed": []}
+    }
   }
-}
-```
+  ```
 
 ## 3. 交易 HTTP 端点
 
@@ -170,21 +170,21 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 
 - 请求体：
 
-```json
-{
-  "account_id": "8880001",
-  "stock_code": "600000.SH",
-  "order_type": 23,
-  "order_volume": 100,
-  "price_type": 11,
-  "price": 10.5,
-  "strategy_name": "alpha_1",
-  "order_remark": "entry_01",
-  "client_req_id": "3f9a1c8e7d2b4f019a...",
-  "expected_boot_id": "1735000000000-18766",
-  "wait_ms": 0
-}
-```
+  ```json
+  {
+    "account_id": "8880001",
+    "stock_code": "600000.SH",
+    "order_type": 23,
+    "order_volume": 100,
+    "price_type": 11,
+    "price": 10.5,
+    "strategy_name": "alpha_1",
+    "order_remark": "entry_01",
+    "client_req_id": "3f9a1c8e7d2b4f019a...",
+    "expected_boot_id": "1735000000000-18766",
+    "wait_ms": 0
+  }
+  ```
 
 - 字段说明：
   - `stock_code`：6 位代码加 `.SH` / `.SZ` / `.BJ` 后缀。
@@ -195,14 +195,14 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
   - `wait_ms`（可选，`0..5000`）：`0` 表示即时返回；大于 `0` 时挂起 HTTP 响应等待柜台已报/废单回报，超时返回 `wait_timeout: true`。
 - 成功响应 `data`：
 
-```json
-{
-  "order_id": 360000001,
-  "order_sysid": "",
-  "order_status": 49,
-  "duplicated": false
-}
-```
+  ```json
+  {
+    "order_id": 360000001,
+    "order_sysid": "",
+    "order_status": 49,
+    "duplicated": false
+  }
+  ```
 
 ### 3.3 `POST /v1/orders/cancel`（撤单）
 
@@ -210,11 +210,11 @@ description: xtBridge 大 QMT 内核对外暴露的 /v1/* HTTP/1.1、SSE 与 XTB
 
 - 请求体（二选一，或同时提供）：
 
-```json
-{"account_id": "8880001", "order_id": 360000001, "client_req_id": "..."}
-// 或
-{"account_id": "8880001", "market": "SH", "order_sysid": "100001", "client_req_id": "..."}
-```
+  ```json
+  {"account_id": "8880001", "order_id": 360000001, "client_req_id": "..."}
+  // 或
+  {"account_id": "8880001", "market": "SH", "order_sysid": "100001", "client_req_id": "..."}
+  ```
 
 - 成功响应 `data`：`{"order_id": 360000001, "order_sysid": "100001", "queued": false}`（进入提前撤单队列时 `queued: true`）。
 
@@ -289,7 +289,9 @@ data: {"version":"0.2.0","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
 
 时间参数（`start_time` / `end_time`）支持字符串或 `{"__dt__": "2026-12-24T09:30:00"}` 形式传递 `datetime`。
 
-### 5.2 独立行情事件流 `GET /v1/data/events?client_id=<id>`
+### 5.2 独立行情事件流
+
+`GET /v1/data/events?client_id=<id>`
 
 - 响应头：`Content-Type: text/event-stream; charset=utf-8`。
 - `client_id` 为必填客户端唯一标识；同一 `client_id` 重连会替换旧连接。
@@ -301,12 +303,15 @@ data: {"version":"0.2.0","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
 
 当响应头为 `Content-Type: application/x-xtbridge-frame` 时，响应体为 `XTB1` 二进制帧，用于无损高效传输 `DataFrame`、`Series`、`ndarray`、特殊浮点（`NaN`/`Inf`）及嵌套字典：
 
-```text
-+---------------+---------------+--------------------+---------------------+-------------------+
-| magic (4 B)   | flags (1 B)   | header_len (4 B)   | header (N B)        | body (M B)        |
-| ASCII "XTB1"  | bit0/bit1     | uint32 big-endian  | UTF-8 JSON (可zlib) | 原始字节流 (可zlib)|
-+---------------+---------------+--------------------+---------------------+-------------------+
-```
+![XTB1 列式二进制帧结构](./assets/xtb1-frame.svg)
+
+| 偏移 | 字段 | 长度 | 类型与说明 |
+| --- | --- | :---: | --- |
+| `0..3` | `magic` | `4 B` | 固定 ASCII 魔数 `"XTB1"` |
+| `4` | `flags` | `1 B` | 压缩标志位（`bit0`: `body` 压缩，`bit1`: `header` 压缩） |
+| `5..8` | `header_len` | `4 B` | 无符号 32 位大端整数（`uint32 BE`），表示 `header` 字节长度 `N` |
+| `9 .. 9+N-1` | `header` | `N B` | UTF-8 JSON（`{"root": <node>}`），`flags & 0x02` 时为 `zlib` 压缩 |
+| `9+N .. 末尾` | `body` | `M B` | 连续原始字节流（供 `ndarray` 按 `offset` / `nbytes` 切片），`flags & 0x01` 时为 `zlib` 压缩 |
 
 - **标志位 (`flags`)**：
   - `0x01`：`body` 经 `zlib` 压缩（解压后按 `offset` / `nbytes` 切片读取）。
@@ -315,21 +320,23 @@ data: {"version":"0.2.0","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
   - 原生标量（`null`、`bool`、`int`、`str`、有限 `float`）、普通 `list` 与键全为字符串且不含 `__xtb__` 的 `dict` 直接以 JSON 表示。
   - 扩展类型使用带 `"__xtb__"` 标记的 JSON 对象：
 
-| `"__xtb__"` 值 | 附加字段 | 说明 |
-| --- | --- | --- |
-| `"float"` | `"v": "nan" \| "inf" \| "-inf"` | 非有限浮点数 |
-| `"datetime"` / `"date"` | `"v": "<ISO-8601>"` | 日期时间或日期对象 |
-| `"bytes"` | `"v": "<latin-1>"` | 原始字节串 |
-| `"tuple"` | `"items": [...]` | 元组 |
-| `"dict"` | `"items": [[k, v], ...]` | 含非字符串键或含 `"__xtb__"` 键的字典 |
-| `"ndarray"` | `"dtype"`, `"shape"`, `"offset"`, `"nbytes"` | 连续 C 布局数值/布尔/无对象结构化数组，字节位于 `body[offset : offset+nbytes]` |
-| `"ndarray_obj"` | `"dtype"`, `"shape"`, `"items"` | 对象或字符串数组 |
-| `"dataframe"` | `"index"`, `"columns": [{"name", "data"}, ...]` | 列式表格，`index` 支持 `range` / `datetime` / `ndarray` / `values`，列 `data` 支持 `ndarray` / `datetime` / `str` / `json` |
-| `"series"` | `"name"`, `"index"`, `"data"` | 一维带索引序列 |
+    | `"__xtb__"` 值 | 附加字段 | 说明 |
+    | --- | --- | --- |
+    | `"float"` | `"v": "nan" \| "inf" \| "-inf"` | 非有限浮点数 |
+    | `"datetime"` / `"date"` | `"v": "<ISO-8601>"` | 日期时间或日期对象 |
+    | `"bytes"` | `"v": "<latin-1>"` | 原始字节串 |
+    | `"tuple"` | `"items": [...]` | 元组 |
+    | `"dict"` | `"items": [[k, v], ...]` | 含非字符串键或含 `"__xtb__"` 键的字典 |
+    | `"ndarray"` | `"dtype"`, `"shape"`, `"offset"`, `"nbytes"` | 连续 C 布局数值/布尔/无对象结构化数组，字节位于     `body[offset : offset+nbytes]` |
+    | `"ndarray_obj"` | `"dtype"`, `"shape"`, `"items"` | 对象或字符串数组 |
+    | `"dataframe"` | `"index"`, `"columns": [{"name", "data"}, ...]` | 列式表格，`index` 支持 `range` /     `datetime` / `ndarray` / `values`，列 `data` 支持 `ndarray` / `datetime` / `str` / `json` |
+    | `"series"` | `"name"`, `"index"`, `"data"` | 一维带索引序列 |
 
 ## 6. 大 QMT 原生代码热重载、远程调试与回测 Pull 端点
 
-### 6.1 实盘热重载与远程调试（`/v1/native/*`）
+### 6.1 实盘热重载与远程调试
+
+`/v1/native/*`
 
 所有统一内核实例均直接支持以下端点，并与交易/行情共用同一套安全策略（`ALLOWED_IPS`、`API_TOKEN`、`Host`/`Origin` 与 `READ_ONLY`）：
 
@@ -346,7 +353,9 @@ data: {"version":"0.2.0","boot_id":"1735000000000-18766","last_seq":12,"gap":fal
 | `POST /v1/native/debug/stop` | 停止远程调试会话并恢复执行 | 清理全部断点、释放独立 Socket 并唤醒暂停中的主线程 |
 | `GET /v1/native/debug/status` | 查询当前调试会话状态 | 返回 `active`、`mode`、`host`、`port`、`paused`、`client_connected`、`timeout`、`breakpoints` |
 
-### 6.2 历史回测 Pull 代码服务（外部调用侧暴露 `/v1/pull/*`）
+### 6.2 历史回测 Pull 代码服务
+
+指外部调用侧暴露 `/v1/pull/*`。
 
 当外部策略脚本以 `native.run(backtest=True)`（默认端口 `18766`，多内核时可指定 `port=...`）启动本地代码服务后，大 QMT 回测（`do_back_test=True` 或 `mount_pull`）反向调用以下端点：
 
