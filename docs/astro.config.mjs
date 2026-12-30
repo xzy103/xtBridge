@@ -95,6 +95,7 @@ export default defineConfig({
 					items: [
 						{ label: 'miniQMT 桥接模式', slug: 'guides/miniqmt-bridge' },
 						{ label: '大 QMT Native 模式', slug: 'guides/qmt-native' },
+						{ label: '使用示例', slug: 'guides/examples' },
 						{ label: '离线仿真（dry-run）', slug: 'guides/dry-run' },
 						{ label: '运维诊断与排障', slug: 'guides/diagnostics' },
 					],
