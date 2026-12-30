@@ -95,6 +95,7 @@ export default defineConfig({
 					items: [
 						{ label: 'miniQMT 桥接模式', slug: 'guides/miniqmt-bridge' },
 						{ label: '大 QMT Native 模式', slug: 'guides/qmt-native' },
+						{ label: '使用示例', slug: 'guides/examples' },
 						{ label: '离线仿真（dry-run）', slug: 'guides/dry-run' },
 						{ label: '运维诊断与排障', slug: 'guides/diagnostics' },
 					],
@@ -102,6 +103,7 @@ export default defineConfig({
 				{
 					label: '参考文档',
 					items: [
+						{ label: 'xtquant 接口适配清单', slug: 'reference/xtquant-compatibility' },
 						{ label: 'CLI 命令参考', slug: 'reference/cli' },
 						{ label: 'HTTP / SSE 协议规范', slug: 'reference/protocol' },
 					],
@@ -109,7 +111,7 @@ export default defineConfig({
 				{
 					label: '参与开发',
 					items: [
-						{ label: '本地开发与联调', slug: 'development/local-dev' },
+						{ label: '本地开发', slug: 'development/local-dev' },
 						{ label: '扩展方向参考', slug: 'development/extensions' },
 					],
 				},

@@ -41,6 +41,7 @@ xtbridge doctor
 from xtbridge import xtdata, xttrader, xttype, xtconstant
 
 # 其余 miniQMT 代码保持不变
+...
 ```
 
 **大 QMT Native 模式**
@@ -51,6 +52,7 @@ from xtbridge import native
 native.run()
 
 # 按大 QMT 原生格式编写 init / handlebar 等代码
+...
 ```
 
 更多配置项、多账号与双内核部署、远程调试及协议细节，请查阅 [项目文档](https://xzy103.github.io/xtBridge/getting-started/quick-start/)。
@@ -59,7 +61,7 @@ native.run()
 
 - 项目作者未在所有券商环境与实盘情境下进行全覆盖测试，使用本项目产生的任何交易风险与损失需自行承担。
 - miniQMT 桥接模式目前仅面向股票账户，暂不包括两融/信用、期货/期权、银证转账、新股申购查询、智能算法单与约券。
-- 不同券商大 QMT 权限与版本行为可能存在差异（项目基于中航证券 QMT 开发），首次接入建议先使用 `READ_ONLY = True` 验证。
+- 项目基于中航证券 QMT 开发，不同券商大 QMT 权限与版本行为可能存在差异，不保证项目的通用性。
 - 本项目仅供学习研究，使用时须遵守相关法律法规。
 
 ## License
