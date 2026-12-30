@@ -126,3 +126,5 @@ xtbridge.connect(ip="127.0.0.1", trade_port=18766, data_port=18767, token="your-
 | **暂不支持的交易品种/接口** | 两融/信用账户、期货/期权账户、银证转账、新股申购查询、智能算法单、约券。 |
 | **远程行情（非 Windows `xtdata`）** | 支持实时 Tick、K 线（`get_market_data_ex` / `get_market_data` / `get_local_data`）、合约详情、板块成分、交易日历、除权因子、财务报表、指数权重、基础数据下载及实时订阅（自动分片与断线重订阅）。 |
 | **远程 `xtdata` 不支持的本地接口** | 本地数据目录与 Feather 读写（`get_data_dir` / `read_feather`）、自定义公式引擎（`*_formula*`）、千档/L2 逐笔接口（`get_l2_*` / `subscribe_l2thousand*`）及本地板块增删改写接口。Windows 直通模式下不受此限制。 |
+
+完整的逐项接口对照（涵盖 `xtdata`、`XtQuantTrader`、回调、数据结构与常量）见 [xtquant 接口适配清单](../../reference/xtquant-compatibility/)。

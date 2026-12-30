@@ -1,5 +1,5 @@
 ---
-title: 本地开发与联调
+title: 本地开发
 description: xtBridge 仓库开发环境搭建、静态检查、自动化测试、大 QMT 本地联调与架构约束。
 ---
 

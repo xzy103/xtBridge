@@ -102,6 +102,7 @@ export default defineConfig({
 				{
 					label: '参考文档',
 					items: [
+						{ label: 'xtquant 接口适配清单', slug: 'reference/xtquant-compatibility' },
 						{ label: 'CLI 命令参考', slug: 'reference/cli' },
 						{ label: 'HTTP / SSE 协议规范', slug: 'reference/protocol' },
 					],
@@ -109,7 +110,7 @@ export default defineConfig({
 				{
 					label: '参与开发',
 					items: [
-						{ label: '本地开发与联调', slug: 'development/local-dev' },
+						{ label: '本地开发', slug: 'development/local-dev' },
 						{ label: '扩展方向参考', slug: 'development/extensions' },
 					],
 				},

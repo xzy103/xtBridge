@@ -41,7 +41,7 @@ import nativeFlowDiagram from './assets/native-flow.svg';
 
 大 QMT 内核在**实盘页**启动后，直接在 VS Code / PyCharm 运行本地策略脚本。每次保存文件，改动会自动推送（Push）到大 QMT 并实时回显标准输出与错误堆栈。
 
-```python title="strategy.py" ins={3-5}
+```python title="strategy.py" {3-5}
 # 可选导入：仅用于 IDE 类型补全与消除未定义红线，在大 QMT 内会自动绑定真实内置对象
 from xtbridge.native import ContextInfo, passorder
 from xtbridge import native
@@ -82,7 +82,7 @@ def handlebar(ContextInfo: ContextInfo) -> None:
 
 ### 热重载与运行时安全机制
 
-- **IDE 类型补全**：`xtbridge.native` 导出了 `ContextInfo`、`passorder`、`cancel`、`get_trade_detail_data` 等常见大 QMT 存根符号，在外部 IDE 中消除红线，加载到大 QMT 时自动替换为真实内置对象。
+- **IDE 类型补全**：`xtbridge.native` 导出了常见大 QMT 存根符号，加载到大 QMT 时自动替换为真实内置对象，完整用法见[消除编辑器警告](#消除编辑器警告)。
 - **状态保持与钩子**：默认 `reinit=False` 下热重载不会清空 `ContextInfo` 状态；热重载会触发 `on_reload(ContextInfo)`（如有）；卸载策略时会执行 `stop(ContextInfo)`（如有）。
 - **定时器托管**：通过 `ContextInfo.run_time(...)` 注册的定时回调由内核托管（自动防热重载重复注册），通过 `schedule_run` 创建的定时任务在重载或 `reset_on_exit=True` 退出时自动清理。
 - **原子回滚与异常熔断**：推送的新代码若存在语法或顶层导入错误，内核自动原子回滚，旧版本继续正常运行；若运行期连续抛出异常达到阈值（默认 50 次），内核会触发熔断以保护大 QMT 进程。
@@ -92,7 +92,7 @@ def handlebar(ContextInfo: ContextInfo) -> None:
 
 大 QMT 内核在**模型研究 / 策略编辑区**运行时，会自动切换为 Pull 模式。在外部编辑器启动带 `backtest=True` 的脚本，再到大 QMT 策略面板点击“回测”，大 QMT 即会拉取最新代码并把回测日志回传到本地终端：
 
-```python title="backtest_strategy.py" ins={3}
+```python title="backtest_strategy.py" {3}
 from xtbridge import native
 
 native.run(backtest=True)
@@ -111,7 +111,7 @@ def handlebar(ContextInfo):
 所有调试开关均由本地脚本控制，大 QMT 内核无需额外配置，按侵入程度由轻到重提供三种手段：
 
 <Tabs syncKey="debug-mode">
-	<TabItem label="非阻塞快照（推荐实盘）">
+	<TabItem label="非阻塞快照">
 		<Badge text="零阻塞 · 实盘安全" variant="success" />
 		不暂停大 QMT 主线程，实盘、模拟盘与回测均安全可用：
 
@@ -164,3 +164,178 @@ def handlebar(ContextInfo):
 		在 VS Code 点击 Attach 后即可直接打红点、单步（`F10` / `F11`）、查看调用栈与变量，并在 Debug Console 中求值表达式（如 `ContextInfo.barpos`）。
 	</TabItem>
 </Tabs>
+
+## 消除编辑器警告
+
+大 QMT 会在运行期向策略全局命名空间注入 `passorder`、`cancel`、`get_trade_detail_data` 等内置函数，并向回调函数传入 `ContextInfo` 与交易结构体。在 VS Code（Pylance / Pyright / Ruff）或 PyCharm 中直接编写原生策略时，会出现警告，忽略警告仍能正常执行。
+
+常见的几类编辑器警告可按以下方式消除：
+
+### 1. 全局内置函数红线与缺少补全
+
+直接从 `xtbridge.native` 按需导入存根符号：
+
+- **上下文与回调结构体**：`ContextInfo`、`CAccountDetail`、`COrderDetail`、`CDealDetail`、`CPositionDetail`
+- **下单与撤单**：`passorder`、`cancel`、`cancel_task`、`algo_passorder`、`smart_algo_passorder`、`order_*`、期货开平（`buy_open` / `sell_close_*` 等）、两融（`margincash_*` / `marginsec_*`）
+- **查询与工具**：`get_trade_detail_data`、`timetag_to_datetime`、`download_history_data`、`get_sector_list`、`get_stock_list_in_sector`、`get_etf_info` / `get_etf_iopv`、`get_st_status` 等
+
+**示例：**
+
+```python title="strategy.py" {3-4}
+from xtbridge import native
+
+# 直接导入大 QMT 存根，无需套 if TYPE_CHECKING:
+from xtbridge.native import ContextInfo, COrderDetail, get_trade_detail_data, passorder
+
+native.run()
+
+
+def handlebar(ctx: ContextInfo) -> None:
+    # 编辑器可提示参数与返回值；推送到大 QMT 后自动绑定真实内置函数
+    orders = get_trade_detail_data("8880001", "STOCK", "ORDER")
+    if not orders:
+        passorder(23, 1101, "8880001", "000001.SZ", 11, 10.0, 100, "s1", 1, "", ctx)
+
+
+def order_callback(ctx: ContextInfo, order_info: COrderDetail) -> None:
+    # 标注 COrderDetail 后可直接补全 m_strOrderSysID 等结构体字段
+    print(order_info.m_strOrderSysID, order_info.m_nOrderStatus)
+```
+
+推送到大 QMT（实盘 Push 与回测 Pull 模式均适用）后，内核会透明拦截 `from xtbridge.native import ...`，将存根函数替换为大 QMT 进程内真实内置函数。
+
+<h4>未收录的冷门大 QMT 内置函数</h4>
+若用到的内置函数未收录在 `xtbridge.native` 存根清单中，无需真实导入（大 QMT 运行期仍会自动注入全局命名空间），可在 `if TYPE_CHECKING:` 块中补充函数声明，或在调用行尾加 `# type: ignore` / `# noqa: F821` 消除红线。
+
+假设未收录的函数是 `bank_transfer_in`，可按以下两种方式消除编辑器红线：
+
+<Tabs syncKey="unlisted-builtin">
+	<TabItem label="TYPE_CHECKING 声明（推荐）">
+		```python title="strategy.py" {1,6-8}
+		from typing import TYPE_CHECKING, Any
+
+		from xtbridge import native
+		from xtbridge.native import ContextInfo
+
+		if TYPE_CHECKING:
+		    # 仅向编辑器声明签名，运行时仍调用大 QMT 全局内置函数
+		    def bank_transfer_in(*args: Any, **kwargs: Any) -> Any: ...
+
+		native.run()
+
+
+		def handlebar(ctx: ContextInfo) -> None:
+		    bank_transfer_in("8880001", 1000.0)
+		```
+	</TabItem>
+	<TabItem label="行内注释忽略">
+		```python title="strategy.py" {8-10}
+		from xtbridge import native
+		from xtbridge.native import ContextInfo
+
+		native.run()
+
+
+		def handlebar(ctx: ContextInfo) -> None:
+		    # 消除 Pylance / mypy / ty 检查器报错用 # type: ignore；消除 Ruff 报错追加 # noqa: F821
+		    bank_transfer_in("8880001", 1000.0)  # type: ignore  # noqa: F821
+		```
+	</TabItem>
+</Tabs>
+
+### 2. 参数同名遮蔽与命名规范警告
+
+若导入 `ContextInfo` 后仍写 `def init(ContextInfo: ContextInfo):`，PyCharm 会报 `Shadows name 'ContextInfo' from outer scope`；启用 Ruff `pep8-naming` 规则时，还会对 `ContextInfo`、`orderInfo` 报 `N803`，对 `orderError_callback` / `cancelError_callback` 报 `N802`。
+
+大 QMT 与 xtBridge 内核均按**位置参数**调用生命周期与交易回调，按习惯任选其一即可：
+
+<Tabs syncKey="param-style">
+	<TabItem label="改用小写形参（推荐）">
+		```python title="strategy.py" del={4,9,14} ins={5,10,15}
+		from xtbridge.native import ContextInfo, COrderDetail
+
+
+		def init(ContextInfo: ContextInfo) -> None:  # 触发 PyCharm 同名遮蔽与 Ruff N803
+		def init(ctx: ContextInfo) -> None:  # 位置传参不受形参名影响，一次消除两类警告
+		    ctx.set_account("8880001")
+
+
+		def order_callback(ContextInfo: ContextInfo, orderInfo: COrderDetail) -> None:  # Ruff N803
+		def order_callback(ctx: ContextInfo, order_info: COrderDetail) -> None:
+		    print(order_info.m_strOrderSysID)
+
+
+		def orderError_callback(ctx: ContextInfo, order_args: object, err_msg: str) -> None:  # Ruff N802
+		def orderError_callback(ctx: ContextInfo, order_args: object, err_msg: str) -> None:  # noqa: N802
+		    # 回调名由大 QMT 固定约定不可改名，仅在行尾放行 N802
+		    print(order_args, err_msg)
+		```
+	</TabItem>
+	<TabItem label="保留 ContextInfo 形参名">
+		```python title="strategy.py" del={1,5} ins={2,6}
+		from xtbridge.native import ContextInfo
+		from xtbridge.native import ContextInfo as ContextInfoType  # 用别名避免遮蔽外层名称
+
+
+		def init(ContextInfo: ContextInfo) -> None:  # PyCharm: Shadows name 'ContextInfo'
+		def init(ContextInfo: ContextInfoType) -> None:  # noqa: N803（仅启用 Ruff N 规则时需要）
+		    ContextInfo.set_account("8880001")
+		```
+	</TabItem>
+</Tabs>
+
+### 3. `ContextInfo` 自定义状态属性警告
+
+`ContextInfo` 存根通过 `__getattr__` 支持读取动态属性，但严格类型检查器（如 Pyright、ty、mypy）在**赋值**未声明属性（如 `ctx.counter = 0`）时仍可能报未知属性错误。可结合 `from __future__ import annotations` 与 `if TYPE_CHECKING:` 声明策略专属的上下文子类，既消除告警又能获得自定义字段补全：
+
+```python title="strategy.py" {1,8-11}
+from __future__ import annotations  # 延迟求值类型注解，避免运行期找不到 StrategyContext
+
+from typing import TYPE_CHECKING
+
+from xtbridge import native
+from xtbridge.native import ContextInfo, COrderDetail, passorder
+
+if TYPE_CHECKING:
+    # 仅在类型检查期声明策略自定义状态字段，既消除赋值警告又提供补全
+    class StrategyContext(ContextInfo):
+        counter: int
+
+native.run()
+
+
+def init(ctx: StrategyContext) -> None:
+    ctx.counter = 0  # 不再触发 missing-attribute / reportAttributeAccessIssue
+    ctx.set_account("8880001")
+
+
+def order_callback(ctx: StrategyContext, order_info: COrderDetail) -> None:
+    print(order_info.m_strOrderSysID, ctx.counter)
+    # StrategyContext 是 ContextInfo 的子类，可直接传给 passorder
+    passorder(23, 1101, "8880001", "000001.SZ", 11, 10.0, 100, "s1", 1, "", ctx)
+```
+
+### 4. 导入顺序与仅大 QMT 内置模块警告
+
+- **避免 `E402`**：将标准库、本地已安装的第三方库以及多文件项目中的模块统一放在 `native.run()` **之前**导入。
+- **仅大 QMT 进程内存在的模块**（例如在 macOS / Linux 开发时引用仅 Windows 大 QMT 内置的模块）：放到 `init` / `handlebar` 等回调内部延迟导入，避免外部 IDE 启动脚本时直接抛出 `ModuleNotFoundError`；若需消除编辑器未找到模块提示，在导入行尾加 `# type: ignore[import-not-found]`。
+
+```python title="strategy.py" {1,14-15}
+import math  # 标准库、本地依赖与项目内模块统一放在 native.run() 之前，避免 E402
+
+from xtbridge import native
+from xtbridge.native import ContextInfo
+
+native.run()
+
+
+def init(ctx: ContextInfo) -> None:
+    ctx.set_account("8880001")
+
+
+def handlebar(ctx: ContextInfo) -> None:
+    # 仅大 QMT 进程内存在的模块延迟到回调内导入，避免本地启动报 ModuleNotFoundError
+    from xtquant import xtdata  # type: ignore[import-not-found]
+
+    print(math.floor(ctx.barpos), xtdata.get_full_tick(["600000.SH"]))
+```
