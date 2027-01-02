@@ -1,9 +1,15 @@
 <p align="center">
-  <br/><br/>
-  <a href="https://github.com/xzy103/xtBridge">xtBridge</a> 让原有 <b>miniQMT</b>（xtquant）策略一行替换即可通过大 QMT 执行
+  <img src="docs/public/favicon.svg" width="128" height="128" alt="xtBridge 图标" />
+</p>
+
+<h1 align="center">xtBridge</h1>
+
+<p align="center">
+  <br/>
+  <b>xtBridge</b> 让原有 <b>miniQMT</b>（xtquant）策略一行替换即可通过大 QMT 执行
   <br/>
   并支持在外部 IDE 直接编写、热重载、回测与断点调试 <b>大 QMT</b> 原生策略（ContextInfo）
-  <br/><br/>
+  <br/>
 </p>
 
 <div align="center">
@@ -14,6 +20,12 @@
 [![License](https://img.shields.io/github/license/xzy103/xtBridge)](https://github.com/xzy103/xtBridge/blob/main/LICENSE)
 
 </div>
+
+<p align="center">
+  <a href="https://xzy103.github.io/xtBridge/"><b>📖 项目文档</b></a> ·
+  <a href="https://github.com/xzy103/xtBridge"><b>📦 项目仓库</b></a>
+</p>
+
 
 ## 核心能力
 
@@ -55,7 +67,7 @@ native.run()
 ...
 ```
 
-更多配置项、多账号与双内核部署、远程调试及协议细节，请查阅 [项目文档](https://xzy103.github.io/xtBridge/getting-started/quick-start/)。
+更多配置项、多账号与双内核部署、远程调试及协议细节，请查阅 [项目文档](https://xzy103.github.io/xtBridge/getting-started/overview/)。
 
 ## 风险提示
 
